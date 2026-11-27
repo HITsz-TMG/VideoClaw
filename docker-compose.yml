@@ -42,7 +42,13 @@ services:
       MINIO_ROOT_USER: "${MINIO_ROOT_USER:-videoclaw}"
       MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-videoclaw-secret}"
     volumes:
-      - miniodata:/data
+      # 对象数据落宿主机，迁移时可直接拷贝 data/minio（与参考项目一致）。
+      # 从旧的命名卷切换前，先用 docker volume 复制旧卷数据，否则新目录为空。
+      - ./data/minio:/data
+    ports:
+      # 预签名 URL 由 Pika/推理服务直接访问；后端内部仍走 minio:9000。
+      - "${MINIO_S3_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
 
   backend:
     image: video-claw-backend:latest
@@ -150,4 +156,3 @@ services:
 
 volumes:
   pgdata:
-  miniodata:

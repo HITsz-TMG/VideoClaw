@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 from core.video_dispatch_service import RuntimeInstance
 from core.video_dispatch_transport import build_custom_video_transport
-from core.video_job_lifecycle import SUBMIT_ACCEPTED, SUBMIT_UNKNOWN
+from core.video_job_lifecycle import SUBMIT_ACCEPTED, SUBMIT_REJECTED, SUBMIT_UNKNOWN
 
 
 class FakeClient:
@@ -106,6 +106,26 @@ def test_unknown_submit_returns_unknown_without_second_post(monkeypatch, tmp_pat
     outcome = transport.submit(job=_job(tmp_path), instance=_instance(), grant=_grant())
     assert outcome.status == SUBMIT_UNKNOWN
     assert len(posts) == 1
+
+
+def test_explicit_4xx_submit_returns_rejected(monkeypatch, tmp_path):
+    from models.custom_video import VideoSubmissionRejected
+
+    monkeypatch.setattr(
+        "models.config_model.resolve_model_entry",
+        lambda model: ("custom", {"provider": "p", "model": "H3"}),
+    )
+
+    class Client(FakeClient):
+        def submit_job(self, **kwargs):
+            raise VideoSubmissionRejected("bad reference", status_code=400)
+
+    transport = build_custom_video_transport(
+        _instance(), _job(tmp_path), client_factory=lambda meta: Client()
+    )
+    outcome = transport.submit(job=_job(tmp_path), instance=_instance(), grant=_grant())
+    assert outcome.status == SUBMIT_REJECTED
+    assert outcome.detail["status_code"] == 400
 
 
 def test_poll_download_and_cancel(monkeypatch, tmp_path):

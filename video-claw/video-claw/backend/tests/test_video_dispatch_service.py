@@ -947,6 +947,26 @@ def test_crash_after_remote_accept_is_quarantined_without_resend():
     assert remote.submit_count == 1
 
 
+def test_restart_releases_prepared_attempt_without_posting():
+    data, service = _two_slot_setup()
+    _enqueue(service, items=1, snapshot=_snapshot(["i1"]))
+    job_id = _first_job_id(service)
+    attempt = service._repo.reserve(
+        job_id=job_id,
+        resource_key="gpu-1",
+        instance_id="i1",
+        boot_id=BOOT,
+        config_revision=compute_revision(data),
+    )
+    assert attempt["submission_state"] == "prepared"
+
+    restarted = _service(data, boot_id="boot-new")
+    summary = restarted.recover_startup(interrupt_queued=False)
+    assert summary["quarantined_old_boot"] == 0
+    assert restarted._repo.count_inflight() == 0
+    assert service._repo.get_job(job_id)["state"] == "failed"
+
+
 def test_crash_before_submit_never_posts_and_restart_quarantines():
     data, service = _two_slot_setup()
     _enqueue(service, items=1, snapshot=_snapshot(["i1"]))

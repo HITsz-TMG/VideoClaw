@@ -280,6 +280,7 @@ def test_startup_recovery_quarantines_without_releasing(owner: str):
         instance_id="sglang-01",
         boot_id="boot-old",
     )
+    repo.mark_attempt_unknown(attempt_id=attempt["attempt_id"], reason="test")
 
     assert repo.recover_startup(boot_id="boot-new") == 1
     with database.get_pool().connection() as conn:

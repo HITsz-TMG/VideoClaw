@@ -15,7 +15,9 @@ from core.video_dispatch_service import (
 from core.video_generation_service import managed_meta_for_grant
 from core.video_job_lifecycle import (
     SUBMIT_ACCEPTED,
+    SUBMIT_REJECTED,
     SUBMIT_UNKNOWN,
+    classify_submit_response,
     classify_submit_exception,
     job_terminal_state,
 )
@@ -95,15 +97,31 @@ class CustomVideoTransport(DispatchTransport):
             return SubmitOutcome(SUBMIT_ACCEPTED, remote_job_id=str(remote_id))
         except Exception as exc:  # noqa: BLE001 - 传输异常按确定性分类，不换形态
             try:
-                from models.custom_video import VideoSubmissionUnknown
+                from models.custom_video import (
+                    VideoSubmissionRejected,
+                    VideoSubmissionUnknown,
+                )
             except Exception:  # pragma: no cover
+                VideoSubmissionRejected = ()  # type: ignore[assignment]
                 VideoSubmissionUnknown = ()  # type: ignore[assignment]
+            if VideoSubmissionRejected and isinstance(exc, VideoSubmissionRejected):
+                return SubmitOutcome(
+                    SUBMIT_REJECTED,
+                    detail={
+                        "error_type": type(exc).__name__,
+                        "error": str(exc)[:300],
+                        "status_code": getattr(exc, "status_code", 0),
+                    },
+                )
             if VideoSubmissionUnknown and isinstance(exc, VideoSubmissionUnknown):
                 return SubmitOutcome(
                     SUBMIT_UNKNOWN,
                     detail={"error_type": type(exc).__name__, "error": str(exc)[:300]},
                 )
-            status = classify_submit_exception(exc)
+            if isinstance(exc, httpx.HTTPStatusError):
+                status = classify_submit_response(exc.response.status_code, None)
+            else:
+                status = classify_submit_exception(exc)
             return SubmitOutcome(
                 status,
                 detail={"error_type": type(exc).__name__, "error": str(exc)[:300]},

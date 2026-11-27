@@ -381,13 +381,24 @@ class VideoDispatchRepo:
         with transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT resource_key, active_attempt_id, boot_id FROM video_resource_slots "
-                    "WHERE active_attempt_id IS NOT NULL AND quarantine_reason IS NULL "
-                    "AND (boot_id IS NULL OR boot_id <> %s) FOR UPDATE",
+                    "SELECT s.resource_key, s.active_attempt_id, s.boot_id, "
+                    "       a.submission_state "
+                    "  FROM video_resource_slots s "
+                    "  LEFT JOIN video_dispatch_attempts a "
+                    "    ON a.attempt_id = s.active_attempt_id "
+                    " WHERE s.active_attempt_id IS NOT NULL "
+                    "   AND s.quarantine_reason IS NULL "
+                    "   AND (s.boot_id IS NULL OR s.boot_id <> %s) FOR UPDATE OF s",
                     (boot_id,),
                 )
                 rows = list(cur.fetchall())
+                quarantined = 0
                 for row in rows:
+                    # prepared 尚未取得发送权：保留原状态，交给服务层安全释放；
+                    # 不能先改成 unknown，否则无法再区分“确定未 POST”。
+                    if str(row.get("submission_state") or "") == "prepared":
+                        continue
+                    quarantined += 1
                     cur.execute(
                         "UPDATE video_resource_slots "
                         "SET quarantine_reason = 'boot_changed', "
@@ -403,7 +414,7 @@ class VideoDispatchRepo:
                         "WHERE attempt_id = %s",
                         (row["active_attempt_id"],),
                     )
-                return len(rows)
+                return quarantined
 
     def get_attempt(self, attempt_id: str) -> Optional[Dict[str, Any]]:
         with transaction() as conn:
@@ -914,7 +925,7 @@ class VideoDispatchRepo:
                     cur.execute(
                         "UPDATE video_resource_slots "
                         "SET active_attempt_id = NULL, token = NULL, boot_id = NULL, "
-                        "    heartbeat_at = NULL "
+                        "    heartbeat_at = NULL, quarantine_reason = NULL "
                         "WHERE resource_key = %s AND active_attempt_id = %s",
                         (slot["resource_key"], attempt_id),
                     )

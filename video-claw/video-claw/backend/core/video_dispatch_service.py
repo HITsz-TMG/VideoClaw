@@ -1572,6 +1572,19 @@ class DispatchService:
             residue = 0
             for attempt in self._repo.unresolved_attempts():
                 state = str(attempt.get("submission_state") or "")
+                if state == "prepared":
+                    # prepared 尚未 begin_submission，确定没有发出 POST，可安全释放。
+                    job_id = str(attempt["job_id"])
+                    if self._release_prepared_attempt(
+                        job_id, reason="startup_not_submitted"
+                    ):
+                        self._fail_job(
+                            job_id,
+                            "interrupted",
+                            "后端重启，未提交作业已释放",
+                            attempt=attempt,
+                        )
+                    continue
                 if state == "unknown" and not str(attempt.get("remote_job_id") or ""):
                     # 旧版本遗留：无 remote id 的 unknown 无法核对，启动时收口。
                     self._fail_job(

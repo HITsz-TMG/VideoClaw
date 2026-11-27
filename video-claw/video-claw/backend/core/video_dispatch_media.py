@@ -1,6 +1,7 @@
 """4.9：派发时把 canonical 媒体物化为 job 私有运行副本，并在成功后调用发布器。"""
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 from typing import Any, Dict, Mapping
@@ -12,6 +13,8 @@ from core.identity import owner_key
 from core.reference_values import build_media_reference
 from core.workflow_store import ExecutionPublisher
 
+logger = logging.getLogger(__name__)
+
 
 def _copy_to_job_dir(source: str, target: str) -> str:
     os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -19,14 +22,35 @@ def _copy_to_job_dir(source: str, target: str) -> str:
     return target
 
 
-def _materialize_scalar(value: Any, user: Dict[str, Any], target: str) -> str:
+def _materialize_scalar(
+    value: Any,
+    user: Dict[str, Any],
+    target: str,
+    *,
+    fallback_reference: Any = None,
+) -> Any:
     ref = media_refs.materialize(str(value), user)
     if media_refs.is_remote(str(ref)):
         return str(ref)
     local = str(getattr(ref, "local_path", "") or ref)
     if not local or not os.path.isfile(local):
         raise RuntimeError(f"canonical 媒体不可物化: {value}")
-    return _copy_to_job_dir(local, target)
+    copied = _copy_to_job_dir(local, target)
+    # 受管对象（MinIO）的预签名工厂必须随值带到适配器；否则 worker 只看到
+    # job 私有目录的 file:// 路径，跨机推理服务无法读取（迁移环境 500）。
+    reference = getattr(fallback_reference, "reference", None)
+    if reference is None:
+        try:
+            reference = build_media_reference(str(value), user)
+        except Exception:  # noqa: BLE001 - 本地/用户上传件仍可走 file 兼容
+            logger.warning("dispatch media reference unavailable: %s", value, exc_info=True)
+            reference = None
+    resolved = media_refs.ResolvedMedia(
+        copied, public_path=str(value), local_path=copied
+    )
+    if reference is not None:
+        resolved.reference = reference
+    return resolved
 
 
 def prepare_dispatch_job(job: Mapping[str, Any], attempt: Mapping[str, Any]) -> Dict[str, Any]:
@@ -62,7 +86,10 @@ def prepare_dispatch_job(job: Mapping[str, Any], attempt: Mapping[str, Any]) -> 
                 continue  # 已是本次执行物化副本，无需再走 owner 解析
             ext = os.path.splitext(str(value))[1] or ".bin"
             request[field] = _materialize_scalar(
-                value, user, os.path.join(input_root, f"{field}{ext}")
+                value,
+                user,
+                os.path.join(input_root, f"{field}{ext}"),
+                fallback_reference=request.get(field),
             )
     for field, prefix in (
         ("reference_image_paths", "reference_image"),
@@ -80,7 +107,10 @@ def prepare_dispatch_job(job: Mapping[str, Any], attempt: Mapping[str, Any]) -> 
             else:
                 materialized.append(
                     _materialize_scalar(
-                        value, user, os.path.join(input_root, f"{prefix}_{index}{ext}")
+                        value,
+                        user,
+                        os.path.join(input_root, f"{prefix}_{index}{ext}"),
+                        fallback_reference=existing[index] if index < len(existing) else None,
                     )
                 )
         request[field] = materialized

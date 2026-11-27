@@ -21,6 +21,11 @@ def test_prepare_dispatch_job_copies_canonical_inputs_to_job_dir(
         "materialize",
         lambda value, user: SimpleNamespace(local_path=str(source)),
     )
+    monkeypatch.setattr(
+        media,
+        "build_media_reference",
+        lambda value, user: SimpleNamespace(candidates=lambda: ["http://minio.test/media.png"]),
+    )
     job = {
         "job_id": "job-1",
         "source_kind": "workflow",
@@ -45,6 +50,7 @@ def test_prepare_dispatch_job_copies_canonical_inputs_to_job_dir(
     )
     assert "canonical_media" in prepared["snapshot_json"]
     assert "users/abc" not in str(request)
+    assert request["image_path"].reference.candidates() == ["http://minio.test/media.png"]
 
 
 def test_prepare_dispatch_job_refreshes_audio_candidates(tmp_path, monkeypatch):
@@ -143,3 +149,44 @@ def test_publish_dispatch_result_uses_existing_publisher(monkeypatch, tmp_path):
     assert clip["selected"].endswith("out.mp4")
     assert called["init"]["session_id"] == "sid-1"
     assert called["init"]["execution_id"] == "ex-1"
+
+
+def test_materialized_reference_is_visible_to_sglang_adapter(tmp_path, monkeypatch):
+    from models.custom_video import CustomVideoClient
+
+    source = tmp_path / "source.png"
+    source.write_bytes(b"image")
+    work_root = tmp_path / "work"
+    monkeypatch.setattr(media, "execution_work_root", lambda *args: str(work_root))
+    monkeypatch.setattr(
+        media.media_refs,
+        "materialize",
+        lambda value, user: SimpleNamespace(local_path=str(source)),
+    )
+    monkeypatch.setattr(
+        media,
+        "build_media_reference",
+        lambda value, user: SimpleNamespace(candidates=lambda: ["http://minio.test/assets/scene.png"]),
+    )
+    job = {
+        "job_id": "job-2",
+        "source_kind": "workflow",
+        "source_id": "sid-1",
+        "execution_id": "ex-2",
+        "snapshot_json": {
+            "owner_login": "alice",
+            "request": {"save_path": str(work_root / "out.mp4")},
+            "canonical_media": {"image_path": "/code/result/_media/assets/scene.png"},
+        },
+    }
+    request = prepare_dispatch_job(job, {"attempt_id": "a2"})["snapshot_json"]["request"]
+    value = request["image_path"]
+    assert value.reference.candidates() == ["http://minio.test/assets/scene.png"]
+
+    class Adapter:
+        def _file_uri(self, path):
+            return "file://" + str(path)
+
+    uris = CustomVideoClient._reference_uris(Adapter(), value)
+    assert uris[0] == "http://minio.test/assets/scene.png"
+    assert uris[1].startswith("file://")

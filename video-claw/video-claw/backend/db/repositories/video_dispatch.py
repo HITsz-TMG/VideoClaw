@@ -444,6 +444,26 @@ class VideoDispatchRepo:
                 )
                 return {str(row["instance_id"]) for row in cur.fetchall()}
 
+    def list_active_slots(self) -> List[Dict[str, Any]]:
+        """诊断用：列出所有仍有 active attempt 的物理槽（不返回 snapshot/提示词）。"""
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT s.resource_key, s.active_attempt_id, s.quarantine_reason,
+                           a.job_id, a.instance_id, a.submission_state, a.remote_job_id,
+                           a.started_at, j.owner, j.profile_id, j.state AS job_state,
+                           j.error_json
+                      FROM video_resource_slots s
+                      LEFT JOIN video_dispatch_attempts a
+                        ON a.attempt_id = s.active_attempt_id
+                      LEFT JOIN video_dispatch_jobs j ON j.job_id = a.job_id
+                     WHERE s.active_attempt_id IS NOT NULL
+                     ORDER BY s.resource_key
+                    """
+                )
+                return list(cur.fetchall())
+
     def list_quarantined(self) -> List[Dict[str, Any]]:
         with transaction() as conn:
             with conn.cursor() as cur:
@@ -471,6 +491,7 @@ class VideoDispatchRepo:
         reason: str = "",
         expected_attempt_id: Optional[str] = None,
         expected_remote_job_id: Optional[str] = None,
+        expected_submission_state: Optional[str] = None,
         force: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """管理员核对后释放隔离槽；remote 未确认时必须显式 force。"""
@@ -492,9 +513,25 @@ class VideoDispatchRepo:
                 remote_job_id = None
                 submission_state = None
                 if attempt_id:
+                    # 与 begin_submission 统一锁序：slot -> job -> attempt，
+                    # 避免释放事务持 attempt 等 job、派发事务持 job 等 attempt。
+                    cur.execute(
+                        "SELECT job_id FROM video_dispatch_attempts "
+                        "WHERE attempt_id = %s",
+                        (attempt_id,),
+                    )
+                    meta = cur.fetchone()
+                    if meta:
+                        job_id = str(meta["job_id"])
+                        cur.execute(
+                            "SELECT job_id FROM video_dispatch_jobs "
+                            "WHERE job_id = %s FOR UPDATE",
+                            (job_id,),
+                        )
                     cur.execute(
                         "SELECT job_id, remote_job_id, submission_state "
-                        "FROM video_dispatch_attempts WHERE attempt_id = %s",
+                        "FROM video_dispatch_attempts WHERE attempt_id = %s "
+                        "FOR UPDATE",
                         (attempt_id,),
                     )
                     row = cur.fetchone()
@@ -510,6 +547,13 @@ class VideoDispatchRepo:
                 if expected_attempt_id and str(expected_attempt_id) != str(attempt_id or ""):
                     raise QuarantineReleaseConflict(
                         "attempt_mismatch", "隔离槽已被新的 attempt 替换，请刷新后重试"
+                    )
+                if expected_submission_state and (
+                    str(submission_state or "") != str(expected_submission_state)
+                ):
+                    raise QuarantineReleaseConflict(
+                        "submission_state_mismatch",
+                        f"提交状态已变为 {submission_state or '空'}，请刷新后重试",
                     )
                 if remote_job_id and expected_remote_job_id is None:
                     raise QuarantineReleaseConflict(
@@ -534,7 +578,8 @@ class VideoDispatchRepo:
                     cur.execute(
                         "UPDATE video_dispatch_attempts "
                         "SET submission_state = 'terminal', finished_at = %s, "
-                        "error_json = %s WHERE attempt_id = %s",
+                        "error_json = %s WHERE attempt_id = %s "
+                        "AND submission_state = %s",
                         (
                             now_ms(),
                             jsonb({
@@ -545,8 +590,14 @@ class VideoDispatchRepo:
                                 "forced": bool(force),
                             }),
                             attempt_id,
+                            submission_state,
                         ),
                     )
+                    if cur.rowcount != 1:
+                        raise QuarantineReleaseConflict(
+                            "submission_state_mismatch",
+                            "提交状态在释放前发生变化，请刷新后重试",
+                        )
                 if job_id:
                     # failed 可补审计；succeeded/cancelled 业务终态不被覆盖。
                     cur.execute(
@@ -903,8 +954,9 @@ class VideoDispatchRepo:
         """
         with transaction() as conn:
             with conn.cursor() as cur:
-                # 与 release_quarantine 保持 slot -> attempt 的锁顺序，避免与管理
-                # 员释放隔离槽并发时形成环。
+                # 与 release_quarantine 都先锁 slot；release_quarantine 后续按
+                # slot -> job -> attempt 加锁，本方法只锁 slot -> attempt，
+                # 不会与 begin_submission 的 job -> attempt 形成循环等待。
                 cur.execute(
                     "SELECT resource_key, token FROM video_resource_slots "
                     "WHERE active_attempt_id = %s FOR UPDATE",

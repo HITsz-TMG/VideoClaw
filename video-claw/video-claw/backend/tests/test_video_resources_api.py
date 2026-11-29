@@ -457,6 +457,222 @@ def test_admin_can_release_quarantined_slot(client):
     assert released.json()["released"] is True
     assert "gpu-quarantine" not in repo.quarantined_resource_keys()
 
+def test_admin_can_list_active_slot_and_release_safe_quarantine(client):
+    repo = VideoDispatchRepo()
+    owner = make_owner_key(f"safe-{uuid.uuid4().hex[:8]}")
+    job = repo.enqueue_batch(
+        owner=owner,
+        batch_id="safe-release",
+        jobs=[
+            {
+                "request_key": "safe-release",
+                "item_id": "seg",
+                "source_kind": "workflow",
+                "execution_id": "exec-safe",
+                "dispatch_mode": "auto",
+                "profile_id": "p1",
+                "snapshot_json": {"prompt": "demo"},
+            }
+        ],
+    ).jobs[0]
+    attempt = repo.reserve(
+        job_id=job["job_id"],
+        resource_key="gpu-safe",
+        instance_id="i-safe",
+        boot_id="boot-safe",
+    )
+    assert repo.quarantine_slot(
+        resource_key="gpu-safe", reason="submit_unknown", only_with_attempt=True
+    )
+    admin = {"X-User-Login-Name": "admin"}
+    diagnostics = client.get("/api/video/resources/diagnostics", headers=admin)
+    assert diagnostics.status_code == 200
+    active = diagnostics.json()["active_slots"]
+    assert any(item["resource_key"] == "gpu-safe" for item in active)
+
+    denied = client.post(
+        "/api/video/resources/quarantine/release-safe",
+        json={"confirmed": False},
+        headers=admin,
+    )
+    assert denied.status_code == 400
+
+    released = client.post(
+        "/api/video/resources/quarantine/release-safe",
+        json={"confirmed": True, "reason": "确认无远端任务"},
+        headers=admin,
+    )
+    assert released.status_code == 200, released.text
+    assert any(item["resource_key"] == "gpu-safe" for item in released.json()["released"])
+    assert repo.count_inflight() == 0
+
+
+def test_release_safe_skips_unknown_and_remote_id(client):
+    repo = VideoDispatchRepo()
+    owner = make_owner_key(f"safe-skip-{uuid.uuid4().hex[:8]}")
+
+    def make_attempt(resource_key: str, state: str):
+        job = repo.enqueue_batch(
+            owner=owner,
+            batch_id=resource_key,
+            jobs=[
+                {
+                    "request_key": resource_key,
+                    "item_id": "seg",
+                    "source_kind": "workflow",
+                    "execution_id": f"exec-{resource_key}",
+                    "dispatch_mode": "auto",
+                    "profile_id": "p1",
+                    "snapshot_json": {"prompt": "demo"},
+                }
+            ],
+        ).jobs[0]
+        attempt = repo.reserve(
+            job_id=job["job_id"],
+            resource_key=resource_key,
+            instance_id="i-safe",
+            boot_id="boot-safe",
+        )
+        if state == "unknown":
+            repo.mark_attempt_unknown(attempt_id=attempt["attempt_id"], reason="test")
+        else:
+            repo.record_submitted(
+                attempt_id=attempt["attempt_id"], remote_job_id="remote-keep"
+            )
+        repo.quarantine_slot(
+            resource_key=resource_key, reason="submit_unknown", only_with_attempt=True
+        )
+        return attempt
+
+    unknown = make_attempt("gpu-unknown", "unknown")
+    remote = make_attempt("gpu-remote", "remote")
+    admin = {"X-User-Login-Name": "admin"}
+
+    forbidden = client.post(
+        "/api/video/resources/quarantine/release-safe",
+        json={"confirmed": True},
+        headers={"X-User-Login-Name": "owner"},
+    )
+    assert forbidden.status_code == 403
+
+    result = client.post(
+        "/api/video/resources/quarantine/release-safe",
+        json={"confirmed": True, "reason": "测试"},
+        headers=admin,
+    )
+    assert result.status_code == 200, result.text
+    payload = result.json()
+    assert payload["released"] == []
+    reasons = {item["resource_key"]: item["reason"] for item in payload["skipped"]}
+    assert reasons["gpu-unknown"] == "not_prepared"
+    assert reasons["gpu-remote"] == "remote_job_id_present"
+    assert repo.count_inflight() == 2
+    assert repo.get_attempt(unknown["attempt_id"])["submission_state"] == "unknown"
+    assert repo.get_attempt(remote["attempt_id"])["remote_job_id"] == "remote-keep"
+
+
+def test_single_release_checks_expected_submission_state(client):
+    repo = VideoDispatchRepo()
+    owner = make_owner_key(f"single-state-{uuid.uuid4().hex[:8]}")
+    job = repo.enqueue_batch(
+        owner=owner,
+        batch_id="single-state",
+        jobs=[
+            {
+                "request_key": "single-state",
+                "item_id": "seg",
+                "source_kind": "workflow",
+                "execution_id": "exec-single-state",
+                "dispatch_mode": "auto",
+                "profile_id": "p1",
+                "snapshot_json": {"prompt": "demo"},
+            }
+        ],
+    ).jobs[0]
+    attempt = repo.reserve(
+        job_id=job["job_id"],
+        resource_key="gpu-single-state",
+        instance_id="i-safe",
+        boot_id="boot-safe",
+    )
+    repo.mark_attempt_unknown(attempt_id=attempt["attempt_id"], reason="test")
+    repo.quarantine_slot(
+        resource_key="gpu-single-state", reason="submit_unknown", only_with_attempt=True
+    )
+    admin = {"X-User-Login-Name": "admin"}
+
+    mismatch = client.post(
+        "/api/video/resources/quarantine/release",
+        json={
+            "resource_key": "gpu-single-state",
+            "expected_attempt_id": attempt["attempt_id"],
+            "expected_submission_state": "prepared",
+        },
+        headers=admin,
+    )
+    assert mismatch.status_code == 409
+    assert mismatch.json()["detail"]["error_code"] == "submission_state_mismatch"
+    assert repo.count_inflight() == 1
+
+    released = client.post(
+        "/api/video/resources/quarantine/release",
+        json={
+            "resource_key": "gpu-single-state",
+            "expected_attempt_id": attempt["attempt_id"],
+            "expected_submission_state": "unknown",
+        },
+        headers=admin,
+    )
+    assert released.status_code == 200, released.text
+    assert repo.count_inflight() == 0
+
+
+def test_release_safe_rechecks_state_after_stale_prepared_snapshot(
+    client, monkeypatch
+):
+    repo = VideoDispatchRepo()
+    owner = make_owner_key(f"safe-race-{uuid.uuid4().hex[:8]}")
+    job = repo.enqueue_batch(
+        owner=owner,
+        batch_id="safe-race",
+        jobs=[
+            {
+                "request_key": "safe-race",
+                "item_id": "seg",
+                "source_kind": "workflow",
+                "execution_id": "exec-safe-race",
+                "dispatch_mode": "auto",
+                "profile_id": "p1",
+                "snapshot_json": {"prompt": "demo"},
+            }
+        ],
+    ).jobs[0]
+    attempt = repo.reserve(
+        job_id=job["job_id"],
+        resource_key="gpu-race",
+        instance_id="i-safe",
+        boot_id="boot-safe",
+    )
+    repo.quarantine_slot(
+        resource_key="gpu-race", reason="submit_unknown", only_with_attempt=True
+    )
+    stale = repo.list_quarantined()
+    assert stale[0]["submission_state"] == "prepared"
+    assert repo.begin_submission(job_id=job["job_id"], attempt_id=attempt["attempt_id"])
+    monkeypatch.setattr(VideoDispatchRepo, "list_quarantined", lambda self: stale)
+
+    result = client.post(
+        "/api/video/resources/quarantine/release-safe",
+        json={"confirmed": True, "reason": "模拟 TOCTOU"},
+        headers={"X-User-Login-Name": "admin"},
+    )
+    assert result.status_code == 200, result.text
+    assert result.json()["released"] == []
+    assert result.json()["skipped"][0]["reason"] == "submission_state_mismatch"
+    assert repo.count_inflight() == 1
+    assert repo.get_attempt(attempt["attempt_id"])["submission_state"] == "submitting"
+
+
 def test_job_cancel_is_owner_scoped(client, monkeypatch):
     from types import SimpleNamespace
 

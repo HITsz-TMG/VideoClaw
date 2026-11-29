@@ -294,7 +294,13 @@ class QuarantineReleaseRequest(BaseModel):
     reason: str = ""
     expected_attempt_id: Optional[str] = None
     expected_remote_job_id: Optional[str] = None
+    expected_submission_state: Optional[str] = None
     force: bool = False
+
+
+class QuarantineReleaseSafeRequest(BaseModel):
+    reason: str = ""
+    confirmed: bool = False
 
 
 @router.get("/api/video/resources/diagnostics")
@@ -322,8 +328,28 @@ async def get_video_resource_diagnostics(
                 "age_ms": max(0, now_ms - int(started_at)) if started_at else None,
             }
         )
+    active = []
+    for row in repo.list_active_slots():
+        started_at = row.get("started_at")
+        active.append(
+            {
+                "resource_key": row.get("resource_key"),
+                "attempt_id": row.get("active_attempt_id"),
+                "quarantine_reason": row.get("quarantine_reason"),
+                "job_id": row.get("job_id"),
+                "instance_id": row.get("instance_id"),
+                "submission_state": row.get("submission_state"),
+                "remote_job_id": row.get("remote_job_id"),
+                "owner": row.get("owner"),
+                "profile_id": row.get("profile_id"),
+                "job_state": row.get("job_state"),
+                "error_detail": row.get("error_json"),
+                "age_ms": max(0, now_ms - int(started_at)) if started_at else None,
+            }
+        )
     return {
         "quarantined": items,
+        "active_slots": active,
         "deleting_sources": [
             {"source_kind": kind, "source_id": source_id}
             for kind, source_id in repo.list_source_deleting()
@@ -360,6 +386,7 @@ async def release_video_quarantine(
             reason=req.reason,
             expected_attempt_id=req.expected_attempt_id,
             expected_remote_job_id=req.expected_remote_job_id,
+            expected_submission_state=req.expected_submission_state,
             force=bool(req.force),
         )
     except QuarantineReleaseConflict as exc:
@@ -374,6 +401,71 @@ async def release_video_quarantine(
     if released is None:
         raise HTTPException(status_code=404, detail="quarantined resource not found")
     return released
+
+
+@router.post("/api/video/resources/quarantine/release-safe")
+async def release_safe_quarantine(
+    req: QuarantineReleaseSafeRequest,
+    user: CurrentUser = Depends(require_admin),
+):
+    """批量释放没有远端 job id 的隔离槽；有 remote id 的必须逐条核对。"""
+    if not req.confirmed:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "confirmation_required",
+                "reason": "批量释放必须显式确认",
+            },
+        )
+    from db.repositories.video_dispatch import QuarantineReleaseConflict
+
+    repo = VideoDispatchRepo()
+    released = []
+    skipped = []
+    for row in repo.list_quarantined():
+        if row.get("remote_job_id"):
+            skipped.append(
+                {
+                    "resource_key": row.get("resource_key"),
+                    "reason": "remote_job_id_present",
+                }
+            )
+            continue
+        if str(row.get("submission_state") or "") != "prepared":
+            # prepared 才能证明尚未 POST；submitting/unknown 必须逐槽人工确认。
+            skipped.append(
+                {
+                    "resource_key": row.get("resource_key"),
+                    "reason": "not_prepared",
+                    "submission_state": row.get("submission_state"),
+                }
+            )
+            continue
+        try:
+            result = repo.release_quarantine(
+                resource_key=str(row.get("resource_key") or ""),
+                released_by=str(user.login),
+                reason=req.reason or "管理员批量释放无远端 ID 的隔离槽",
+                expected_attempt_id=row.get("active_attempt_id"),
+                expected_remote_job_id=None,
+                expected_submission_state="prepared",
+                force=False,
+            )
+        except QuarantineReleaseConflict as exc:
+            skipped.append(
+                {
+                    "resource_key": row.get("resource_key"),
+                    "reason": exc.code,
+                }
+            )
+            continue
+        if result is None:
+            skipped.append(
+                {"resource_key": row.get("resource_key"), "reason": "not_found"}
+            )
+        else:
+            released.append(result)
+    return {"released": released, "skipped": skipped}
 
 
 @router.get("/api/video/resources/summary")

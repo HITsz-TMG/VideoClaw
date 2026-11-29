@@ -267,6 +267,59 @@ def test_concurrent_enqueue_respects_capacity(owner: str):
             assert cur.fetchone()["count"] == 1
 
 
+def test_release_quarantine_single_winner_and_attempt_mismatch(owner: str):
+    repo = VideoDispatchRepo()
+    job = repo.enqueue_batch(
+        owner=owner,
+        batch_id="release-race",
+        jobs=[_job("release-race", "seg")],
+    ).jobs[0]
+    attempt = repo.reserve(
+        job_id=job["job_id"],
+        resource_key="gpu-release",
+        instance_id="sglang-01",
+        boot_id="boot-old",
+    )
+    repo.quarantine_slot(
+        resource_key="gpu-release", reason="submit_unknown", only_with_attempt=True
+    )
+    with pytest.raises(Exception) as mismatch:
+        repo.release_quarantine(
+            resource_key="gpu-release",
+            released_by="admin",
+            expected_attempt_id="not-the-attempt",
+        )
+    assert getattr(mismatch.value, "code", "") == "attempt_mismatch"
+    assert repo.count_inflight() == 1
+
+    barrier = threading.Barrier(2)
+    results = []
+    errors = []
+
+    def release_once():
+        barrier.wait()
+        try:
+            results.append(
+                repo.release_quarantine(
+                    resource_key="gpu-release",
+                    released_by="admin",
+                    expected_attempt_id=attempt["attempt_id"],
+                    expected_submission_state="prepared",
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - 并发冲突是允许的结果
+            errors.append(exc)
+
+    threads = [threading.Thread(target=release_once) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5)
+    assert all(not thread.is_alive() for thread in threads)
+    assert len([item for item in results if item]) == 1
+    assert repo.count_inflight() == 0
+
+
 def test_startup_recovery_quarantines_without_releasing(owner: str):
     repo = VideoDispatchRepo()
     job = repo.enqueue_batch(

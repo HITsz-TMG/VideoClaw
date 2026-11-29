@@ -1,11 +1,33 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, Loader2, Pause, Play, RefreshCw, Save } from 'lucide-react';
+import { AlertTriangle, Loader2, Pause, Play, RefreshCw, Save, Trash2 } from 'lucide-react';
 import { apiFetch } from '@/lib/identityGuard';
 import { fetchVideoProfiles, type VideoProfilesPayload } from '@/lib/videoPools';
 
 /** 管理员视频资源池：YAML 原文编辑 + expected_revision 保存 + 排空/停用动作。 */
+
+type DiagnosticSlot = {
+  resource_key?: string;
+  attempt_id?: string;
+  quarantine_reason?: string;
+  job_id?: string;
+  instance_id?: string;
+  submission_state?: string;
+  remote_job_id?: string | null;
+  owner?: string;
+  profile_id?: string;
+  job_state?: string;
+  age_ms?: number | null;
+};
+
+type Diagnostics = {
+  quarantined?: DiagnosticSlot[];
+  active_slots?: DiagnosticSlot[];
+  deleting_sources?: unknown[];
+  inflight?: number;
+};
+
 export default function VideoPoolSection({ isAdmin }: { isAdmin: boolean }) {
   const [payload, setPayload] = useState<VideoProfilesPayload | null>(null);
   const [revision, setRevision] = useState('');
@@ -14,7 +36,7 @@ export default function VideoPoolSection({ isAdmin }: { isAdmin: boolean }) {
   const [busy, setBusy] = useState('');
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const [diagnostics, setDiagnostics] = useState<{ quarantined?: unknown[]; deleting_sources?: unknown[] } | null>(null);
+  const [diagnostics, setDiagnostics] = useState<Diagnostics | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -76,11 +98,59 @@ export default function VideoPoolSection({ isAdmin }: { isAdmin: boolean }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body || {}),
       });
-      if (!resp.ok) throw new Error('操作失败');
+      if (!resp.ok) {
+        const detail = await resp.json().catch(() => ({}));
+        const reason = typeof detail?.detail === 'object' ? detail.detail?.reason : detail?.detail;
+        throw new Error(reason || '操作失败');
+      }
       setMessage('操作已生效');
       await load();
     } catch (e: unknown) {
       setError((e as Error)?.message || '操作失败');
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const releaseSlot = async (item: DiagnosticSlot) => {
+    if (!item.resource_key) return;
+    if (item.remote_job_id) {
+      setError('该槽仍有远端 job id，必须先确认远端终态，不能直接释放');
+      return;
+    }
+    if (!window.confirm(`释放隔离槽 ${item.resource_key}？当前状态 ${item.submission_state || 'unknown'}，请确认 Pika 端没有对应任务后再继续。`)) return;
+    await action('/api/video/resources/quarantine/release', {
+      resource_key: item.resource_key,
+      reason: '管理员确认无远端 job id 后释放',
+      expected_attempt_id: item.attempt_id,
+      expected_remote_job_id: null,
+      expected_submission_state: item.submission_state,
+      force: false,
+    });
+  };
+
+  const releaseSafeSlots = async () => {
+    if (!window.confirm('只释放 prepared（确定尚未提交）的隔离槽？unknown/submitting 会跳过，带 remote_job_id 的槽也跳过。')) return;
+    setBusy('release-safe');
+    setError('');
+    try {
+      const resp = await apiFetch('/api/video/resources/quarantine/release-safe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          confirmed: true,
+          reason: '管理员批量释放 prepared 隔离槽',
+        }),
+      });
+      if (!resp.ok) {
+        const detail = await resp.json().catch(() => ({}));
+        throw new Error(detail?.detail?.reason || detail?.detail || '批量释放失败');
+      }
+      const data = await resp.json();
+      setMessage(`已释放 ${data.released?.length || 0} 个，跳过 ${data.skipped?.length || 0} 个`);
+      await load();
+    } catch (e: unknown) {
+      setError((e as Error)?.message || '批量释放失败');
     } finally {
       setBusy('');
     }
@@ -146,9 +216,46 @@ export default function VideoPoolSection({ isAdmin }: { isAdmin: boolean }) {
             ))}
           </div>
           {diagnostics && (
-            <p className="text-[11px] text-gray-500">
-              诊断：隔离槽 {diagnostics.quarantined?.length || 0} · 删除中来源 {diagnostics.deleting_sources?.length || 0}
-            </p>
+            <div className="rounded-xl border border-amber-100 bg-amber-50/40 p-3 text-[11px] text-gray-600">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  诊断：活动槽 {diagnostics.active_slots?.length || 0} · 隔离槽 {diagnostics.quarantined?.length || 0} · 在途 {diagnostics.inflight || 0} · 删除中来源 {diagnostics.deleting_sources?.length || 0}
+                </span>
+                {isAdmin && (diagnostics.quarantined || []).some(item => !item.remote_job_id && item.submission_state === 'prepared') && (
+                  <button
+                    type="button"
+                    disabled={!!busy}
+                    onClick={() => void releaseSafeSlots()}
+                    className="inline-flex items-center gap-1 rounded bg-white px-2 py-1 text-[10px] text-amber-700 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3 w-3" />释放 prepared 隔离槽
+                  </button>
+                )}
+              </div>
+              {(diagnostics.quarantined || []).length > 0 && (
+                <div className="space-y-1">
+                  {(diagnostics.quarantined || []).map(item => (
+                    <div key={`${item.resource_key}-${item.attempt_id}`} className="flex flex-wrap items-center gap-2 rounded bg-white/80 px-2 py-1">
+                      <span className="font-mono">{item.resource_key}</span>
+                      <span>{item.instance_id || '-'}</span>
+                      <span>job={item.job_id || '-'}</span>
+                      <span>state={item.submission_state || item.job_state || '-'}</span>
+                      <span>remote={item.remote_job_id || '无'}</span>
+                      {isAdmin && !item.remote_job_id && (
+                        <button
+                          type="button"
+                          disabled={!!busy}
+                          onClick={() => void releaseSlot(item)}
+                          className="ml-auto rounded bg-amber-100 px-2 py-0.5 text-[10px] text-amber-800 disabled:opacity-50"
+                        >
+                          释放
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
           <div className="flex flex-wrap gap-2">
             <button disabled={!isAdmin || !!busy} onClick={() => void action('/api/video/dispatch/stop')} className="inline-flex items-center gap-1 rounded-lg bg-amber-50 px-3 py-1.5 text-xs text-amber-700"><Pause className="h-3.5 w-3.5" />停用新派发</button>

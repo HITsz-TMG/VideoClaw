@@ -69,6 +69,7 @@
 | `Qwen-Image-2.1/vLLM-Omni-Image-Generation-API.md` / `.html` | vLLM-Omni `/v1/images/generations` 协议参考（文生图端点字段表） |
 | `Qwen-Image-2.1/vLLM-Omni-Image-Edit-API.md` / `.html` | vLLM-Omni `/v1/images/edits` 协议参考（图生图 multipart 字段表与限制） |
 | `迁移机配置参考：MiniMax-H3 完整 config.md` | 推理机分离部署时的完整 `config.yaml` 模板与自检命令 |
+| `video-dispatch-operations.md` | 视频资源池诊断、隔离槽释放、排空/停用接口与 SQL 兜底操作 |
 | `tips.md` | 打包迁移（tar 排除清单）等运维小抄 |
 
 ## 五、旧路径对照（2026-10-12 目录重整）

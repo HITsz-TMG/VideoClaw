@@ -9,6 +9,7 @@ DISPATCH_STAGE = "video_generation"
 
 POOL_NOT_READY = "pool_not_ready"
 POOL_INCOMPATIBLE = "pool_incompatible"
+PARAMETER_INVALID = "parameter_invalid"
 SELECTED_POOL_NOT_READY = "selected_pool_not_ready"
 POOL_UNAVAILABLE = "pool_unavailable"
 DISPATCH_DISABLED = "dispatch_disabled"
@@ -26,6 +27,7 @@ ACTION_RETRY = "retry"
 HTTP_STATUS_BY_ERROR = {
     POOL_NOT_READY: 409,
     POOL_INCOMPATIBLE: 409,
+    PARAMETER_INVALID: 400,
     SELECTED_POOL_NOT_READY: 409,
     POOL_UNAVAILABLE: 409,
     DISPATCH_DISABLED: 409,
@@ -113,6 +115,7 @@ __all__ = [
     "POOL_CONFIGURATION_ERROR",
     "POOL_INCOMPATIBLE",
     "POOL_NOT_READY",
+    "PARAMETER_INVALID",
     "POOL_UNAVAILABLE",
     "QUEUE_FULL",
     "QUEUE_TIMEOUT",

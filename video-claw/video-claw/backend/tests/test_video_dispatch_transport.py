@@ -7,7 +7,11 @@ import httpx
 import pytest
 
 from core.video_generation_service import GrantError, default_grant_service
-from models.custom_video import CustomVideoClient, VideoSubmissionUnknown
+from models.custom_video import (
+    CustomVideoClient,
+    VideoSubmissionRejected,
+    VideoSubmissionUnknown,
+)
 
 
 def _meta(api_mode: str = "async"):
@@ -87,6 +91,29 @@ def test_unknown_submission_never_tries_another_create_variant(tmp_path, handler
                 resolution="768P",
             )
         assert calls.count("POST") == 1
+    finally:
+        client._client.close()
+
+
+def test_4xx_after_create_variants_is_rejected(tmp_path):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        return httpx.Response(400, json={"detail": "invalid reference"})
+
+    client = _client(handler)
+    try:
+        with pytest.raises(VideoSubmissionRejected) as exc:
+            client.generate_video(
+                prompt="demo",
+                image_path=None,
+                save_path=str(tmp_path / "out.mp4"),
+                duration=4,
+                resolution="768P",
+            )
+        assert exc.value.status_code == 400
+        assert calls.count("POST") > 1
     finally:
         client._client.close()
 

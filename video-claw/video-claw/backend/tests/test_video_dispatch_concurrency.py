@@ -4,6 +4,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from collections import Counter
 from typing import Any, Dict, List
 
 from core.video_dispatch_service import (
@@ -97,6 +98,7 @@ class _Remote:
     def __init__(self) -> None:
         self.submits: List[str] = []
         self.lock = threading.Lock()
+        self.completed = set()
 
     def factory(self, instance, job):
         return _Transport(self, instance, job)
@@ -114,10 +116,15 @@ class _Transport:
             return SubmitOutcome("accepted", remote_job_id=f"r-{len(self.remote.submits)}")
 
     def poll(self, *, attempt, instance, job):
+        if str(attempt.get("attempt_id")) in self.remote.completed:
+            return PollOutcome("success")
         return PollOutcome("pending")
 
     def download(self, *, attempt, instance, job):
-        return {"save_path": f"/tmp/{attempt['remote_job_id']}.mp4"}
+        path = f"/tmp/{attempt['remote_job_id']}.mp4"
+        with open(path, "wb") as stream:
+            stream.write(b"f8-video")
+        return {"save_path": path}
 
     def cancel(self, *, attempt, instance, job):
         return True
@@ -155,11 +162,18 @@ def _enqueue(service: DispatchService, owner: str, count: int = 1, profile_id: s
 
 
 def test_f8a_eight_owners_two_slots_wait_fairly():
+    barrier = threading.Barrier(8)
     data = _data([_instance("i1", "gpu-1"), _instance("i2", "gpu-2")], [_profile("p1", ["i1", "i2"])])
     service = _service(data)
     _qualify(service._repo, data)
-    for index in range(8):
-        _enqueue(service, f"u{index}", 2)
+    def submit(owner):
+        barrier.wait()
+        _enqueue(service, owner, 2)
+    threads = [threading.Thread(target=submit, args=(f"u{index}",)) for index in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
     remote = _Remote()
     report = service.dispatch_once(remote.factory)
     assert report.posts == 2
@@ -167,6 +181,7 @@ def test_f8a_eight_owners_two_slots_wait_fairly():
     assert service._repo.count_queued() == 14
     active = service._repo.list_active_attempts()
     assert len({row["resource_key"] for row in active}) == 2
+    assert len({row["owner"] for row in active}) == 2
 
 
 def test_f8b_four_pools_use_eight_slots_and_one_owner_result_each():
@@ -186,23 +201,30 @@ def test_f8b_four_pools_use_eight_slots_and_one_owner_result_each():
     assert report.posts == 8
     assert len(remote.submits) == 8
     assert service._repo.count_queued() == 0
+    jobs = [service._repo.get_job(row["job_id"]) for row in service._repo.list_jobs_by_states(("remote_queued", "running"))]
+    assert Counter((row["owner"], row["execution_id"]) for row in jobs) == Counter(
+        (f"u{index}", f"b-u{index}-{row['batch_id'].split('-')[-1]}") for index, row in enumerate(jobs))
 
 
-def test_f8c_zero_ready_posts_nothing_and_reports_waiting():
+def test_f8c_zero_ready_is_rejected_before_enqueue(monkeypatch):
+    from types import SimpleNamespace
+    from api.routers.workflow import _preflight_auto_video_pool
     data = _data([_instance("i1", "gpu-1")], [_profile("p1", ["i1"])])
     service = _service(data)
-    # 不写资格，模拟零就绪
+    monkeypatch.setattr("core.video_dispatch_runtime.get_dispatch_runtime", lambda: SimpleNamespace(service=service))
+    before = service._repo.count_queued()
     for index in range(8):
-        _enqueue(service, f"u{index}", 1)
-    remote = _Remote()
-    report = service.dispatch_once(remote.factory)
-    assert report.posts == 0
-    assert service._repo.count_queued() == 8
+        try:
+            _preflight_auto_video_pool("video_generation", {"video_generation_mode": "first_frame"})
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 409
+        else:
+            raise AssertionError("零就绪预检必须拒绝")
+    assert service._repo.count_queued() == before
     assert service._repo.active_resource_keys() == set()
-    assert all(service.job_phase(row["job_id"]) == "waiting_pool_unavailable" for row in service._repo.list_queued())
 
 
-def test_f8e_first_round_rotates_owners_without_duplicate_grants():
+def test_f8e_cross_round_owner_and_session_fairness():
     data = _data(
         [_instance("i1", "gpu-1"), _instance("i2", "gpu-2"), _instance("i3", "gpu-3"), _instance("i4", "gpu-4")],
         [_profile("p1", ["i1", "i2", "i3", "i4"])],
@@ -216,18 +238,59 @@ def test_f8e_first_round_rotates_owners_without_duplicate_grants():
     owners = [service._repo.get_job(job_id)["owner"] for job_id in remote.submits]
     assert len(owners) == 4
     assert len(set(owners)) == 4
+    active_ids = {row["attempt_id"] for row in service._repo.list_active_attempts()}
+    assert len(active_ids) == 4
+    remote.completed.update(active_ids)
+    reconciled = service.reconcile_once(remote.factory)
+    assert reconciled.completed == 4, (reconciled.events, [(row["attempt_id"], row["postprocess_state"], row["submission_state"], row.get("slot_token")) for row in service._repo.list_active_attempts()])
+    assert service._repo.count_inflight() == 0
+    second = service.dispatch_once(remote.factory)
+    assert second.posts == 4
+    owners2 = [service._repo.get_job(job_id)["owner"] for job_id in remote.submits[4:]]
+    assert set(owners2).isdisjoint(owners)
+    assert len(set(owners2)) == 4
+
+    # 同owner两会话：第一轮后下一轮必须换另一个source。
+    small = _data([_instance("if1", "gpu-fair")], [_profile("pf1", ["if1"])])
+    fair = _service(small)
+    _qualify(fair._repo, small)
+    for source in ("session-a", "session-b"):
+        jobs = [{"request_key": source, "item_id": "i", "source_kind": "workflow", "source_id": source,
+                 "execution_id": source, "dispatch_mode": "auto", "profile_id": "pf1", "profile_revision": 1,
+                 "snapshot_json": {"mode": "first_frame", "members": ["if1"], "request": {"prompt": "x"}}}]
+        fair.enqueue_batch(owner="same", batch_id=source, jobs=jobs, queue_timeout_seconds=60, max_queued_jobs=10)
+    r1 = _Remote()
+    baseline_inflight = fair._repo.count_inflight()
+    fair.dispatch_once(r1.factory)
+    first_source = fair._repo.get_job(r1.submits[0])["source_id"]
+    fair_attempts = [row for row in fair._repo.list_active_attempts() if row["profile_id"] == "pf1"]
+    r1.completed.update(row["attempt_id"] for row in fair_attempts)
+    reconciled = fair.reconcile_once(r1.factory)
+    assert reconciled.completed == 1, reconciled.events
+    assert fair._repo.count_inflight() == baseline_inflight
+    fair.dispatch_once(r1.factory)
+    assert fair._repo.get_job(r1.submits[1])["source_id"] != first_source
 
 
-def test_f8d_drain_fails_unstarted_jobs_without_posts():
+def test_f8d_temporary_drain_preserves_queue_and_deadline():
     data = _data([_instance("i1", "gpu-1")], [_profile("p1", ["i1"])])
     service = _service(data)
     _qualify(service._repo, data)
     for index in range(8):
         _enqueue(service, f"u{index}", 1)
+    before = {row["job_id"]: row["queue_deadline_at"] for row in service._repo.list_queued()}
     result = service.drain_profile("p1")
-    assert result["stopped_queued"] == 8
+    assert result["stopped_queued"] == 0
     remote = _Remote()
     report = service.dispatch_once(remote.factory)
     assert report.posts == 0
-    assert service._repo.count_queued() == 0
+    assert service._repo.count_queued() == 8
     assert service._repo.active_resource_keys() == set()
+    assert all(row["queue_deadline_at"] == before[row["job_id"]] for row in service._repo.list_queued())
+    assert all(service.job_phase(row["job_id"]) == "waiting_pool_unavailable" for row in service._repo.list_queued())
+    service.undrain_profile("p1")
+    assert service.dispatch_once(remote.factory).posts == 1
+    data["video_profiles"][0]["enabled"] = False
+    service.fail_profile_queued("p1")
+    assert service._repo.count_queued() == 0
+    assert all(row["error_json"]["error_code"] == "pool_unavailable" for row in service._repo.list_jobs_by_states(("failed",)))

@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import uuid
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
@@ -24,7 +25,9 @@ from typing import Any, Callable, Deque, Dict, FrozenSet, Iterable, List, Mappin
 
 from psycopg import OperationalError
 
+from config import settings
 from core.video_dispatch import CapacitySnapshot, DispatchJob
+from core.video_send_gate import SEND_GATE, InFlightConfigConflict
 
 from core.video_generation_service import (
     DispatchGrant,
@@ -45,6 +48,8 @@ from core.video_pool_selection import (
     PoolChoice,
     PreparedVideoContract,
     choose_pool,
+    resolve_contract_parameters,
+    strict_integer_issues,
 )
 from core.video_qualification import qualification_is_valid
 from core.video_queue_policy import (
@@ -77,6 +82,15 @@ class DispatchUnavailable(RuntimeError):
 
 class DispatchCrashInjected(RuntimeError):
     """测试用崩溃注入；生产不注册该钩子。"""
+
+
+class PostprocessReviewError(RuntimeError):
+    """管理员后处理核对动作的结构化拒绝。"""
+
+    def __init__(self, code: str, message: str, *, status_code: int = 409):
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
 
 
 @dataclass(frozen=True)
@@ -153,6 +167,7 @@ class PoolResolution:
     contract: PreparedVideoContract
     choice: PoolChoice
     members: Tuple[str, ...] = ()
+    issues: Tuple[Mapping[str, str], ...] = ()
 
     @property
     def error(self) -> str:
@@ -292,6 +307,7 @@ class DispatchService:
         heartbeat_stale_seconds: float = 90.0,
         cancel_grace_seconds: float = 300.0,
         download_attempts: int = 3,
+        compensation_attempts: int = 3,
         max_safe_retries: int = 1,
         sleep: Callable[[float], None] = time.sleep,
         crash_hook: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
@@ -303,6 +319,10 @@ class DispatchService:
         result_publisher: Optional[
             Callable[[Mapping[str, Any], Mapping[str, Any], Any], Any]
         ] = None,
+        publication_recoverer: Optional[
+            Callable[[Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]], Any]
+        ] = None,
+        job_cleanup: Optional[Callable[[str], None]] = None,
     ) -> None:
         self._pool_loader = pool_loader
         self._dispatch_enabled = dispatch_enabled
@@ -311,7 +331,7 @@ class DispatchService:
         # 必须与 VideoClient/CustomVideoClient 验签使用同一个单例密钥，否则真实装配后
         # 服务签发的授权会被全部判为签名无效。测试可显式注入自己的 GrantService。
         self._grants = grants or default_grant_service()
-        self._boot_id = str(boot_id or "")
+        self._boot_id = str(boot_id or settings.BOOT_ID)
         self._clock = clock
         self._probe_service = probe_service
         self._shared_observer = shared_observer or getattr(
@@ -324,16 +344,31 @@ class DispatchService:
         self._heartbeat_stale = float(heartbeat_stale_seconds)
         self._cancel_grace = float(cancel_grace_seconds)
         self._download_attempts = max(1, int(download_attempts))
+        self._compensation_attempts = max(1, int(compensation_attempts))
         self._max_safe_retries = max(0, int(max_safe_retries))
         self._sleep = sleep
         self._crash_hook = crash_hook
         self._job_input_preparer = job_input_preparer
         self._result_publisher = result_publisher
+        self._publication_recoverer = publication_recoverer
+        self._job_cleanup = job_cleanup
+        self._cleanup_pending: set[str] = set()
+        self._cleanup_lock = threading.Lock()
+        self._active_abandons: set[str] = set()
+        self._abandon_lock = threading.Lock()
         self._shared = SharedObservationLedger(min_gap=shared_min_gap, max_age=shared_max_age)
         self._stopped = False
         self._draining_profiles: set[str] = set()
         self._draining_instances: set[str] = set()
         self._state_lock = threading.RLock()
+        self._reconcile_lock = threading.Lock()
+        self._postprocess_lock = threading.Lock()
+        self._postprocess_stop = threading.Event()
+        self._defer_postprocess = False
+        self._configuration_error = False
+        self._last_pool = None
+        self._owner_cursor: Deque[str] = deque()
+        self._source_cursors: Dict[str, Deque[tuple[str, str]]] = {}
         self._deleting_sources: set[tuple[str, str]] = set()
         self._waker: Optional[Callable[[], None]] = None
 
@@ -400,12 +435,67 @@ class DispatchService:
         try:
             if self._repo.count_queued():
                 return True
-            return any(
+            return self._repo.has_postprocess_work() or any(
                 not row.get("quarantine_reason")
+                or (row.get("remote_job_id") and row.get("quarantine_reason") != "endpoint_binding_unknown")
                 for row in self._repo.list_active_attempts()
             )
         except DB_ERRORS:
             return True
+
+    def _endpoint_snapshot(self, instance: RuntimeInstance) -> dict:
+        from urllib.parse import urlsplit
+        from config import Config
+        from models.config_model import resolve_model_entry
+
+        _kind, meta = resolve_model_entry(instance.model_id)
+        base = str(meta.get("base_url") or "").rstrip("/")
+        url = urlsplit(base)
+        if url.username or url.password or url.query or url.fragment:
+            raise ValueError("受管base_url必须无嵌入凭据、查询串和片段")
+        proxy = urlsplit(str(getattr(Config, "PROXY", "") or ""))
+        return {"v": 2, "model_id": instance.model_id, "instance_id": instance.instance_id,
+                "resource_key": instance.resource_key, "driver": instance.driver, "access_mode": instance.access_mode,
+                "protocol": str(meta.get("protocol") or ""), "base_url": base,
+                "request_model": str(meta.get("request_model") or ""), "provider_id": str(meta.get("provider") or ""),
+                "credential_binding": {"required": bool(meta.get("api_key") or proxy.username), "boot_id": self._boot_id},
+                "instance_config": {"model_id": instance.model_id, "resource_key": instance.resource_key,
+                                    "driver": instance.driver, "access_mode": instance.access_mode}}
+
+    def validate_config_change(self, previous, candidate) -> None:
+        if previous == candidate:
+            return
+        old_models = {str(row.get("id")): row for row in previous.get("custom_models", []) if isinstance(row, dict)}
+        new_models = {str(row.get("id")): row for row in candidate.get("custom_models", []) if isinstance(row, dict)}
+        old_providers, new_providers = previous.get("api_providers") or {}, candidate.get("api_providers") or {}
+        conflicts = []
+        for attempt in self._repo.list_protected_attempts():
+            snapshot = attempt.get("endpoint_snapshot") or {}
+            model_id = str(snapshot.get("model_id") or "")
+            old_model = old_models.get(model_id) or {}
+            provider_id = str(snapshot.get("provider_id") or old_model.get("provider") or "")
+            changed = (old_models != new_models or old_providers != new_providers) if not model_id else old_models.get(model_id) != new_models.get(model_id)
+            changed = changed or old_providers.get(provider_id) != new_providers.get(provider_id)
+            changed = changed or old_providers.get("common", {}).get("proxy") != new_providers.get("common", {}).get("proxy")
+            if changed:
+                conflicts.append({"attempt_id": attempt["attempt_id"], "model_id": model_id, "provider_id": provider_id})
+        if conflicts:
+            raise InFlightConfigConflict(conflicts)
+
+    def validate_pool_change(self, previous, candidate) -> None:
+        if previous == candidate:
+            return
+        old = {str(row.get("instance_id")): row for row in (previous or {}).get("video_instances", [])}
+        new = {str(row.get("instance_id")): row for row in candidate.get("video_instances", [])}
+        conflicts = []
+        for attempt in self._repo.list_protected_attempts():
+            key = str(attempt["instance_id"])
+            before = old.get(key) or (attempt.get("endpoint_snapshot") or {}).get("instance_config") or {}
+            after = new.get(key)
+            if after is None or any(before.get(field) != after.get(field) for field in ("model_id", "resource_key", "driver", "access_mode")):
+                conflicts.append({"attempt_id": attempt["attempt_id"], "instance_id": key})
+        if conflicts:
+            raise InFlightConfigConflict(conflicts)
 
     def _default_blocked_models(self, data: Mapping[str, Any]) -> set[str]:
         """未显式确认默认 async 的模型不得进入就绪集合；API 之外的直调同样生效。"""
@@ -449,23 +539,62 @@ class DispatchService:
     ) -> PoolResolution:
         """新执行选池：默认池 busy 仍等、fallback 不粘会话、只返回快照对象。"""
         rt = runtime or self.runtime()
-        ready = {
-            profile_id
-            for profile_id, profile in rt.profiles.items()
+        raw_parameters = dict(parameters or {})
+        preinvalid_issues = strict_integer_issues(raw_parameters)
+        ready = [
+            profile_id for profile_id, profile in rt.profiles.items()
             if profile.enabled and rt.eligible_members(profile_id)
-        }
-        compatible = {
-            profile_id
-            for profile_id in ready
-            if mode in rt.profiles[profile_id].contracts
-        }
-        choice = choose_pool(
-            mode=mode,
-            explicit_profile_id=explicit_profile_id,
-            default_profiles=rt.default_profiles,
-            ready_profiles=ready,
-            compatible_profiles=compatible,
-        )
+        ]
+        compatible = []
+        normalized_by_profile = {}
+        issues_by_profile: Dict[str, List[Dict[str, str]]] = {}
+        all_issues: List[Dict[str, str]] = []
+        for profile_id in ready:
+            normalized, issues = resolve_contract_parameters(
+                mode, rt.profiles[profile_id].contracts.get(mode) or {}, parameters
+            )
+            issues_by_profile[profile_id] = issues
+            all_issues.extend(issues)
+            if not issues:
+                compatible.append(profile_id)
+                normalized_by_profile[profile_id] = normalized
+        invalid_issues = preinvalid_issues or [
+            item for item in all_issues if item.get("code") == "parameter_invalid"
+        ]
+        if invalid_issues:
+            choice = PoolChoice(
+                explicit_profile_id or (ready[0] if ready else None),
+                "user" if explicit_profile_id else None,
+                "parameter_invalid",
+                "parameter_invalid",
+            )
+        else:
+            choice = choose_pool(
+                mode=mode, explicit_profile_id=explicit_profile_id,
+                default_profiles=rt.default_profiles, ready_profiles=ready,
+                compatible_profiles=compatible, profile_order=list(rt.profiles),
+            )
+        if not invalid_issues and explicit_profile_id and explicit_profile_id in ready and explicit_profile_id not in compatible:
+            choice = PoolChoice(explicit_profile_id, "user", "default_incompatible", "pool_incompatible")
+        elif not invalid_issues and choice.error == "no_compatible_pool":
+            choice = PoolChoice(choice.profile_id, choice.source, choice.recommendation_reason, "pool_incompatible")
+        elif not invalid_issues and choice.error == "no_ready_pool":
+            choice = PoolChoice(choice.profile_id, choice.source, choice.recommendation_reason, "pool_not_ready")
+        if invalid_issues:
+            selected_issues = invalid_issues
+        elif choice.error:
+            if str(choice.profile_id or "") in issues_by_profile:
+                selected_issues = issues_by_profile[str(choice.profile_id or "")]
+            elif choice.error == "pool_incompatible":
+                selected_issues = all_issues
+            else:
+                selected_issues = []
+        else:
+            selected_issues = []
+        deduped_issues: List[Dict[str, str]] = []
+        for item in selected_issues:
+            if item not in deduped_issues:
+                deduped_issues.append(dict(item))
         revision = (
             rt.profiles[choice.profile_id].revision
             if choice.profile_id and choice.profile_id in rt.profiles
@@ -478,7 +607,7 @@ class DispatchService:
             mode=mode,
             selection_source=choice.source,
             recommendation_reason=choice.recommendation_reason,
-            parameters=dict(parameters or {}),
+            parameters=normalized_by_profile.get(str(choice.profile_id or ""), {}),
             contract=dict(
                 (chosen_profile.contracts.get(mode) if chosen_profile else {}) or {}
             ),
@@ -491,7 +620,7 @@ class DispatchService:
             if choice.profile_id
             else ()
         )
-        return PoolResolution(contract=contract, choice=choice, members=members)
+        return PoolResolution(contract=contract, choice=choice, members=members, issues=tuple(deduped_issues))
 
     def enqueue_batch(
         self,
@@ -502,8 +631,10 @@ class DispatchService:
         queue_timeout_seconds: int,
         max_queued_jobs: int,
     ):
-        with self._state_lock:
-            if self._stopped:
+        with SEND_GATE, self._state_lock:
+            if self._configuration_error:
+                raise DispatchUnavailable("资源池配置尚未恢复", error_code="pool_configuration_error")
+            if self._stopped or not self._dispatch_enabled() or self._postprocess_stop.is_set():
                 raise DispatchUnavailable(
                     "受管派发已停用，暂不受理新作业",
                     error_code="dispatch_disabled",
@@ -562,7 +693,15 @@ class DispatchService:
 
     def runtime(self) -> PoolRuntime:
         try:
-            data, revision = self._pool_loader()
+            try:
+                data, revision = self._pool_loader()
+                self._last_pool = (data, revision)
+                self._configuration_error = False
+            except ValueError:
+                self._configuration_error = True
+                if self._last_pool is None:
+                    raise DispatchUnavailable("资源池配置不可用，拒绝新派发", error_code="pool_configuration_error")
+                data, revision = self._last_pool
             qualification_rows = self._repo.qualifications()
             occupied = self._repo.active_resource_keys()
             quarantined = self._repo.quarantined_resource_keys()
@@ -601,7 +740,7 @@ class DispatchService:
         return build_pool_runtime(
             data,
             revision=revision,
-            dispatch_enabled=bool(self._dispatch_enabled()) and not self._stopped,
+            dispatch_enabled=bool(self._dispatch_enabled()) and not self._stopped and not self._configuration_error,
             qualified=qualified,
             occupied=occupied,
             quarantined=quarantined,
@@ -619,7 +758,7 @@ class DispatchService:
         transport_factory: Callable[[RuntimeInstance, Mapping[str, Any]], DispatchTransport],
     ) -> DispatchReport:
         report = DispatchReport()
-        if self._stopped:
+        if self._stopped or self._postprocess_stop.is_set():
             report.disabled = True
             return report
         runtime = self.runtime()
@@ -663,7 +802,12 @@ class DispatchService:
         batch_counts: Dict[str, int] = dict(runtime.batch_inflight)
         total_inflight = len(runtime.occupied_keys)
         blocked_jobs: set[str] = set()
-        owners = deque(owner_queues.keys())
+        active_owners = set(owner_queues)
+        self._owner_cursor = deque(owner for owner in self._owner_cursor if owner in active_owners)
+        for owner in owner_queues:
+            if owner not in self._owner_cursor:
+                self._owner_cursor.append(owner)
+        owners = self._owner_cursor
 
         while owners and total_inflight < runtime.global_limit:
             progressed = 0
@@ -677,7 +821,7 @@ class DispatchService:
                     blocked_jobs,
                     batch_counts,
                     runtime,
-                    capacity,
+                    capacity, owner=owner,
                 )
                 if job is None:
                     continue
@@ -695,6 +839,7 @@ class DispatchService:
                     progressed += 1
                     total_inflight += 1
                     self._pop_job(owner_queues[owner], job["job_id"])
+                    self._advance_source_cursor(owner, job)
                     continue
                 if outcome in ("released", "terminal"):
                     self._pop_job(owner_queues[owner], job["job_id"])
@@ -775,8 +920,25 @@ class DispatchService:
         batch_counts: Mapping[str, int],
         runtime: PoolRuntime,
         capacity: Optional[CapacitySnapshot] = None,
+        *, owner: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        for job in list(queue):
+        if owner is None:
+            candidates = list(queue)
+        else:
+            cursor = self._source_cursors.setdefault(owner, deque())
+            sources = []
+            seen = set()
+            for source in list(cursor) + [
+                (str(job.get("source_kind") or ""), str(job.get("source_id") or "")) for job in queue
+            ]:
+                if source not in seen:
+                    seen.add(source)
+                    sources.append(source)
+            candidates = [
+                job for source in sources for job in queue
+                if (str(job.get("source_kind") or ""), str(job.get("source_id") or "")) == source
+            ]
+        for job in candidates:
             job_id = str(job["job_id"])
             if job_id in blocked_jobs:
                 continue
@@ -798,6 +960,19 @@ class DispatchService:
                 continue
             return job
         return None
+
+    @staticmethod
+    def _source_of(job: Mapping[str, Any]) -> tuple[str, str]:
+        return str(job.get("source_kind") or ""), str(job.get("source_id") or "")
+
+    def _advance_source_cursor(self, owner: str, job: Mapping[str, Any]) -> None:
+        cursor = self._source_cursors.setdefault(owner, deque())
+        source = self._source_of(job)
+        if source in cursor:
+            cursor.remove(source)
+        cursor.append(source)
+        active = {self._source_of(item) for item in self._repo.list_queued() if item.get("owner") == owner}
+        self._source_cursors[owner] = deque(item for item in cursor if item in active)
 
     def _capacity_job(self, job: Mapping[str, Any]) -> DispatchJob:
         snapshot = job.get("snapshot_json") or {}
@@ -878,6 +1053,11 @@ class DispatchService:
         mode = str(snapshot.get("mode") or "").strip()
         if mode and mode not in profile.contracts:
             return True
+        frozen = snapshot.get("contract") if isinstance(snapshot, dict) else None
+        if isinstance(frozen, dict) and frozen:
+            _params, issues = resolve_contract_parameters(mode or "first_frame", frozen, snapshot.get("parameters") or {})
+            if issues:
+                return True
         return False
 
     def _job_members(
@@ -951,18 +1131,20 @@ class DispatchService:
                 blocked.add(instance.resource_key)
                 continue
             try:
-                attempt = self._repo.reserve(
-                    job_id=str(job["job_id"]),
-                    resource_key=instance.resource_key,
-                    instance_id=instance.instance_id,
-                    boot_id=self._boot_id,
-                    config_revision=runtime.revision,
-                    endpoint_snapshot={
-                        "model_id": instance.model_id,
-                        "access_mode": instance.access_mode,
-                        "driver": instance.driver,
-                    },
-                )
+                with SEND_GATE:
+                    if instance.instance_id in self._draining_instances or str(job.get("profile_id") or "") in self._draining_profiles:
+                        return "wait"
+                    if self._stopped or self._postprocess_stop.is_set() or self._configuration_error or not self._dispatch_enabled():
+                        report.disabled = True
+                        return "wait"
+                    attempt = self._repo.reserve(
+                        job_id=str(job["job_id"]),
+                        resource_key=instance.resource_key,
+                        instance_id=instance.instance_id,
+                        boot_id=self._boot_id,
+                        config_revision=runtime.revision,
+                        endpoint_snapshot=self._endpoint_snapshot(instance),
+                    )
             except SlotBusy:
                 occupied.add(instance.resource_key)
                 continue
@@ -971,17 +1153,6 @@ class DispatchService:
                 return "terminal"
             except DB_ERRORS as exc:
                 raise DispatchUnavailable(f"调度账本不可用，已停止新派发：{exc}") from exc
-
-            if not self._post_reserve_admissible(instance, attempt, report):
-                self._repo.mark_attempt_terminal(
-                    attempt_id=str(attempt["attempt_id"]), reason="admission_refused"
-                )
-                self._release(attempt)
-                self._safe_state(
-                    str(job["job_id"]), "queued", expected=("reserved", "submitting")
-                )
-                blocked.add(instance.resource_key)
-                continue
 
             dispatch_job = job
             if self._job_input_preparer is not None:
@@ -1005,19 +1176,33 @@ class DispatchService:
                         error_code="input_materialization_failed",
                     )
                     return "terminal"
-            if not self._repo.begin_submission(
-                job_id=str(job["job_id"]), attempt_id=str(attempt["attempt_id"])
-            ):
-                # 取消/状态变化在发送前赢了：不得 POST，也不得把 reserved 留在队列外。
-                self._repo.mark_attempt_terminal(
-                    attempt_id=str(attempt["attempt_id"]), reason="send_right_lost"
+            if not self._post_reserve_admissible(instance, attempt, report, job=job, after_epoch=self._clock()):
+                revoked = self._repo.cancel_prepared_attempt(attempt_id=str(attempt["attempt_id"]), reason="admission_refused")
+                if revoked:
+                    self._safe_state(str(job["job_id"]), "queued", expected=("reserved",))
+                blocked.add(instance.resource_key)
+                continue
+            with SEND_GATE:
+                enabled = (
+                    not self._stopped and not self._postprocess_stop.is_set() and not self._configuration_error and bool(self._dispatch_enabled())
+                    and instance.instance_id not in self._draining_instances
+                    and str(job.get("profile_id") or "") not in self._draining_profiles
                 )
-                self._release(attempt)
-                current = self._repo.get_job(str(job["job_id"]))
-                if current is not None and not current.get("cancel_requested"):
-                    self._safe_state(
-                        str(job["job_id"]), "queued", expected=("reserved",)
+                acquired = enabled and self._repo.begin_submission(
+                    job_id=str(job["job_id"]), attempt_id=str(attempt["attempt_id"]),
+                    expected_token=str(attempt.get("token") or ""),
+                )
+                if not acquired:
+                    revoked = self._repo.cancel_prepared_attempt(
+                        attempt_id=str(attempt["attempt_id"]), reason="send_right_lost"
                     )
+                    current = self._repo.get_job(str(job["job_id"]))
+                    if revoked and current is not None and not current.get("cancel_requested"):
+                        if self._stopped or not self._dispatch_enabled():
+                            self._fail_job(str(job["job_id"]), "dispatch_disabled", "受管派发已停用", job=job)
+                        else:
+                            self._safe_state(str(job["job_id"]), "queued", expected=("reserved",))
+            if not acquired:
                 report.add(
                     "send_right_lost",
                     job_id=str(job["job_id"]),
@@ -1026,6 +1211,8 @@ class DispatchService:
                 return "released"
             self._inject_crash("after_submitting", job, attempt)
 
+            dispatch_job = {**dispatch_job, "_dispatch_boot_id": self._boot_id,
+                            "_endpoint_snapshot": dict(attempt.get("endpoint_snapshot") or {})}
             grant = self._grants.issue(
                 job_id=str(job["job_id"]),
                 attempt_id=str(attempt["attempt_id"]),
@@ -1194,8 +1381,9 @@ class DispatchService:
         instance: RuntimeInstance,
         attempt: Mapping[str, Any],
         report: DispatchReport,
+        *, job: Optional[Mapping[str, Any]] = None, after_epoch: Optional[float] = None,
     ) -> bool:
-        """预留后的复查：exclusive 对账本矛盾隔离；shared 做提交前确认。"""
+        """物化后的复查：独占核对矛盾，共享要求准备之后的新网络样本。"""
         now = self._clock()
         if instance.access_mode == "exclusive":
             sample = self._exclusive_observer(instance) if self._exclusive_observer else None
@@ -1209,11 +1397,26 @@ class DispatchService:
                 report.add("quarantined", instance_id=instance.instance_id)
                 return False
             return True
-        confirmation = (
-            self._shared_observer(instance) if self._shared_observer is not None else None
-        )
+        boundary = self._clock() if after_epoch is None else after_epoch
+        final_observer = getattr(self._probe_service, "observe_final", None)
+        if callable(final_observer):
+            def cancelled():
+                current = self._repo.get_job(str(job["job_id"])) if job else None
+                return self._stopped or self._postprocess_stop.is_set() or bool(current and current.get("cancel_requested"))
+            confirmation = final_observer(
+                instance, after_epoch=boundary,
+                deadline_epoch=min(
+                    float(job["queue_deadline_at"]) / 1000 if job else boundary + 15,
+                    boundary + self._shared.max_age,
+                ),
+                cancel_check=cancelled,
+            )
+        else:
+            confirmation = self._shared_observer(instance) if self._shared_observer is not None else None
         self._shared.add(instance.instance_id, confirmation)
-        if confirmation is None or confirmation.state != "idle":
+        now = self._clock()
+        if (confirmation is None or confirmation.state != "idle" or confirmation.observed_at <= boundary
+                or not 0 <= now - confirmation.observed_at <= 15 or not self._shared.two_idle(instance.instance_id, now)):
             self._shared.clear(instance.instance_id)
             report.add(
                 "shared_wait",
@@ -1226,6 +1429,24 @@ class DispatchService:
     # ── 核对与心跳 ──
 
     def reconcile_once(
+        self,
+        transport_factory: Callable[[RuntimeInstance, Mapping[str, Any]], DispatchTransport],
+    ) -> DispatchReport:
+        if not self._reconcile_lock.acquire(blocking=False):
+            return DispatchReport()
+        try:
+            report = self._reconcile_once(transport_factory)
+            if not self._defer_postprocess:
+                extra = self.postprocess_once(transport_factory)
+                report.downloaded += extra.downloaded
+                report.completed += extra.completed
+                report.failed += extra.failed
+                report.events.extend(extra.events)
+            return report
+        finally:
+            self._reconcile_lock.release()
+
+    def _reconcile_once(
         self,
         transport_factory: Callable[[RuntimeInstance, Mapping[str, Any]], DispatchTransport],
     ) -> DispatchReport:
@@ -1274,6 +1495,12 @@ class DispatchService:
                 outcome = PollOutcome("unknown", detail={"error": str(exc)[:300]})
             finally:
                 _close_quietly(transport)
+            if isinstance(outcome.detail, Mapping) and outcome.detail.get("reason") == "endpoint_binding_unknown":
+                self._repo.mark_attempt_unknown(attempt_id=str(attempt["attempt_id"]), reason="endpoint_binding_unknown")
+                self._repo.quarantine_slot(resource_key=str(attempt["resource_key"]), reason="endpoint_binding_unknown")
+                self._safe_state(str(attempt["job_id"]), "reconciling", expected=("remote_queued", "running", "unknown", "submitting"))
+                report.add("binding_needs_review", attempt_id=str(attempt["attempt_id"]))
+                continue
             if outcome.state == "pending":
                 if state == "cancelled":
                     if self._cancel_grace_expired(attempt):
@@ -1291,12 +1518,7 @@ class DispatchService:
                 self._complete_attempt(attempt, instance, job, transport_factory, report)
                 continue
             if outcome.state == "failure":
-                cancel_confirmed = str(attempt.get("submission_state") or "") == "cancelled"
-                if may_release_slot(
-                    status="failed",
-                    drain_confirmed=outcome.drain_confirmed,
-                    cancel_confirmed=cancel_confirmed,
-                ):
+                if may_release_slot(status="failed", drain_confirmed=outcome.drain_confirmed):
                     self._repo.mark_attempt_terminal(
                         attempt_id=str(attempt["attempt_id"]),
                         reason="remote_failed",
@@ -1342,122 +1564,748 @@ class DispatchService:
         return report
 
     def _complete_attempt(
-        self,
-        attempt: Mapping[str, Any],
-        instance: RuntimeInstance,
-        job: Mapping[str, Any],
+        self, attempt: Mapping[str, Any], instance: RuntimeInstance, job: Mapping[str, Any],
         transport_factory: Callable[[RuntimeInstance, Mapping[str, Any]], DispatchTransport],
         report: DispatchReport,
     ) -> None:
-        # 先确认业务来源仍存在；查询失败时 fail-closed，保留槽等待下一轮核对。
-        source_token = (
-            str(job.get("source_kind") or ""),
-            str(job.get("source_id") or ""),
-        )
+        source = (str(job.get("source_kind") or ""), str(job.get("source_id") or ""))
         try:
-            source_deleted = (
-                source_token in self._deleting_sources
-                or self._repo.is_source_deleting(*source_token)
-                or self._repo.is_source_deleted(*source_token)
-            )
+            source_deleted = (source in self._deleting_sources or self._repo.is_source_deleting(*source)
+                              or self._repo.is_source_deleted(*source))
         except DB_ERRORS:
-            self._safe_state(
-                str(attempt["job_id"]),
-                "reconciling",
-                expected=("remote_queued", "running", "unknown"),
-            )
+            self._safe_state(str(attempt["job_id"]), "reconciling", expected=("remote_queued", "running", "unknown"))
             report.add("source_check_failed", job_id=str(attempt["job_id"]))
             return
-        # 计算已确认结束：先释放推理槽，下载/发布不占 GPU。
-        self._repo.mark_attempt_terminal(
-            attempt_id=str(attempt["attempt_id"]), reason="remote_success"
-        )
-        self._release(attempt)
+        reason = "source_deleted" if source_deleted else "stale_execution"
+        receipt = {"proof": {"kind": "remote_success", "observed_at": int(self._clock() * 1000)}}
         if source_deleted:
-            self._safe_state(
-                str(attempt["job_id"]),
-                "cancelled",
-                error=dispatch_error_payload(
-                    "source_deleted",
-                    "业务对象已删除，迟到结果丢弃",
-                    mode=str(job.get("dispatch_mode") or "auto"),
-                    profile_id=job.get("profile_id"),
-                    execution_id=job.get("execution_id"),
-                ),
-            )
-            report.add("late_result_discarded", job_id=str(attempt["job_id"]))
+            receipt["error_detail"] = dispatch_error_payload(reason, "旧来源结果不晋升", execution_id=job.get("execution_id"))
+        updated = self._repo.record_remote_completion(
+            attempt_id=str(attempt["attempt_id"]), token=str(attempt.get("slot_token") or attempt.get("token") or ""),
+            receipt=receipt, discarded=source_deleted, now=int(self._clock() * 1000),
+        )
+        if updated is None:
+            report.add("stale_completion", job_id=str(job["job_id"]))
             return
-        if attempt.get("cancel_requested"):
-            # 用户已停止：只回收资源，不把停止的业务重新标成完成。
-            self._safe_state(
-                str(attempt["job_id"]),
-                "cancelled",
-                expected=("reconciling", "downloading", "running", "remote_queued", "unknown"),
-            )
-            report.add("cancelled_after_success", job_id=str(attempt["job_id"]))
+        self._inject_crash("after_completion_receipt", job, updated)
+        if updated["postprocess_state"] == "discarded":
+            report.add("late_result_discarded", job_id=str(job["job_id"]))
+            self._cleanup_job(str(job["job_id"]))
+        elif not self._defer_postprocess:
+            with self._postprocess_lock:
+                self._postprocess_attempt(updated, instance, transport_factory, report)
+        self._wake()
+
+    def set_postprocess_background(self, enabled: bool) -> None:
+        self._defer_postprocess = bool(enabled)
+        self._postprocess_stop.clear()
+
+    def stop_background_postprocess(self) -> None:
+        with SEND_GATE:
+            self._postprocess_stop.set()
+
+    def postprocess_once(self, transport_factory) -> DispatchReport:
+        report = DispatchReport()
+        if self._postprocess_stop.is_set() or not self._postprocess_lock.acquire(blocking=False):
+            return report
+        try:
+            pending = self._repo.list_postprocess_attempts(now=int(self._clock() * 1000))
+            if not pending:
+                return report
+            runtime = self.runtime()
+            for attempt in pending:
+                instance = runtime.instances.get(str(attempt["instance_id"]))
+                try:
+                    self._postprocess_attempt(attempt, instance, transport_factory, report)
+                except Exception:  # noqa: BLE001 - 单条收尾失败不得阻塞同批后续 attempt
+                    logger.exception("dispatch postprocess attempt failed: %s", attempt.get("attempt_id"))
+                    report.add("postprocess_attempt_failed", attempt_id=str(attempt.get("attempt_id") or ""))
+            return report
+        finally:
+            self._postprocess_lock.release()
+            self._drain_cleanup()
+
+    def _postprocess_attempt(self, attempt, instance, transport_factory, report) -> None:
+        from core.video_dispatch_media import sha256_file
+
+        receipt = dict(attempt.get("completion_json") or {})
+        # 发布登记使用当前收尾进程身份；origin_boot_id 只保留为审计来源。
+        receipt["postprocess_boot_id"] = str(self._boot_id or settings.BOOT_ID)
+        attempt = {**attempt, "completion_json": receipt}
+        phase = str(attempt["postprocess_state"])
+        if phase == "abandoning":
             return
-        self._safe_state(str(attempt["job_id"]), "downloading", expected=("remote_queued", "running", "unknown"))
-        last_error: Any = None
-        for index in range(self._download_attempts):
+        job = self._repo.get_job(str(attempt["job_id"]))
+        if job is None or self._postprocess_stop.is_set():
+            return
+        source = (str(job.get("source_kind") or ""), str(job.get("source_id") or ""))
+        deleted = (source in self._deleting_sources or self._repo.is_source_deleting(*source)
+                   or self._repo.is_source_deleted(*source))
+        if deleted or job.get("cancel_requested") or job["state"] in ("failed", "cancelled"):
+            self._discard_postprocess_attempt(job, attempt, receipt, report)
+            return
+        if instance is None:
+            self._postprocess_review(attempt, "instance_removed", report)
+            return
+        if phase == "download_pending":
+            count = int(receipt.get("download_attempts") or 0)
+            if count >= self._download_attempts:
+                self._postprocess_review(attempt, DOWNLOAD_FAILED, report)
+                return
+            receipt["download_attempts"] = count + 1
+            if self._repo.update_postprocess(attempt_id=str(attempt["attempt_id"]), expected=phase,
+                                             state=phase, completion=receipt) is None:
+                return
             transport = None
             try:
                 transport = transport_factory(instance, job)
                 result = transport.download(attempt=attempt, instance=instance, job=job)
-            except Exception as exc:  # noqa: BLE001 - 只重试下载，不重新生成
-                last_error = {"error_type": type(exc).__name__, "error": str(exc)[:300]}
-                if index + 1 < self._download_attempts:
-                    self._sleep(_download_backoff(index))
-                continue
+                path = str((result or {}).get("save_path") or "")
+                if not path or not os.path.isfile(path):
+                    raise ValueError("下载结果未落到可信输出文件")
+                expected_path = str((job.get("snapshot_json") or {}).get("request", {}).get("save_path") or "")
+                if expected_path and os.path.realpath(expected_path) != os.path.realpath(path):
+                    raise ValueError("下载结果与本作业输出路径不一致")
+                digest = sha256_file(path)
+                receipt["download_result"] = result
+                receipt["download"] = {"sha256": digest, "size": os.path.getsize(path), "verified_at": int(self._clock() * 1000)}
+            except Exception as exc:
+                if getattr(exc, "error_code", "") == "endpoint_binding_unknown":
+                    self._postprocess_review({**attempt, "completion_json": receipt}, "endpoint_binding_unknown", report)
+                else:
+                    self._postprocess_retry(attempt, receipt, phase, DOWNLOAD_FAILED, report)
+                return
             finally:
                 if transport is not None:
                     _close_quietly(transport)
-            published = None
-            if self._result_publisher is not None:
-                try:
-                    published = self._result_publisher(job, attempt, result)
-                except Exception as exc:  # noqa: BLE001 - 发布失败不能误标成功
-                    self._discard_output(result)
-                    self._safe_state(
-                        str(attempt["job_id"]),
-                        "failed",
-                        error=dispatch_error_payload(
-                            "publish_failed",
-                            f"结果发布失败：{str(exc)[:300]}",
-                            mode=str(job.get("dispatch_mode") or "auto"),
-                            profile_id=job.get("profile_id"),
-                            execution_id=job.get("execution_id"),
-                        ),
-                    )
-                    report.failed += 1
-                    report.add(
-                        "failed",
-                        job_id=str(attempt["job_id"]),
-                        error_code="publish_failed",
-                    )
-                    return
-            result_payload = {"download": result}
-            if published is not None:
-                result_payload["published"] = published
-            self._safe_state(
-                str(attempt["job_id"]), "succeeded", result=result_payload
-            )
+            phase = "publish_pending"
+            changed = self._repo.update_postprocess(attempt_id=str(attempt["attempt_id"]), expected="download_pending",
+                                                    state=phase, completion=receipt)
+            if changed is None:
+                return
+            attempt = {**attempt, "completion_json": receipt, "postprocess_state": phase}
             report.downloaded += 1
-            report.completed += 1
-            report.add("succeeded", job_id=str(attempt["job_id"]))
+            self._inject_crash("after_download_receipt", job, attempt)
+            if self._postprocess_stop.is_set():
+                return
+        current = self._repo.get_job(str(job["job_id"]))
+        if current is None:
             return
-        self._safe_state(
-            str(attempt["job_id"]),
-            "failed",
-            error=dispatch_error_payload(
-                DOWNLOAD_FAILED,
-                "结果下载失败",
-                mode=str(attempt.get("dispatch_mode") or "auto"),
-                profile_id=attempt.get("profile_id"),
-                execution_id=attempt.get("execution_id"),
-            ),
+        if current.get("cancel_requested") or current["state"] in ("failed", "cancelled"):
+            self._discard_postprocess_attempt(current, attempt, receipt, report)
+            return
+        published = receipt.get("published_result")
+        if not receipt.get("publication_done") and receipt.get("publication_intent") and self._publication_recoverer is not None:
+            recovered = self._publication_recoverer(job, attempt, receipt)
+            if recovered is not None:
+                published = recovered
+                receipt["published_result"] = recovered
+                receipt["publication_done"] = True
+                if self._repo.update_postprocess(attempt_id=str(attempt["attempt_id"]), expected=phase,
+                                                 state=phase, completion=receipt) is None:
+                    current = self._repo.get_job(str(job["job_id"]))
+                    if current is not None and (
+                        current.get("cancel_requested") or current["state"] in ("failed", "cancelled")
+                    ):
+                        self._discard_postprocess_attempt(current, attempt, receipt, report, published)
+                    else:
+                        self._abort_postprocess_publication(published)
+                    return
+        path = str((receipt.get("download_result") or {}).get("save_path") or "")
+        if not receipt.get("publication_done") and (not path or not os.path.isfile(path)):
+            if int(receipt.get("download_attempts") or 0) >= self._download_attempts:
+                self._postprocess_review(attempt, DOWNLOAD_FAILED, report)
+            else:
+                self._repo.update_postprocess(attempt_id=str(attempt["attempt_id"]), expected=phase,
+                                             state="download_pending", completion=receipt,
+                                             next_retry_at=int(self._clock() * 1000))
+            return
+        if not receipt.get("publication_done"):
+            digest = sha256_file(path)
+            if digest != (receipt.get("download") or {}).get("sha256"):
+                self._postprocess_review(attempt, "download_checksum_mismatch", report)
+                return
+            count = int(receipt.get("publish_attempts") or 0)
+            path = str((receipt.get("download_result") or {}).get("save_path") or "")
+            if count >= 3:
+                self._postprocess_review(attempt, "publish_failed", report)
+                return
+            if receipt.get("publication_intent"):
+                from db.repositories.operations import ObjectOperationRepo
+
+                attempt_id = str(attempt.get("attempt_id") or "")
+                operations = ObjectOperationRepo().list_publication_operations(attempt_id=attempt_id)
+                recorded_ids = {str(item) for item in receipt.get("publication_operation_ids") or []}
+                actual_ids = {str(row["operation_id"]) for row in operations}
+                if not attempt_id or (
+                    "publication_operation_ids" not in receipt
+                    and not operations
+                    and self._has_legacy_unbound_operations(attempt)
+                ):
+                    self._postprocess_review(attempt, "publication_operation_binding_missing", report)
+                    return
+                if "publication_operation_ids" not in receipt:
+                    receipt["publication_operation_ids"] = sorted(actual_ids)
+                    recorded_ids = actual_ids
+                    if self._repo.update_postprocess(
+                        attempt_id=attempt_id, expected=phase, state=phase, completion=receipt,
+                    ) is None:
+                        return
+                if recorded_ids and recorded_ids != actual_ids:
+                    self._postprocess_review(attempt, "publication_operation_binding_missing", report)
+                    return
+                if any(row["state"] not in ("done", "delete_pending") for row in operations):
+                    self._postprocess_review(attempt, "publication_unknown", report)
+                    return
+            receipt["publish_attempts"] = count + 1
+            receipt["publication_intent"] = True
+            if self._repo.update_postprocess(attempt_id=str(attempt["attempt_id"]), expected=phase,
+                                             state=phase, completion=receipt) is None:
+                return
+            self._inject_crash("before_publication", job, attempt)
+            try:
+                published = self._result_publisher(job, attempt, receipt["download_result"]) if self._result_publisher else None
+            except Exception:
+                self._postprocess_retry(attempt, receipt, phase, "publish_failed", report)
+                return
+            from db.repositories.operations import ObjectOperationRepo
+
+            receipt["publication_operation_ids"] = [
+                str(row["operation_id"])
+                for row in ObjectOperationRepo().list_publication_operations(
+                    attempt_id=str(attempt.get("attempt_id") or ""),
+                )
+            ]
+            self._inject_crash("after_publication", job, attempt)
+            receipt["published_result"] = published
+            receipt["publication_done"] = True
+            if self._repo.update_postprocess(attempt_id=str(attempt["attempt_id"]), expected=phase,
+                                             state=phase, completion=receipt) is None:
+                current = self._repo.get_job(str(job["job_id"]))
+                if current is not None and (
+                    current.get("cancel_requested") or current["state"] in ("failed", "cancelled")
+                ):
+                    self._discard_postprocess_attempt(current, attempt, receipt, report, published)
+                else:
+                    self._abort_postprocess_publication(published)
+                return
+            self._inject_crash("after_publication_receipt", job, {**attempt, "completion_json": receipt})
+        result = {"download": receipt.get("download_result")}
+        if published is not None:
+            result["published"] = published
+        snapshot = job.get("snapshot_json") or {}
+        required_record = None
+        required_owner = None
+        if (
+            str(job.get("source_kind") or "") == "sandbox"
+            and isinstance(snapshot, Mapping)
+            and snapshot.get("publish_policy") == "sandbox_record"
+        ):
+            required_record = str(job.get("source_id") or "")
+            required_owner = str(snapshot.get("owner_login") or "")
+        final = self._repo.update_postprocess(
+            attempt_id=str(attempt["attempt_id"]), expected=phase,
+            state="complete", completion=receipt, job_state="succeeded",
+            result=result, discard_on_cancel=False,
+            required_sandbox_record_id=required_record,
+            required_sandbox_owner=required_owner,
         )
+        if final == "needs_review":
+            logger.error("sandbox record missing before final commit: job=%s", job.get("job_id"))
+            report.failed += 1
+            report.add("needs_review", job_id=str(job["job_id"]), error_code="sandbox_record_missing")
+            self._wake()
+            return
+        if final == "complete":
+            report.completed += 1
+            report.add("succeeded", job_id=str(job["job_id"]))
+            self._cleanup_job(str(job["job_id"]))
+        else:
+            current = self._repo.get_job(str(job["job_id"]))
+            if current is not None and (
+                current.get("cancel_requested") or current["state"] in ("failed", "cancelled")
+            ):
+                self._discard_postprocess_attempt(current, attempt, receipt, report, published)
+            else:
+                self._abort_postprocess_publication(published)
+        self._wake()
+
+    def _compensate_postprocess_publication(self, job, receipt, published=None) -> None:
+        snapshot = job.get("snapshot_json") or {}
+        if (
+            str(job.get("source_kind") or "") == "sandbox"
+            and isinstance(snapshot, Mapping)
+            and snapshot.get("publish_policy") == "sandbox_record"
+        ):
+            from core.sandbox_video_dispatch import discard_sandbox_video
+
+            discard_sandbox_video(job)
+        self._abort_postprocess_publication(
+            published if published is not None else receipt.get("published_result")
+        )
+
+    def _record_compensation_conflict(self, attempt, report, stage: str) -> None:
+        attempt_id = str(attempt.get("attempt_id") or "")
+        current_attempt = self._repo.get_postprocess_attempt(attempt_id)
+        current_job = self._repo.get_job(str(attempt.get("job_id") or ""))
+        report.add(
+            "compensation_cas_failed",
+            job_id=str(attempt.get("job_id") or ""),
+            attempt_id=attempt_id,
+            stage=stage,
+            postprocess_state=str((current_attempt or {}).get("postprocess_state") or "missing"),
+            job_state=str((current_job or {}).get("state") or "missing"),
+        )
+
+    def _discard_postprocess_attempt(self, job, attempt, receipt, report, published=None) -> None:
+        phase = str(attempt["postprocess_state"])
+        current = int(receipt.get("compensation_attempts") or 0)
+        if current >= self._compensation_attempts:
+            receipt["compensation_intent"] = False
+            receipt["compensation_next_retry_at"] = None
+            receipt["review_reason"] = "compensation_failed"
+            receipt["review_previous_job_state"] = str(job.get("state") or attempt.get("job_state") or "cancelled")
+            receipt.setdefault("compensation_last_error", {
+                "code": "compensation_failed",
+                "error": "补偿预算已在重启前耗尽",
+                "at": int(self._clock() * 1000),
+            })
+            changed = self._repo.update_postprocess(
+                attempt_id=str(attempt["attempt_id"]), expected=phase,
+                state="needs_review", completion=receipt,
+            )
+            if changed is None:
+                self._record_compensation_conflict(attempt, report, "budget_exhausted_before_retry")
+                return
+            logger.error(
+                "dispatch compensation exhausted before retry: job=%s attempt=%s",
+                job.get("job_id"), attempt.get("attempt_id"),
+            )
+            report.failed += 1
+            report.add("needs_review", job_id=str(job["job_id"]), error_code="compensation_failed")
+            return
+
+        count = current + 1
+        receipt["compensation_attempts"] = count
+        receipt["compensation_intent"] = True
+        receipt["compensation_intent_at"] = int(self._clock() * 1000)
+        receipt["compensation_next_retry_at"] = None
+        claimed = self._repo.update_postprocess(
+            attempt_id=str(attempt["attempt_id"]), expected=phase, state=phase,
+            completion=receipt, next_retry_at=None,
+        )
+        if claimed is None:
+            self._record_compensation_conflict(attempt, report, "claim_intent")
+            return
+
+        try:
+            self._compensate_postprocess_publication(job, receipt, published)
+        except Exception as exc:  # noqa: BLE001 - 补偿失败持久重试，不能中断批次或提前 discarded
+            receipt["compensation_intent"] = False
+            receipt["compensation_last_error"] = {
+                "code": "compensation_failed", "error": str(exc)[:300],
+                "at": int(self._clock() * 1000),
+            }
+            if count < self._compensation_attempts:
+                retry_at = int((self._clock() + _download_backoff(count - 1)) * 1000)
+                receipt["compensation_next_retry_at"] = retry_at
+                changed = self._repo.update_postprocess(
+                    attempt_id=str(attempt["attempt_id"]), expected=phase, state=phase,
+                    completion=receipt, next_retry_at=retry_at,
+                )
+                if changed is None:
+                    self._record_compensation_conflict(attempt, report, "retry_schedule")
+                    return
+                report.add("compensation_retry", job_id=str(job["job_id"]),
+                           attempt=count, next_retry_at=retry_at)
+                self._wake()
+                return
+            receipt["compensation_next_retry_at"] = None
+            receipt["review_reason"] = "compensation_failed"
+            receipt["review_previous_job_state"] = str(job.get("state") or attempt.get("job_state") or "cancelled")
+            changed = self._repo.update_postprocess(
+                attempt_id=str(attempt["attempt_id"]), expected=phase,
+                state="needs_review", completion=receipt,
+            )
+            if changed is None:
+                self._record_compensation_conflict(attempt, report, "budget_exhausted_after_failure")
+                return
+            logger.error(
+                "dispatch compensation exhausted: job=%s attempt=%s error=%s",
+                job.get("job_id"), attempt.get("attempt_id"),
+                (receipt.get("compensation_last_error") or {}).get("error"),
+            )
+            report.failed += 1
+            report.add("needs_review", job_id=str(job["job_id"]), error_code="compensation_failed")
+            return
+        receipt["compensation_done"] = True
+        receipt["compensation_intent"] = False
+        receipt["compensation_next_retry_at"] = None
+        final = job["state"] if job["state"] in JOB_TERMINAL_STATES else "cancelled"
+        changed = self._repo.update_postprocess(
+            attempt_id=str(attempt["attempt_id"]), expected=phase,
+            state="discarded", completion=receipt, job_state=final, error=job.get("error_json"),
+        )
+        if changed != "discarded":
+            self._record_compensation_conflict(attempt, report, "finalize_discarded")
+            return
+        self._discard_output(receipt.get("download_result"))
+        report.add("late_result_discarded", job_id=str(job["job_id"]))
+        self._cleanup_job(str(job["job_id"]))
+
+    def _postprocess_retry(self, attempt, receipt, phase, code, report) -> None:
+        counter = "download_attempts" if phase == "download_pending" else "publish_attempts"
+        limit = self._download_attempts if phase == "download_pending" else 3
+        count = int(receipt.get(counter) or 0)
+        receipt["last_error"] = {"code": code, "at": int(self._clock() * 1000)}
+        if count >= limit:
+            self._postprocess_review({**attempt, "completion_json": receipt}, code, report)
+            return
+        self._repo.update_postprocess(
+            attempt_id=str(attempt["attempt_id"]), expected=phase, state=phase, completion=receipt,
+            next_retry_at=int((self._clock() + _download_backoff(count - 1)) * 1000),
+        )
+        report.add("postprocess_retry", job_id=str(attempt["job_id"]), error_code=code)
+        self._wake()
+
+    @staticmethod
+    def _review_domain(source_kind: str) -> str:
+        return {"workflow": "sessions", "pipeline": "tasks", "sandbox": "sandbox"}.get(
+            str(source_kind or ""), ""
+        )
+
+    @staticmethod
+    def _review_view(attempt: Mapping[str, Any]) -> Dict[str, Any]:
+        completion = dict(attempt.get("completion_json") or {})
+        endpoint = dict(attempt.get("endpoint_snapshot") or {})
+        snapshot = dict(attempt.get("snapshot_json") or {})
+        return {
+            "attempt_id": str(attempt.get("attempt_id") or ""),
+            "job_id": str(attempt.get("job_id") or ""),
+            "owner": str(attempt.get("owner") or ""),
+            "source_kind": str(attempt.get("source_kind") or ""),
+            "source_id": str(attempt.get("source_id") or ""),
+            "execution_id": str(attempt.get("execution_id") or ""),
+            "instance_id": str(attempt.get("instance_id") or ""),
+            "resource_key": str(attempt.get("resource_key") or ""),
+            "model_id": str(endpoint.get("model_id") or snapshot.get("model_id") or ""),
+            "provider_id": str(endpoint.get("provider_id") or ""),
+            "profile_id": str(attempt.get("profile_id") or ""),
+            "job_state": str(attempt.get("job_state") or ""),
+            "postprocess_state": str(attempt.get("postprocess_state") or ""),
+            "review_phase": str(completion.get("review_phase") or ""),
+            "publication_operation_ids": [str(item) for item in completion.get("publication_operation_ids") or []],
+            "review_reason": str(completion.get("review_reason") or ""),
+            "download_attempts": int(completion.get("download_attempts") or 0),
+            "publish_attempts": int(completion.get("publish_attempts") or 0),
+            "compensation_attempts": int(completion.get("compensation_attempts") or 0),
+            "publication_intent": bool(completion.get("publication_intent")),
+            "publication_done": bool(completion.get("publication_done")),
+            "next_retry_at": attempt.get("next_retry_at"),
+            "audit": list(completion.get("review_audit") or []),
+        }
+
+    def list_needs_review(self, *, limit: int = 100) -> Dict[str, Any]:
+        return {
+            "items": [
+                self._review_view(attempt)
+                for attempt in self._repo.list_needs_review_attempts(limit=limit)
+            ]
+        }
+
+    def _append_review_audit(
+        self, completion: Dict[str, Any], *, action: str, actor: str, reason: str,
+        result: str, **extra: Any,
+    ) -> Dict[str, Any]:
+        updated = dict(completion)
+        audit = list(updated.get("review_audit") or [])
+        audit.append({
+            "action": str(action), "actor": str(actor), "reason": str(reason),
+            "result": str(result), "at": int(self._clock() * 1000), **extra,
+        })
+        updated["review_audit"] = audit
+        return updated
+
+    def _review_attempt(self, attempt_id: str) -> Dict[str, Any]:
+        attempt = self._repo.get_postprocess_attempt(str(attempt_id))
+        if attempt is None or str(attempt.get("postprocess_state") or "") not in ("needs_review", "abandoning"):
+            raise PostprocessReviewError("review_not_found", "待核对记录不存在或已处理", status_code=404)
+        return attempt
+
+    def _has_legacy_unbound_operations(self, attempt: Mapping[str, Any]) -> bool:
+        from db.repositories.operations import ObjectOperationRepo
+
+        snapshot = dict(attempt.get("snapshot_json") or {})
+        owner_login = str(snapshot.get("owner_login") or "")
+        domain = self._review_domain(str(attempt.get("source_kind") or ""))
+        source_id = str(attempt.get("source_id") or "")
+        execution_id = str(attempt.get("execution_id") or "")
+        if not domain or not source_id or not execution_id:
+            return True
+        return ObjectOperationRepo().has_unbound_publication_operations(
+            owner=owner_login, domain=domain, resource_id=source_id, execution_id=execution_id,
+        )
+
+    def _review_publication_operations(self, attempt: Mapping[str, Any]) -> List[Dict[str, Any]]:
+        from db.repositories.operations import ObjectOperationRepo
+
+        attempt_id = str(attempt.get("attempt_id") or "")
+        if not attempt_id:
+            raise PostprocessReviewError("review_context_missing", "待核对作业缺少 attempt 归属")
+        return ObjectOperationRepo().list_publication_operations(attempt_id=attempt_id)
+
+    def retry_needs_review(self, *, attempt_id: str, actor: str, reason: str) -> Dict[str, Any]:
+        reason = str(reason or "").strip()
+        if not reason:
+            raise PostprocessReviewError("review_reason_required", "核对原因不能为空", status_code=400)
+        attempt = self._review_attempt(attempt_id)
+        completion = dict(attempt.get("completion_json") or {})
+        review_reason = str(completion.get("review_reason") or "")
+        target = ""
+        if review_reason == "compensation_failed":
+            target = "publish_pending"
+            completion["compensation_attempts"] = 0
+            completion["compensation_intent"] = False
+            completion["compensation_next_retry_at"] = None
+            completion.pop("compensation_last_error", None)
+        elif review_reason == "download_failed":
+            target = "download_pending"
+            completion["download_attempts"] = 0
+        elif review_reason == "download_checksum_mismatch":
+            target = "download_pending"
+            completion["download_attempts"] = 0
+            completion.pop("download_result", None)
+            completion.pop("download", None)
+        elif review_reason == "publish_failed":
+            operations = self._review_publication_operations(attempt)
+            if any(str(row.get("state") or "") in ("prepared", "retained") for row in operations):
+                raise PostprocessReviewError(
+                    "publication_unknown", "仍有未收口的发布操作，不能重置发布重试",
+                )
+            target = "publish_pending"
+            completion["publish_attempts"] = 0
+            completion["publication_intent"] = False
+        elif review_reason in ("publication_unknown", "sandbox_record_missing"):
+            if completion.get("publication_done") and completion.get("published_result") is not None:
+                target = "publish_pending"
+            elif review_reason == "sandbox_record_missing" and self._publication_recoverer is not None:
+                recovered = self._publication_recoverer(attempt, attempt, completion)
+                if recovered is not None:
+                    completion["published_result"] = recovered
+                    completion["publication_done"] = True
+                    target = "publish_pending"
+        if not target:
+            raise PostprocessReviewError(
+                "manual_evidence_required", "当前原因缺少可安全重试的持久回执，请核对后显式放弃",
+            )
+
+        previous_state = str(completion.get("review_previous_job_state") or "")
+        if review_reason == "compensation_failed":
+            job_state = str(attempt.get("job_state") or previous_state or "cancelled")
+            if job_state not in JOB_TERMINAL_STATES:
+                job_state = "cancelled"
+        else:
+            job_state = previous_state if previous_state in ("downloading", "cancelled", "failed") else "downloading"
+        completion.pop("review_reason", None)
+        completion = self._append_review_audit(
+            completion, action="retry", actor=actor, reason=reason, result="queued",
+            previous_review_reason=review_reason, target=target,
+        )
+        changed = self._repo.update_postprocess(
+            attempt_id=str(attempt["attempt_id"]), expected="needs_review", state=target,
+            completion=completion, next_retry_at=0, job_state=job_state,
+        )
+        if changed is None:
+            raise PostprocessReviewError("review_conflict", "待核对状态已变化，请刷新后重试")
+        self._wake()
+        return {"accepted": True, "attempt": self._review_view(self._repo.get_postprocess_attempt(str(attempt["attempt_id"])))}
+
+    def _renew_abandon_fencing(
+        self, attempt: Mapping[str, Any], token: str, completion: Dict[str, Any], step: str,
+    ) -> Dict[str, Any]:
+        updated = dict(completion)
+        updated["abandon_fencing_at"] = int(self._clock() * 1000)
+        updated["abandon_step"] = str(step)
+        if self._repo.update_postprocess(
+            attempt_id=str(attempt["attempt_id"]), expected="abandoning", state="abandoning",
+            completion=updated, allow_abandoning=True, expected_abandon_token=token,
+        ) is None:
+            raise PostprocessReviewError("abandon_fencing_lost", "放弃 fencing 已失效，停止破坏性操作")
+        return updated
+
+    def abandon_needs_review(self, *, attempt_id: str, actor: str, reason: str) -> Dict[str, Any]:
+        reason = str(reason or "").strip()
+        if not reason:
+            raise PostprocessReviewError("review_reason_required", "核对原因不能为空", status_code=400)
+        from core.object_operations import ObjectCleanupWorker
+        from db.repositories.operations import ObjectOperationRepo
+
+        attempt_id = str(attempt_id or "")
+        with self._abandon_lock:
+            if attempt_id in self._active_abandons:
+                raise PostprocessReviewError("abandon_in_progress", "该 attempt 正在放弃清理")
+            self._active_abandons.add(attempt_id)
+        try:
+            attempt = self._review_attempt(attempt_id)
+            completion = dict(attempt.get("completion_json") or {})
+            if str(attempt.get("postprocess_state") or "") == "abandoning":
+                token = str(completion.get("abandon_token") or "")
+                if not token:
+                    raise PostprocessReviewError("abandon_fencing_missing", "放弃状态缺少 fencing token")
+                completion = self._append_review_audit(
+                    completion, action="abandon", actor=actor, reason=reason, result="resume",
+                )
+                changed = self._repo.update_postprocess(
+                    attempt_id=attempt_id, expected="abandoning", state="abandoning",
+                    completion=completion, allow_abandoning=True, expected_abandon_token=token,
+                )
+            else:
+                token = uuid.uuid4().hex
+                completion["review_phase"] = "abandoning"
+                completion["abandon_token"] = token
+                completion["abandon_actor"] = str(actor)
+                completion["abandon_reason"] = reason
+                completion["abandon_started_at"] = int(self._clock() * 1000)
+                completion = self._append_review_audit(
+                    completion, action="abandon", actor=actor, reason=reason, result="intent",
+                )
+                changed = self._repo.update_postprocess(
+                    attempt_id=attempt_id, expected="needs_review", state="abandoning",
+                    completion=completion, allow_abandoning=True, require_not_abandoning=True,
+                )
+            if changed is None:
+                raise PostprocessReviewError("review_conflict", "待核对状态已变化，请刷新后重试")
+
+            snapshot = dict(attempt.get("snapshot_json") or {})
+            if str(attempt.get("source_kind") or "") == "sandbox":
+                owner_login = str(snapshot.get("owner_login") or "")
+                source_id = str(attempt.get("source_id") or "")
+                execution_id = str(attempt.get("execution_id") or "")
+                if not owner_login or not source_id or source_id != execution_id:
+                    raise PostprocessReviewError("review_context_missing", "待核对作业缺少可信 sandbox 归属")
+
+            operations_repo = ObjectOperationRepo()
+            recorded_ids = [str(item) for item in completion.get("publication_operation_ids") or []]
+            exact_operations = operations_repo.list_publication_operations(attempt_id=attempt_id)
+            recorded_operations = operations_repo.list_by_ids(recorded_ids)
+            if (
+                completion.get("publication_intent")
+                and "publication_operation_ids" not in completion
+                and not exact_operations
+                and self._has_legacy_unbound_operations(attempt)
+            ):
+                raise PostprocessReviewError(
+                    "publication_operation_binding_missing", "legacy 待办缺少 attempt 操作绑定，拒绝按 execution 清理",
+                )
+            operations_by_id = {
+                str(row["operation_id"]): row for row in [*exact_operations, *recorded_operations]
+            }
+            if "publication_operation_ids" not in completion and operations_by_id:
+                completion["publication_operation_ids"] = sorted(operations_by_id)
+
+            try:
+                completion = self._renew_abandon_fencing(attempt, token, completion, "before_record_cleanup")
+                if str(attempt.get("source_kind") or "") == "sandbox":
+                    from core.sandbox_video_dispatch import discard_sandbox_video
+
+                    discard_sandbox_video(attempt, force=True)
+                completion = self._renew_abandon_fencing(attempt, token, completion, "before_operation_claim")
+                operations_repo.abandon_publication_operations(attempt_id=attempt_id)
+                operations_repo.abandon_publication_operations_by_ids(recorded_ids)
+                operations = operations_repo.list_by_ids(list(operations_by_id))
+                if any(str(row.get("state") or "") == "retained" for row in operations):
+                    completion = self._append_review_audit(
+                        completion, action="abandon", actor=actor, reason=reason,
+                        result="blocked", detail="retained_operation_requires_source_cleanup",
+                    )
+                    self._repo.update_postprocess(
+                        attempt_id=attempt_id, expected="abandoning", state="abandoning",
+                        completion=completion, allow_abandoning=True, expected_abandon_token=token,
+                    )
+                    raise PostprocessReviewError(
+                        "committed_artifact_requires_source_cleanup",
+                        "存在已提交且被业务引用的对象，不能由后处理直接删除",
+                    )
+                completion = self._renew_abandon_fencing(attempt, token, completion, "before_physical_cleanup")
+                counts = ObjectCleanupWorker(boot_id=self._boot_id).run_operations(
+                    [str(row["operation_id"]) for row in operations]
+                )
+                remaining = operations_repo.list_by_ids([str(row["operation_id"]) for row in operations])
+                if any(str(row.get("state") or "") != "done" for row in remaining):
+                    completion = self._append_review_audit(
+                        completion, action="abandon", actor=actor, reason=reason,
+                        result="cleanup_pending", cleanup=counts,
+                    )
+                    self._repo.update_postprocess(
+                        attempt_id=attempt_id, expected="abandoning", state="abandoning",
+                        completion=completion, allow_abandoning=True, expected_abandon_token=token,
+                    )
+                    raise PostprocessReviewError(
+                        "review_cleanup_pending", "对象清理尚未完成，配置保护继续保留",
+                    )
+            except PostprocessReviewError:
+                raise
+            except Exception as exc:
+                completion = self._append_review_audit(
+                    completion, action="abandon", actor=actor, reason=reason,
+                    result="failed", error=str(exc)[:500],
+                )
+                self._repo.update_postprocess(
+                    attempt_id=attempt_id, expected="abandoning", state="abandoning",
+                    completion=completion, allow_abandoning=True, expected_abandon_token=token,
+                )
+                raise PostprocessReviewError(
+                    "review_abandon_failed", f"放弃清理失败：{str(exc)[:300]}", status_code=500,
+                ) from exc
+
+            completion = self._renew_abandon_fencing(attempt, token, completion, "before_finalize")
+            completion["review_phase"] = "done"
+            completion = self._append_review_audit(
+                completion, action="abandon", actor=actor, reason=reason, result="abandoned", cleanup=counts,
+            )
+            job_state = str(attempt.get("job_state") or "")
+            if job_state not in JOB_TERMINAL_STATES:
+                job_state = "failed"
+            changed = self._repo.update_postprocess(
+                attempt_id=attempt_id, expected="abandoning", state="discarded",
+                completion=completion, job_state=job_state, allow_abandoning=True,
+                expected_abandon_token=token,
+            )
+            if changed is None:
+                raise PostprocessReviewError("review_conflict", "待核对状态已变化，请刷新后重试")
+            self._cleanup_job(str(attempt["job_id"]))
+            return {
+                "accepted": True, "cleanup": counts,
+                "attempt": self._review_view(self._repo.get_postprocess_attempt(attempt_id)),
+            }
+        finally:
+            with self._abandon_lock:
+                self._active_abandons.discard(attempt_id)
+
+    def _postprocess_review(self, attempt, code, report) -> None:
+        receipt = dict(attempt.get("completion_json") or {})
+        receipt["review_reason"] = code
+        receipt["review_previous_job_state"] = str(attempt.get("job_state") or "downloading")
+        changed = self._repo.update_postprocess(
+            attempt_id=str(attempt["attempt_id"]), expected=str(attempt["postprocess_state"]),
+            state="needs_review", completion=receipt, job_state="failed", discard_on_cancel=False,
+            error=dispatch_error_payload(code, "结果收尾需要核对", execution_id=attempt.get("execution_id")),
+        )
+        if changed is None:
+            job = self._repo.get_job(str(attempt["job_id"]))
+            if job is not None and (job.get("cancel_requested") or job.get("state") == "cancelled"):
+                self._discard_postprocess_attempt(job, attempt, receipt, report)
+            else:
+                report.add("postprocess_review_conflict", job_id=str(attempt["job_id"]), error_code=code)
+            return
         report.failed += 1
-        report.add("failed", job_id=str(attempt["job_id"]), error_code=DOWNLOAD_FAILED)
+        report.add("needs_review", job_id=str(attempt["job_id"]), error_code=code)
+
+    @staticmethod
+    def _abort_postprocess_publication(published) -> None:
+        if isinstance(published, dict) and published.get("operation_ids"):
+            from core.artifact_publisher import abort_publication
+            abort_publication(published)
 
     def heartbeat_once(self, *, report: Optional[DispatchReport] = None) -> int:
         """续租当前仍在受理的尝试；失联检测由 ``detect_stale`` 单独负责。"""
@@ -1572,6 +2420,19 @@ class DispatchService:
             residue = 0
             for attempt in self._repo.unresolved_attempts():
                 state = str(attempt.get("submission_state") or "")
+                if state == "prepared":
+                    # prepared 尚未 begin_submission，确定没有发出 POST，可安全释放。
+                    job_id = str(attempt["job_id"])
+                    if self._release_prepared_attempt(
+                        job_id, reason="startup_not_submitted"
+                    ):
+                        self._fail_job(
+                            job_id,
+                            "interrupted",
+                            "后端重启，未提交作业已释放",
+                            attempt=attempt,
+                        )
+                    continue
                 if state == "unknown" and not str(attempt.get("remote_job_id") or ""):
                     # 旧版本遗留：无 remote id 的 unknown 无法核对，启动时收口。
                     self._fail_job(
@@ -1716,18 +2577,18 @@ class DispatchService:
                 self._safe_state(job_id, "cancelled", expected=("queued",))
                 return self._repo.get_job(job_id) or {}
             state = str(attempt.get("submission_state") or "")
+            if job["state"] == "downloading" and attempt.get("postprocess_state") in ("download_pending", "publish_pending"):
+                self._safe_state(job_id, "cancelled", expected=("downloading",))
+                self._wake()
+                return self._repo.get_job(job_id) or {}
             if state == "prepared":
-                slot = self._repo.slot_for_attempt(str(attempt["attempt_id"]))
-                self._repo.mark_attempt_terminal(
+                revoked = self._repo.cancel_prepared_attempt(
                     attempt_id=str(attempt["attempt_id"]), reason="cancelled_before_submit"
                 )
-                if slot is not None:
-                    self._repo.release(
-                        resource_key=str(slot["resource_key"]),
-                        attempt_id=str(attempt["attempt_id"]),
-                        token=str(slot.get("token") or ""),
-                    )
-                self._safe_state(job_id, "cancelled", expected=("queued", "reserved", "submitting"))
+                if revoked:
+                    self._safe_state(job_id, "cancelled", expected=("queued", "reserved"))
+                else:
+                    self._safe_state(job_id, "reconciling", expected=("submitting", "remote_queued", "running", "unknown"))
             elif state == "submitted" and attempt.get("remote_job_id"):
                 confirmed = False
                 if transport_factory is not None:
@@ -1746,9 +2607,9 @@ class DispatchService:
                         finally:
                             _close_quietly(transport)
                 if confirmed:
+                    # cancelled是取消受理标记，不是排空证明；仍需独立poll证据才可释槽。
                     self._repo.mark_attempt_cancelled(
-                        attempt_id=str(attempt["attempt_id"]),
-                        reason="cancel_confirmed",
+                        attempt_id=str(attempt["attempt_id"]), reason="cancel_accepted",
                         confirmed_at=int(self._clock() * 1000),
                     )
                 # 取消确认不等于 GPU 已排空：保持 reconciling，槽位等到核对证明结束。
@@ -1782,18 +2643,14 @@ class DispatchService:
             raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
 
     def restore_runtime_state(self) -> Dict[str, Any]:
-        with self._state_lock:
+        with SEND_GATE, self._state_lock:
             try:
                 self._stopped = bool(self._repo.is_dispatch_stopped())
                 self._draining_profiles = set(self._repo.list_draining_profiles())
                 self._draining_instances = set(self._repo.list_draining_instances())
             except DB_ERRORS as exc:
                 raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
-            drained = 0
-            for profile_id in self._draining_profiles:
-                drained += self.fail_profile_queued(profile_id)
-            if self._draining_instances:
-                drained += self._fail_queued_for_draining_instances()
+            drained = 0  # 临时排空恢复不能沿用整池下线的失败语义
             return {
                 "dispatch_stopped": self._stopped,
                 "draining_profiles": len(self._draining_profiles),
@@ -1849,7 +2706,7 @@ class DispatchService:
         return failed
 
     def stop_all(self, *, error_code: str = "dispatch_disabled") -> Dict[str, Any]:
-        with self._state_lock:
+        with SEND_GATE, self._state_lock:
             try:
                 self._repo.mark_dispatch_stopped(True)
             except DB_ERRORS as exc:
@@ -1863,7 +2720,7 @@ class DispatchService:
             }
 
     def resume_all(self) -> Dict[str, Any]:
-        with self._state_lock:
+        with SEND_GATE, self._state_lock:
             try:
                 self._repo.mark_dispatch_stopped(False)
             except DB_ERRORS as exc:
@@ -1875,13 +2732,13 @@ class DispatchService:
         profile_id = str(profile_id or "")
         if not profile_id:
             raise ValueError("profile_id 不能为空")
-        with self._state_lock:
+        with SEND_GATE, self._state_lock:
             try:
                 self._repo.mark_profile_draining(profile_id, True)
             except DB_ERRORS as exc:
                 raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
             self._draining_profiles.add(profile_id)
-            stopped = self.fail_profile_queued(profile_id)
+            stopped = 0
         return {
             "profile_id": profile_id,
             "draining": True,
@@ -1889,7 +2746,7 @@ class DispatchService:
         }
 
     def undrain_profile(self, profile_id: str) -> Dict[str, Any]:
-        with self._state_lock:
+        with SEND_GATE, self._state_lock:
             try:
                 self._repo.mark_profile_draining(str(profile_id or ""), False)
             except DB_ERRORS as exc:
@@ -1901,15 +2758,13 @@ class DispatchService:
         instance_id = str(instance_id or "")
         if not instance_id:
             raise ValueError("instance_id 不能为空")
-        with self._state_lock:
+        with SEND_GATE, self._state_lock:
             try:
                 self._repo.mark_instance_draining(instance_id, True)
             except DB_ERRORS as exc:
                 raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
             self._draining_instances.add(instance_id)
             stopped = 0
-            for profile_id in profile_ids:
-                stopped += self.fail_profile_queued(str(profile_id))
         return {
             "instance_id": instance_id,
             "draining": True,
@@ -1917,7 +2772,7 @@ class DispatchService:
         }
 
     def undrain_instance(self, instance_id: str) -> Dict[str, Any]:
-        with self._state_lock:
+        with SEND_GATE, self._state_lock:
             try:
                 self._repo.mark_instance_draining(str(instance_id or ""), False)
             except DB_ERRORS as exc:
@@ -1928,56 +2783,21 @@ class DispatchService:
     def stop_undispatched(self, *, error_code: str = "dispatch_disabled") -> int:
         """关闭全局调度：只结束可证明未发送的部分，在途/未知继续核对。"""
         try:
-            queued = self._repo.list_queued()
-            ids = [str(row["job_id"]) for row in queued]
-            stopped = self._repo.fail_queued_jobs(
-                job_ids=ids,
-                error_code=error_code,
-                reason="受管派发已停用",
-                payload=dispatch_error_payload(error_code, "受管派发已停用"),
-            )
-            for row in queued:
-                attempt = self._repo.latest_attempt(str(row["job_id"]))
-                if attempt is None:
-                    continue
-                if str(attempt.get("submission_state")) != "prepared":
-                    continue
-                slot = self._repo.slot_for_attempt(str(attempt["attempt_id"]))
-                if slot is None:
-                    continue
-                self._repo.release(
-                    resource_key=str(slot["resource_key"]),
-                    attempt_id=str(attempt["attempt_id"]),
-                    token=str(slot.get("token") or ""),
-                )
-                self._repo.mark_attempt_terminal(
-                    attempt_id=str(attempt["attempt_id"]), reason=error_code
-                )
-            # reserved/submitting 中尚未真正 POST 的 prepared attempt 也必须随停用收口；
-            # submitted/unknown 仍可能已在远端运行，保持隔离/核对，不提前释放槽。
-            for job in self._repo.list_jobs_by_states(("reserved", "submitting")):
-                job_id = str(job["job_id"])
-                attempt = self._repo.latest_attempt(job_id)
-                if attempt is not None:
-                    if str(attempt.get("submission_state")) != "prepared":
-                        continue
-                    slot = self._repo.slot_for_attempt(str(attempt["attempt_id"]))
-                    if slot is not None:
-                        self._repo.release(
-                            resource_key=str(slot["resource_key"]),
-                            attempt_id=str(attempt["attempt_id"]),
-                            token=str(slot.get("token") or ""),
+            stopped = 0
+            with SEND_GATE:
+                for job in self._repo.list_jobs_by_states(("queued", "reserved", "submitting")):
+                    job_id = str(job["job_id"])
+                    attempt = self._repo.latest_attempt(job_id)
+                    if attempt is not None and str(attempt.get("submission_state")) == "prepared":
+                        if not self._repo.cancel_prepared_attempt(attempt_id=str(attempt["attempt_id"]), reason=error_code):
+                            continue
+                        self._fail_job(job_id, error_code, "受管派发已停用", job=job)
+                        stopped += 1
+                    elif str(job.get("state")) == "queued":
+                        stopped += self._repo.fail_queued_jobs(
+                            job_ids=[job_id], error_code=error_code, reason="受管派发已停用",
+                            payload=dispatch_error_payload(error_code, "受管派发已停用"),
                         )
-                    self._repo.mark_attempt_terminal(
-                        attempt_id=str(attempt["attempt_id"]), reason=error_code
-                    )
-                self._fail_job(
-                    job_id,
-                    error_code,
-                    "受管派发已停用",
-                    job=job,
-                )
-                stopped += 1
             return stopped
         except DB_ERRORS as exc:
             raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
@@ -2049,6 +2869,7 @@ class DispatchService:
             "source_id": attempt.get("source_id"),
             "snapshot_json": attempt.get("snapshot_json") or {},
             "state": attempt.get("job_state"),
+            "_dispatch_boot_id": self._boot_id,
         }
 
     def _fail_job(
@@ -2061,7 +2882,7 @@ class DispatchService:
         attempt: Optional[Mapping[str, Any]] = None,
     ) -> None:
         source = job or attempt or {}
-        self._repo.set_job_state(
+        updated = self._repo.set_job_state(
             job_id=job_id,
             state="failed",
             error=dispatch_error_payload(
@@ -2081,6 +2902,26 @@ class DispatchService:
                 "reconciling",
             ),
         )
+        if updated:
+            self._cleanup_job(job_id)
+
+    def _cleanup_job(self, job_id: str) -> None:
+        if self._job_cleanup is None:
+            return
+        with self._cleanup_lock:
+            self._cleanup_pending.add(str(job_id))
+
+    def _drain_cleanup(self) -> None:
+        if self._job_cleanup is None:
+            return
+        with self._cleanup_lock:
+            pending = list(self._cleanup_pending)
+            self._cleanup_pending.clear()
+        for job_id in pending:
+            try:
+                self._job_cleanup(job_id)
+            except Exception:  # noqa: BLE001 - 清理失败不能改变已持久化的终态
+                logger.warning("dispatch job cleanup failed: %s", job_id, exc_info=True)
 
     @staticmethod
     def _discard_output(result: Any) -> None:
@@ -2104,9 +2945,12 @@ class DispatchService:
         result: Any = None,
     ) -> bool:
         try:
-            return self._repo.set_job_state(
+            updated = self._repo.set_job_state(
                 job_id=job_id, state=state, error=error, result=result, expected_states=expected
             )
+            if updated and state in JOB_TERMINAL_STATES:
+                self._cleanup_job(job_id)
+            return updated
         except DB_ERRORS as exc:
             raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
 

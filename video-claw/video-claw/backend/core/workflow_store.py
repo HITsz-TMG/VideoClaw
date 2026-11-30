@@ -18,6 +18,7 @@ import os
 import threading
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
+from config import settings
 from core.media_refs import PUBLIC_PREFIX, ResolvedMedia, is_remote, owner_key, to_public
 from core.script_errors import InternalMetaWriteError
 
@@ -303,6 +304,7 @@ class ExecutionPublisher:
         session_id: str,
         stage: str,
         execution_id: str,
+        attempt_id: str = "",
         runtime_map: Optional[Dict[str, str]] = None,
         boot_id: str = "",
     ) -> None:
@@ -311,8 +313,9 @@ class ExecutionPublisher:
         self.session_id = session_id
         self.stage = stage
         self.execution_id = execution_id
+        self.attempt_id = str(attempt_id or "")
         self.runtime_map: Dict[str, str] = dict(runtime_map or {})
-        self.boot_id = boot_id
+        self.boot_id = str(boot_id or settings.BOOT_ID)
         self.published_local: Dict[str, str] = {}
         self._lock = threading.RLock()
 
@@ -360,6 +363,7 @@ class ExecutionPublisher:
                 resource_id=self.session_id,
                 stage=self.stage,
                 execution_id=self.execution_id,
+                attempt_id=self.attempt_id,
                 runtime_map=self.runtime_map,
             )
             keys: Dict[str, str] = {}

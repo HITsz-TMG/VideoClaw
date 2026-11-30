@@ -5,6 +5,7 @@ import os
 import threading
 import time
 import uuid
+from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import httpx
@@ -13,6 +14,7 @@ from psycopg import OperationalError
 
 from core.video_dispatch_service import (
     DispatchCrashInjected,
+    DispatchReport,
     DispatchService,
     DispatchUnavailable,
     PollOutcome,
@@ -293,7 +295,10 @@ class FakeTransport:
                 self.remote.download_failures -= 1
         if failing:
             raise RuntimeError("download interrupted")
-        return {"save_path": f"/tmp/{attempt['remote_job_id']}.mp4"}
+        path = f"/tmp/{attempt['remote_job_id']}.mp4"
+        with open(path, "wb") as stream:
+            stream.write(b"fake-video-output")
+        return {"save_path": path}
 
     def cancel(self, *, attempt, instance, job) -> bool:
         with self.remote.lock:
@@ -312,6 +317,105 @@ def _two_slot_setup(**kwargs):
     service = _service(data)
     _qualify(service._repo, data)
     return data, service
+
+
+def test_queued_job_uses_frozen_contract_after_profile_revision():
+    from copy import deepcopy
+
+    data, service = _two_slot_setup()
+    frozen = deepcopy(data["video_profiles"][0]["contracts"]["first_frame"])
+    snapshot = _snapshot(["i1"])
+    snapshot.update({
+        "contract": frozen,
+        "parameters": {"duration": 5, "ratio": "16:9", "resolution": "720P", "fps": 24, "short_edge": 720},
+        "request": {"prompt": "demo", "duration": 5, "video_ratio": "16:9",
+                    "resolution": "720P", "fps": 24, "short_edge": 720},
+    })
+    _enqueue(service, items=1, batch_id="frozen-old", snapshot=snapshot)
+
+    data["video_profiles"][0]["contracts"]["first_frame"] = {
+        "task": "fl2va", "resolutions": ["1080P"], "short_edge": 1080,
+        "ratios": ["16:9"], "duration": {"min": 1, "max": 10}, "fps": [30],
+    }
+    _qualify(service._repo, data)
+    restarted = _service(data)
+    remote = FakeRemote()
+    assert restarted.dispatch_once(remote.factory).posts == 1
+    job_id = _first_job_id(service)
+    assert service._repo.get_job(job_id)["snapshot_json"]["contract"] == frozen
+
+    current = restarted.resolve_execution_pool(
+        mode="first_frame", explicit_profile_id="p1",
+        parameters={"duration": 5, "ratio": "16:9", "resolution": "1080P", "fps": 30, "short_edge": 1080},
+    )
+    assert current.error == ""
+    assert current.contract.parameters["resolution"] == "1080P"
+    assert current.contract.parameters["fps"] == 30
+
+
+def test_postprocess_once_continues_after_single_attempt_failure(monkeypatch):
+    _data, service = _two_slot_setup()
+    attempts = [{"attempt_id": "bad", "instance_id": "i1"},
+                {"attempt_id": "good", "instance_id": "i1"}]
+    monkeypatch.setattr(service._repo, "list_postprocess_attempts", lambda **kwargs: attempts)
+    monkeypatch.setattr(service, "runtime", lambda: SimpleNamespace(instances={"i1": object()}))
+    calls = []
+
+    def process(attempt, _instance, _factory, _report):
+        calls.append(attempt["attempt_id"])
+        if attempt["attempt_id"] == "bad":
+            raise RuntimeError("simulated attempt failure")
+
+    monkeypatch.setattr(service, "_postprocess_attempt", process)
+    report = service.postprocess_once(lambda *_args: None)
+    assert calls == ["bad", "good"]
+    assert any(event["kind"] == "postprocess_attempt_failed" and event["attempt_id"] == "bad"
+               for event in report.events)
+
+
+def test_resolve_execution_pool_preserves_parameter_invalid():
+    _data, service = _two_slot_setup()
+    resolution = service.resolve_execution_pool(
+        mode="first_frame", explicit_profile_id="p1",
+        parameters={"duration": 5, "ratio": "16:9", "resolution": "720P",
+                    "fps": 24.5, "short_edge": 720},
+    )
+    assert resolution.error == "parameter_invalid"
+    assert any(item["field"] == "video_fps" and item["code"] == "parameter_invalid"
+               for item in resolution.issues)
+
+
+@pytest.mark.parametrize("value", [24.5, True, "abc"])
+def test_resolve_execution_pool_invalid_integer_precedes_zero_ready(value):
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"], enabled=False)],
+    )
+    service = _service(data)
+    resolution = service.resolve_execution_pool(
+        mode="first_frame", explicit_profile_id="p1",
+        parameters={"duration": 5, "ratio": "16:9", "resolution": "720P",
+                    "fps": value, "short_edge": 720},
+    )
+    assert resolution.error == "parameter_invalid"
+    assert any(item["field"] == "video_fps" and item["code"] == "parameter_invalid"
+               for item in resolution.issues)
+
+
+@pytest.mark.parametrize("digits", [4301, 5000])
+def test_resolve_execution_pool_overlong_integer_precedes_zero_ready(digits):
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"], enabled=False)],
+    )
+    service = _service(data)
+    resolution = service.resolve_execution_pool(
+        mode="first_frame", explicit_profile_id="p1",
+        parameters={"duration": 5, "ratio": "16:9", "resolution": "720P",
+                    "fps": "9" * digits, "short_edge": 720},
+    )
+    assert resolution.error == "parameter_invalid"
+    assert resolution.issues[0]["field"] == "video_fps"
 
 
 def test_dispatch_uses_multiple_slots_and_respects_capacity():
@@ -372,7 +476,7 @@ def test_resolve_execution_pool_prefers_busy_default():
     assert resolution.contract.selection_source == "admin_default"
     assert resolution.contract.recommendation_reason == "none"
     assert resolution.contract.revision == 1
-    assert resolution.contract.parameters == {"duration": 8}
+    assert resolution.contract.parameters == {"duration": 8, "ratio": "16:9", "resolution": "720P", "fps": 24, "short_edge": 720}
 
 
 def test_resolve_execution_pool_fallback_is_not_sticky():
@@ -666,13 +770,19 @@ def test_dispatch_uses_probe_service_for_shared_admission():
     )
     clock = Clock()
     calls: list[int] = []
+    data["video_instances"][0]["probe"]["metrics_url"] = "http://127.0.0.1/metrics"
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(1)
+        if request.url.path == "/metrics":
+            return httpx.Response(200, text='vllm_omni:num_requests_running 0\nvllm_omni:num_requests_waiting 0\n')
         return httpx.Response(200, json={"data": [], "has_more": False})
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    probe = ProbeService(client=client, clock=clock, wall_clock=clock)
+    probe = ProbeService(
+        client=client, clock=clock, wall_clock=clock,
+        sleep=lambda seconds: setattr(clock, "value", clock.value + seconds),
+    )
     service = _service(data, clock=clock, probe_service=probe)
     try:
         _qualify(service._repo, data)
@@ -680,13 +790,13 @@ def test_dispatch_uses_probe_service_for_shared_admission():
 
         remote = FakeRemote()
         first = service.dispatch_once(remote.factory)
-        assert first.posts == 0  # 只有一次 idle
-        assert len(calls) == 1
+        assert first.posts == 0  # 只有一次 idle（列表+指标）
+        assert len(calls) == 2
 
         clock.value += 6
         second = service.dispatch_once(remote.factory)
-        assert second.posts == 1  # 两次独立 idle + 预留后确认
-        assert len(calls) == 2
+        assert second.posts == 1, (second.events, service._repo.get_job(_first_job_id(service)))  # 两次独立 idle + 物化后新网络确认
+        assert len(calls) == 6
     finally:
         probe.close()
 
@@ -756,9 +866,9 @@ def test_cancel_wins_before_send_produces_zero_post():
     remote = FakeRemote()
 
     class CancelFirstRepo(VideoDispatchRepo):
-        def begin_submission(self, *, job_id: str, attempt_id: str) -> bool:
+        def begin_submission(self, *, job_id: str, attempt_id: str, expected_token=None) -> bool:
             service.cancel_job(job_id)
-            return super().begin_submission(job_id=job_id, attempt_id=attempt_id)
+            return super().begin_submission(job_id=job_id, attempt_id=attempt_id, expected_token=expected_token)
 
     service._repo = CancelFirstRepo()
     report = service.dispatch_once(remote.factory)
@@ -778,10 +888,10 @@ def test_concurrent_cancel_before_authorization_zero_post():
     cancelled = threading.Event()
 
     class RacingRepo(VideoDispatchRepo):
-        def begin_submission(self, *, job_id: str, attempt_id: str) -> bool:
+        def begin_submission(self, *, job_id: str, attempt_id: str, expected_token=None) -> bool:
             authorized.set()
             assert cancelled.wait(5)
-            return super().begin_submission(job_id=job_id, attempt_id=attempt_id)
+            return super().begin_submission(job_id=job_id, attempt_id=attempt_id, expected_token=expected_token)
 
     service._repo = RacingRepo()
     errors: List[BaseException] = []
@@ -819,7 +929,7 @@ def test_lost_send_right_returns_job_to_queue_without_post():
     remote = FakeRemote()
 
     class LostRightRepo(VideoDispatchRepo):
-        def begin_submission(self, *, job_id: str, attempt_id: str) -> bool:
+        def begin_submission(self, *, job_id: str, attempt_id: str, expected_token=None) -> bool:
             return False
 
     service._repo = LostRightRepo()
@@ -854,6 +964,11 @@ def test_shared_requires_two_independent_idle_and_final_confirmation():
         data,
         clock=clock,
         shared_observer=lambda _instance: ObservationSample("idle", clock.value),
+        probe_service=SimpleNamespace(
+            tick=lambda *args, **kwargs: {},
+            observe_final=lambda instance, **kwargs: (setattr(clock, "value", clock.value + 6)
+                                                     or ObservationSample("idle", clock.value)),
+        ),
     )
     _qualify(service._repo, data)
     _enqueue(service, items=1, snapshot=_snapshot(["i1"]))
@@ -947,6 +1062,26 @@ def test_crash_after_remote_accept_is_quarantined_without_resend():
     assert remote.submit_count == 1
 
 
+def test_restart_releases_prepared_attempt_without_posting():
+    data, service = _two_slot_setup()
+    _enqueue(service, items=1, snapshot=_snapshot(["i1"]))
+    job_id = _first_job_id(service)
+    attempt = service._repo.reserve(
+        job_id=job_id,
+        resource_key="gpu-1",
+        instance_id="i1",
+        boot_id=BOOT,
+        config_revision=compute_revision(data),
+    )
+    assert attempt["submission_state"] == "prepared"
+
+    restarted = _service(data, boot_id="boot-new")
+    summary = restarted.recover_startup(interrupt_queued=False)
+    assert summary["quarantined_old_boot"] == 0
+    assert restarted._repo.count_inflight() == 0
+    assert service._repo.get_job(job_id)["state"] == "failed"
+
+
 def test_crash_before_submit_never_posts_and_restart_quarantines():
     data, service = _two_slot_setup()
     _enqueue(service, items=1, snapshot=_snapshot(["i1"]))
@@ -970,7 +1105,7 @@ def test_crash_before_submit_never_posts_and_restart_quarantines():
     assert service._repo.count_inflight() == 1
 
 
-def test_restart_queries_original_remote_job_and_never_resubmits():
+def test_restart_queries_original_remote_job_and_recovers_without_resubmit():
     data, service = _two_slot_setup()
     _enqueue(service, items=1, snapshot=_snapshot(["i1"]))
     remote = FakeRemote()
@@ -986,9 +1121,47 @@ def test_restart_queries_original_remote_job_and_never_resubmits():
     assert remote.submit_count == 1
     assert len(remote.poll_calls) == 1
     assert report.downloaded == 1
+    assert len(remote.download_calls) == 1
     assert service._repo.count_inflight() == 0
     job = service._repo.get_job(_first_job_id(service))
     assert job["state"] == "succeeded"
+    attempt = service._repo.latest_attempt(job["job_id"])
+    assert attempt["postprocess_state"] == "complete"
+    assert attempt["completion_json"]["remote_job_id"]
+
+
+@pytest.mark.parametrize("boundary", ["source_deleted", "cancelled", "failed"])
+def test_cross_boot_pending_is_discarded_only_for_terminal_business_boundary(boundary):
+    data, service = _two_slot_setup()
+    result = _enqueue(service, items=1, batch_id=f"late-{boundary}", snapshot=_snapshot(["i1"]))
+    job_id = result.jobs[0]["job_id"]
+    remote = FakeRemote()
+    assert service.dispatch_once(remote.factory).posts == 1
+    remote.poll_state = "success"
+
+    def crash(stage, _payload):
+        if stage == "after_completion_receipt":
+            raise DispatchCrashInjected(stage)
+
+    crashing = _service(data, crash_hook=crash)
+    with pytest.raises(DispatchCrashInjected):
+        crashing.reconcile_once(remote.factory)
+    assert service._repo.latest_attempt(job_id)["postprocess_state"] == "download_pending"
+
+    if boundary == "source_deleted":
+        service.mark_source_deleted("workflow", f"late-{boundary}")
+    elif boundary == "cancelled":
+        service.cancel_job(job_id, transport_factory=remote.factory)
+    else:
+        service._repo.set_job_state(job_id=job_id, state="failed", expected_states=("downloading",))
+
+    restarted = _service(data, boot_id="boot-new")
+    restarted.recover_startup(interrupt_queued=False)
+    restarted.postprocess_once(remote.factory)
+    attempt = service._repo.latest_attempt(job_id)
+    assert attempt["postprocess_state"] == "discarded"
+    assert remote.download_calls == []
+    assert remote.submit_count == 1
 
 
 def test_failed_remote_keeps_slot_until_drain_confirmed():
@@ -1019,6 +1192,11 @@ def test_download_failure_retries_download_only():
 
     remote.poll_state = "success"
     remote.download_failures = 1
+    report = service.reconcile_once(remote.factory)
+    assert len(remote.download_calls) == 1
+    assert service._repo.count_inflight() == 0
+    assert service._repo.get_job(_first_job_id(service))["state"] == "downloading"
+    service._clock.value += 0.5
     report = service.reconcile_once(remote.factory)
 
     assert remote.submit_count == 1
@@ -1196,6 +1374,10 @@ def test_cancel_confirmed_keeps_slot_until_remote_terminal():
 
     remote.poll_state = "failure"
     service.reconcile_once(remote.factory)
+    assert service._repo.count_inflight() == 1
+    assert service._repo.count_quarantined() == 1
+    remote.drain_confirmed = True
+    service.reconcile_once(remote.factory)
     assert service._repo.count_inflight() == 0
     assert service._repo.get_job(job_id)["state"] == "cancelled"
 
@@ -1207,8 +1389,8 @@ def test_cancel_after_authorization_allows_one_post_then_reconciles():
     remote = FakeRemote()
 
     class CancelAfterAuthRepo(VideoDispatchRepo):
-        def begin_submission(self, *, job_id: str, attempt_id: str) -> bool:
-            ok = super().begin_submission(job_id=job_id, attempt_id=attempt_id)
+        def begin_submission(self, *, job_id: str, attempt_id: str, expected_token=None) -> bool:
+            ok = super().begin_submission(job_id=job_id, attempt_id=attempt_id, expected_token=expected_token)
             if ok:
                 service.cancel_job(job_id)
             return ok
@@ -1342,10 +1524,17 @@ def test_download_factory_failure_retries_and_fails_download():
 
     remote.poll_state = "success"
     report = service.reconcile_once(factory)
+    assert report.failed == 0
+    assert service._repo.get_job(job_id)["state"] == "downloading"
+    service._clock.value += 0.5
+    service.reconcile_once(factory)
+    service._clock.value += 1.0
+    report = service.reconcile_once(factory)
 
     assert remote.submit_count == 1
     assert remote.download_calls == []
-    assert report.failed == 1
+    assert report.failed == 1, (report.events, service._repo.get_job(job_id), service._repo.latest_attempt(job_id))
+    assert service._repo.latest_attempt(job_id)["completion_json"]["download_attempts"] == 3
     assert service._repo.count_inflight() == 0  # 计算已结束，槽已释放
     assert service._repo.get_job(job_id)["state"] == "failed"
     assert service._repo.get_job(job_id)["error_json"]["error_code"] == "download_failed"
@@ -1446,6 +1635,8 @@ def test_unknown_without_remote_id_fails_job_and_keeps_slot_quarantined():
         released_by="admin",
         reason="手工核对完成",
         expected_attempt_id=str(attempt["attempt_id"]),
+        expected_submission_state=str(attempt["submission_state"]),
+        force=True,
     )
     assert released is not None
     assert "gpu-1" not in service._repo.quarantined_resource_keys()
@@ -1491,7 +1682,7 @@ def test_poll_unknown_with_remote_id_can_recover_to_success():
     waiter = threading.Thread(target=wait_job, daemon=True)
     waiter.start()
     time.sleep(0.1)
-    assert waiter.is_alive()  # poll unknown 不应提前判失败
+    assert waiter.is_alive(), (service._repo.get_job(job_id), observed)  # poll unknown 不应提前判失败
 
     remote.poll_state = "success"
     service.reconcile_once(remote.factory)
@@ -1521,6 +1712,7 @@ def test_quarantine_release_requires_force_for_remote_job():
             released_by="admin",
             expected_attempt_id=str(attempt["attempt_id"]),
             expected_remote_job_id=str(attempt["remote_job_id"]),
+            expected_submission_state=str(attempt["submission_state"]),
         )
     assert exc.value.code == "remote_unconfirmed"
     released = service._repo.release_quarantine(
@@ -1528,6 +1720,7 @@ def test_quarantine_release_requires_force_for_remote_job():
         released_by="admin",
         expected_attempt_id=str(attempt["attempt_id"]),
         expected_remote_job_id=str(attempt["remote_job_id"]),
+        expected_submission_state=str(attempt["submission_state"]),
         force=True,
     )
     assert released is not None
@@ -1562,6 +1755,7 @@ def test_quarantine_release_does_not_overwrite_succeeded_job():
         released_by="admin",
         expected_attempt_id=str(attempt["attempt_id"]),
         expected_remote_job_id=str(attempt["remote_job_id"]),
+        expected_submission_state=str(attempt["submission_state"]),
         force=True,
     )
     assert released is not None
@@ -1698,6 +1892,79 @@ def test_cancel_source_cancels_queued_jobs_for_business_delete():
     stats = service.cancel_source("workflow", "batch-source")
     assert stats["total"] == 1 and stats["cancelled"] == 1
     assert service._repo.get_job(job_id)["state"] == "cancelled"
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "budget_exhausted_before_retry",
+        "retry_schedule",
+        "budget_exhausted_after_failure",
+        "finalize_discarded",
+    ],
+)
+def test_compensation_followup_cas_conflict_has_no_terminal_side_effects(monkeypatch, tmp_path, stage):
+    data = _pool_data(instances=[_instance("i1", "gpu-1")], profiles=[_profile("p1", ["i1"])])
+    service = _service(data)
+    output = tmp_path / "downloaded.mp4"
+    output.write_bytes(b"keep-on-cas-conflict")
+    job = {"job_id": "job-comp-conflict", "state": "cancelled", "error_json": {"error_code": "cancelled"}}
+    attempt = {
+        "attempt_id": "attempt-comp-conflict",
+        "job_id": job["job_id"],
+        "postprocess_state": "publish_pending",
+        "job_state": "cancelled",
+    }
+    receipt = {"download_result": {"save_path": str(output)}}
+    report = DispatchReport()
+    compensate_calls = []
+    cleanup_calls = []
+
+    def compensate(*_args, **_kwargs):
+        compensate_calls.append(stage)
+        if stage in ("retry_schedule", "budget_exhausted_after_failure"):
+            raise RuntimeError("compensation unavailable")
+
+    def update(**kwargs):
+        target = (
+            stage == "budget_exhausted_before_retry" and kwargs.get("state") == "needs_review"
+        ) or (
+            stage == "retry_schedule" and kwargs.get("next_retry_at") is not None
+        ) or (
+            stage == "budget_exhausted_after_failure" and kwargs.get("state") == "needs_review"
+        ) or (
+            stage == "finalize_discarded" and kwargs.get("state") == "discarded"
+        )
+        if target:
+            return None
+        return kwargs.get("state")
+
+    service._compensation_attempts = 0 if stage == "budget_exhausted_before_retry" else (
+        1 if stage == "budget_exhausted_after_failure" else 3
+    )
+    monkeypatch.setattr(service, "_compensate_postprocess_publication", compensate)
+    monkeypatch.setattr(service, "_cleanup_job", lambda job_id: cleanup_calls.append(job_id))
+    monkeypatch.setattr(service._repo, "update_postprocess", update)
+    monkeypatch.setattr(
+        service._repo, "get_postprocess_attempt",
+        lambda _attempt_id: {**attempt, "postprocess_state": "needs_review"},
+    )
+    monkeypatch.setattr(service._repo, "get_job", lambda _job_id: job)
+
+    service._discard_postprocess_attempt(job, attempt, receipt, report)
+
+    assert output.exists()
+    assert cleanup_calls == []
+    assert report.failed == 0
+    kinds = [event["kind"] for event in report.events]
+    assert "needs_review" not in kinds
+    assert "late_result_discarded" not in kinds
+    assert "compensation_retry" not in kinds
+    conflicts = [event for event in report.events if event["kind"] == "compensation_cas_failed"]
+    assert len(conflicts) == 1 and conflicts[0]["stage"] == stage
+    assert conflicts[0]["postprocess_state"] == "needs_review"
+    assert conflicts[0]["job_state"] == "cancelled"
+    assert compensate_calls == ([] if stage == "budget_exhausted_before_retry" else [stage])
+
 
 def test_deleted_source_discards_late_remote_success():
     data = _pool_data(
@@ -1900,7 +2167,7 @@ def test_stop_and_drain_survive_service_restart():
     assert state["draining_profiles"] == 0
     _enqueue(again, items=1, profile_id="p1", snapshot=_snapshot(["i1"]))
 
-def test_restart_with_draining_profile_fails_queued_jobs():
+def test_restart_with_draining_profile_preserves_queued_jobs():
     data = _pool_data(
         instances=[_instance("i1", "gpu-1")],
         profiles=[_profile("p1", ["i1"])],
@@ -1915,12 +2182,14 @@ def test_restart_with_draining_profile_fails_queued_jobs():
 
     restarted = _service(data)
     state = restarted.restore_runtime_state()
-    assert state["failed_queued"] == 1
+    assert state["failed_queued"] == 0
     job = restarted._repo.get_job(job_id)
-    assert job["state"] == "failed"
-    assert job["error_json"]["error_code"] == "pool_unavailable"
+    assert job["state"] == "queued"
+    assert job["queue_deadline_at"] == result.jobs[0]["queue_deadline_at"]
+    assert restarted.job_phase(job_id) == "waiting_pool_unavailable"
+    assert restarted.dispatch_once(FakeRemote().factory).posts == 0
 
-def test_restart_draining_profile_releases_prepared_attempt():
+def test_restart_draining_profile_preserves_prepared_attempt():
     data = _pool_data(
         instances=[_instance("i1", "gpu-1")],
         profiles=[_profile("p1", ["i1"])],
@@ -1938,13 +2207,14 @@ def test_restart_draining_profile_releases_prepared_attempt():
 
     restarted = _service(data)
     state = restarted.restore_runtime_state()
-    assert state["failed_queued"] == 1
-    assert restarted._repo.get_job(job_id)["state"] == "failed"
-    assert restarted._repo.latest_attempt(job_id)["submission_state"] == "terminal"
-    assert attempt["attempt_id"] not in restarted._repo.active_resource_keys()
+    assert state["failed_queued"] == 0
+    assert restarted._repo.get_job(job_id)["state"] == "reserved"
+    assert restarted._repo.latest_attempt(job_id)["submission_state"] == "prepared"
+    assert restarted._repo.slot_for_attempt(attempt["attempt_id"]) is not None
+    assert restarted.dispatch_once(FakeRemote().factory).posts == 0
 
 
-def test_restart_draining_instance_fails_corrupt_snapshot():
+def test_restore_draining_instance_does_not_release_corrupt_inflight():
     data = _pool_data(
         instances=[_instance("i1", "gpu-1")],
         profiles=[_profile("p1", ["i1"])],
@@ -1969,10 +2239,11 @@ def test_restart_draining_instance_fails_corrupt_snapshot():
 
     restarted = _service(data)
     state = restarted.restore_runtime_state()
-    assert state["failed_queued"] == 1
+    assert state["failed_queued"] == 0
     job = restarted._repo.get_job(job_id)
-    assert job["state"] == "failed"
-    assert job["error_json"]["error_code"] == "pool_configuration_error"
+    assert job["state"] == "reserved"
+    assert restarted._repo.slot_for_attempt(attempt["attempt_id"]) is not None
+    assert restarted.dispatch_once(FakeRemote().factory).posts == 0
 
 def test_cancel_prepared_attempt_and_begin_submission_are_mutually_exclusive():
     data = _pool_data(
@@ -2159,10 +2430,19 @@ def test_result_publisher_failure_is_not_marked_succeeded():
         handle.write(b"half-published")
     remote.poll_state = "success"
     service.reconcile_once(remote.factory)
+    assert service._repo.get_job(result.jobs[0]["job_id"])["state"] == "downloading"
+    service._clock.value += 0.5
+    service.reconcile_once(remote.factory)
+    service._clock.value += 1.0
+    service.reconcile_once(remote.factory)
     job = service._repo.get_job(result.jobs[0]["job_id"])
-    assert job["state"] == "failed"
+    assert job["state"] == "failed", (job, service._repo.latest_attempt(job["job_id"]))
     assert job["error_json"]["error_code"] == "publish_failed"
-    assert not os.path.exists(downloaded)
+    assert os.path.exists(downloaded)
+    receipt = service._repo.latest_attempt(job["job_id"])["completion_json"]
+    assert receipt["download_attempts"] == 1
+    assert receipt["publish_attempts"] == 3
+    assert len(remote.download_calls) == 1
 
 def test_dispatch_uses_materialized_job_copy_without_mutating_snapshot():
     data = _pool_data(

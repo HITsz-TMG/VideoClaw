@@ -129,6 +129,7 @@ class PublicationManifest:
         resource_id: str,
         stage: str,
         execution_id: str,
+        attempt_id: str = "",
         work_root: Optional[str] = None,
         runtime_map: Optional[Dict[str, str]] = None,
     ) -> None:
@@ -142,6 +143,7 @@ class PublicationManifest:
         self.resource_id = resource_id
         self.stage = _segment(stage, "stage")
         self.execution_id = execution_id
+        self.attempt_id = str(attempt_id or "")
         self.work_root = os.path.abspath(
             work_root or execution_work_root(owner_key, resource_kind, resource_id, execution_id)
         )
@@ -289,6 +291,7 @@ def publish(
     bucket: Optional[str] = None,
 ) -> Dict[str, Any]:
     """prepared 登记（已提交）→ pin → 状态复核 → upload → 冻结/大小核验；失败只清本批 claim 到的对象。"""
+    boot_id = str(boot_id or settings.BOOT_ID)
     target_bucket = str(bucket or settings.STORAGE_BUCKET)
     repo = ObjectOperationRepo()
     published: List[Dict[str, Any]] = []
@@ -342,6 +345,7 @@ def publish(
                 resource_id=manifest.resource_id,
                 stage=manifest.stage,
                 execution_id=manifest.execution_id,
+                attempt_id=manifest.attempt_id,
                 boot_id=boot_id,
                 file_id=file_id,
                 public_path=public,

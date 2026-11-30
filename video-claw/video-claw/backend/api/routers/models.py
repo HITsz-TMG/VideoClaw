@@ -166,7 +166,12 @@ def _test_video(meta: Dict[str, Any], owner: Optional[str] = None) -> str:
                 "trusted_context_required", "模型测试缺少可信 owner 上下文"
             )
         from core.video_dispatch_runtime import get_dispatch_runtime
+        from core.identity import owner_key
 
+        execution_id = f"model-test-{uuid.uuid4().hex}"
+        save_dir = os.path.join(Config.TEMP_DIR, "users", owner_key(owner), "model_test", execution_id)
+        os.makedirs(save_dir, exist_ok=True)
+        save_path = os.path.join(save_dir, "test_video.mp4")
         dispatch_runtime = get_dispatch_runtime()
         if dispatch_runtime is None:
             raise ManagedBridgeError(
@@ -214,7 +219,6 @@ def _test_video(meta: Dict[str, Any], owner: Optional[str] = None) -> str:
             duration = 1
         fps_values = contract.get("fps")
         fps = int(fps_values[0]) if isinstance(fps_values, list) and fps_values else None
-        execution_id = f"model-test-{uuid.uuid4().hex}"
         managed_video_sync(
             model=str(meta.get("id") or ""),
             prompt="a small red dot slowly moving on white background",
@@ -222,6 +226,11 @@ def _test_video(meta: Dict[str, Any], owner: Optional[str] = None) -> str:
             owner=owner,
             session_id=execution_id,
             execution_id=execution_id,
+            source_kind="model_test",
+            source_id=execution_id,
+            item_id="video",
+            request_key=execution_id,
+            dispatch_mode="manual",
             mode=mode,
             profile_id=profiles_by_mode.get(mode),
             duration=duration,

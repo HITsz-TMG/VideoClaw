@@ -6,8 +6,11 @@ import time
 from typing import List
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 _backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _backend_dir not in sys.path:
@@ -102,7 +105,10 @@ async def lifespan(app: FastAPI):
                 time.sleep(1)
         if last_error is not None:
             raise RuntimeError(f"object storage bucket initialization failed: {last_error}") from last_error
-        boot_id = str(getattr(workflow_engine, "_boot_id", ""))
+        # 全进程唯一身份：工作流、派发、发布与 cleanup 必须在启动线程前同源。
+        boot_id = str(getattr(settings, "BOOT_ID", "") or "")
+        if not boot_id or str(getattr(workflow_engine, "_boot_id", "")) != boot_id:
+            raise RuntimeError("process boot_id 未在工作流与清理器之间统一")
         stages = StageArtifactRepo().sweep_stale_running(boot_id)
         tasks = TaskRepo().sweep_stale_running(boot_id)
         pruned = prune_refs()
@@ -168,6 +174,35 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Video-Claw", version="2.0.0", lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def project_start_integer_validation_handler(request: Request, exc: RequestValidationError):
+    """仅收敛 project/start 的视频整数字段；其他路由保持 FastAPI 默认 422。"""
+    integer_fields = {"video_duration", "video_fps", "video_short_edge"}
+    issues = []
+    errors = list(exc.errors())
+    if request.url.path == "/api/project/start" and errors:
+        resolved = [
+            next((str(part) for part in error.get("loc") or () if str(part) in integer_fields), "")
+            for error in errors
+        ]
+        if all(resolved):
+            issues = [
+                {"field": field, "code": "parameter_invalid", "reason": "必须为严格整数且位数受限"}
+                for field in resolved
+            ]
+    if issues:
+        from core.video_dispatch_errors import ACTION_EDIT_PARAMETERS, PARAMETER_INVALID, VideoDispatchDetail
+
+        payload = VideoDispatchDetail(
+            error_code=PARAMETER_INVALID, reason="输入参数不合法", mode="auto",
+            stage="project_start", field_name=issues[0]["field"], missing=issues,
+            actions=[ACTION_EDIT_PARAMETERS],
+        ).http_detail()
+        return JSONResponse(status_code=400, content=payload)
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
+
 
 app.add_middleware(UserIdentityMiddleware)
 app.add_middleware(

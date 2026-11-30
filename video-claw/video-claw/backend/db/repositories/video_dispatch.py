@@ -9,7 +9,7 @@ import hashlib
 import json
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from db.database import transaction
 from db.repositories._common import jsonb, now_ms
@@ -364,7 +364,7 @@ class VideoDispatchRepo:
     def mark_attempt_cancelled(
         self, *, attempt_id: str, reason: str = "", confirmed_at: Optional[int] = None
     ) -> None:
-        """取消已被服务端确认：保留 slot 直到核对证明计算结束，但记录 cancelled 证据。"""
+        """记录取消受理和时点；cancelled标记不证明排空，不允许据此解除槽。"""
         payload = {"reason": reason, "confirmed_at": int(confirmed_at) if confirmed_at is not None else now_ms()}
         with transaction() as conn:
             with conn.cursor() as cur:
@@ -381,13 +381,24 @@ class VideoDispatchRepo:
         with transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT resource_key, active_attempt_id, boot_id FROM video_resource_slots "
-                    "WHERE active_attempt_id IS NOT NULL AND quarantine_reason IS NULL "
-                    "AND (boot_id IS NULL OR boot_id <> %s) FOR UPDATE",
+                    "SELECT s.resource_key, s.active_attempt_id, s.boot_id, "
+                    "       a.submission_state "
+                    "  FROM video_resource_slots s "
+                    "  LEFT JOIN video_dispatch_attempts a "
+                    "    ON a.attempt_id = s.active_attempt_id "
+                    " WHERE s.active_attempt_id IS NOT NULL "
+                    "   AND s.quarantine_reason IS NULL "
+                    "   AND (s.boot_id IS NULL OR s.boot_id <> %s) FOR UPDATE OF s",
                     (boot_id,),
                 )
                 rows = list(cur.fetchall())
+                quarantined = 0
                 for row in rows:
+                    # prepared 尚未取得发送权：保留原状态，交给服务层安全释放；
+                    # 不能先改成 unknown，否则无法再区分“确定未 POST”。
+                    if str(row.get("submission_state") or "") == "prepared":
+                        continue
+                    quarantined += 1
                     cur.execute(
                         "UPDATE video_resource_slots "
                         "SET quarantine_reason = 'boot_changed', "
@@ -403,7 +414,7 @@ class VideoDispatchRepo:
                         "WHERE attempt_id = %s",
                         (row["active_attempt_id"],),
                     )
-                return len(rows)
+                return quarantined
 
     def get_attempt(self, attempt_id: str) -> Optional[Dict[str, Any]]:
         with transaction() as conn:
@@ -433,6 +444,26 @@ class VideoDispatchRepo:
                 )
                 return {str(row["instance_id"]) for row in cur.fetchall()}
 
+    def list_active_slots(self) -> List[Dict[str, Any]]:
+        """诊断用：列出所有仍有 active attempt 的物理槽（不返回 snapshot/提示词）。"""
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT s.resource_key, s.active_attempt_id, s.quarantine_reason,
+                           a.job_id, a.instance_id, a.submission_state, a.remote_job_id,
+                           a.started_at, j.owner, j.profile_id, j.state AS job_state,
+                           j.error_json
+                      FROM video_resource_slots s
+                      LEFT JOIN video_dispatch_attempts a
+                        ON a.attempt_id = s.active_attempt_id
+                      LEFT JOIN video_dispatch_jobs j ON j.job_id = a.job_id
+                     WHERE s.active_attempt_id IS NOT NULL
+                     ORDER BY s.resource_key
+                    """
+                )
+                return list(cur.fetchall())
+
     def list_quarantined(self) -> List[Dict[str, Any]]:
         with transaction() as conn:
             with conn.cursor() as cur:
@@ -460,14 +491,16 @@ class VideoDispatchRepo:
         reason: str = "",
         expected_attempt_id: Optional[str] = None,
         expected_remote_job_id: Optional[str] = None,
+        expected_submission_state: Optional[str] = None,
         force: bool = False,
     ) -> Optional[Dict[str, Any]]:
-        """管理员核对后释放隔离槽；remote 未确认时必须显式 force。"""
+        """管理员核对后释放隔离槽；未知提交状态必须显式人工确认。"""
         resource_key = str(resource_key or "").strip()
         if not resource_key:
             return None
         with transaction() as conn:
             with conn.cursor() as cur:
+                # 固定锁序 slot -> job -> attempt；后续 CAS 再复核状态和槽绑定。
                 cur.execute(
                     "SELECT resource_key, active_attempt_id, quarantine_reason "
                     "FROM video_resource_slots WHERE resource_key = %s FOR UPDATE",
@@ -482,23 +515,47 @@ class VideoDispatchRepo:
                 submission_state = None
                 if attempt_id:
                     cur.execute(
+                        "SELECT job_id FROM video_dispatch_attempts WHERE attempt_id = %s",
+                        (attempt_id,),
+                    )
+                    meta = cur.fetchone()
+                    if meta is None:
+                        raise QuarantineReleaseConflict("attempt_mismatch", "隔离槽绑定的 attempt 不存在")
+                    job_id = str(meta["job_id"])
+                    cur.execute(
+                        "SELECT job_id FROM video_dispatch_jobs WHERE job_id = %s FOR UPDATE",
+                        (job_id,),
+                    )
+                    if cur.fetchone() is None:
+                        raise QuarantineReleaseConflict("job_missing", "隔离槽绑定的作业不存在")
+                    cur.execute(
                         "SELECT job_id, remote_job_id, submission_state "
-                        "FROM video_dispatch_attempts WHERE attempt_id = %s",
+                        "FROM video_dispatch_attempts WHERE attempt_id = %s FOR UPDATE",
                         (attempt_id,),
                     )
                     row = cur.fetchone()
-                    if row:
-                        job_id = str(row["job_id"])
-                        remote_job_id = str(row.get("remote_job_id") or "") or None
-                        submission_state = str(row.get("submission_state") or "")
+                    if row is None or str(row["job_id"]) != job_id:
+                        raise QuarantineReleaseConflict("attempt_mismatch", "attempt 归属在加锁期间发生变化")
+                    remote_job_id = str(row.get("remote_job_id") or "") or None
+                    submission_state = str(row.get("submission_state") or "")
                 if attempt_id and not expected_attempt_id:
                     raise QuarantineReleaseConflict(
                         "expected_attempt_required",
                         "诊断后槽位仍绑定 attempt，必须回传 expected_attempt_id",
                     )
+                if attempt_id and not expected_submission_state:
+                    raise QuarantineReleaseConflict(
+                        "expected_submission_state_required",
+                        "释放绑定 attempt 的隔离槽必须回传 expected_submission_state",
+                    )
                 if expected_attempt_id and str(expected_attempt_id) != str(attempt_id or ""):
                     raise QuarantineReleaseConflict(
                         "attempt_mismatch", "隔离槽已被新的 attempt 替换，请刷新后重试"
+                    )
+                if attempt_id and expected_submission_state and str(submission_state or "") != str(expected_submission_state):
+                    raise QuarantineReleaseConflict(
+                        "submission_state_mismatch",
+                        f"提交状态已变为 {submission_state or '空'}，请刷新后重试",
                     )
                 if remote_job_id and expected_remote_job_id is None:
                     raise QuarantineReleaseConflict(
@@ -509,21 +566,22 @@ class VideoDispatchRepo:
                     raise QuarantineReleaseConflict(
                         "remote_job_mismatch", "远端 job id 与诊断快照不一致，请刷新后重试"
                     )
-                if (
-                    remote_job_id
-                    and not force
-                    and submission_state not in ("terminal", "cancelled")
-                ):
+                if submission_state in ("submitting", "unknown") and not force:
+                    raise QuarantineReleaseConflict(
+                        "manual_confirmation_required",
+                        "submitting/unknown 可能已经发送，必须人工确认后显式 force",
+                    )
+                if remote_job_id and not force and submission_state not in ("terminal", "cancelled"):
                     raise QuarantineReleaseConflict(
                         "remote_unconfirmed",
                         "远端任务仍可能存在，必须确认远端终态或显式 force 释放",
                     )
-                # 所有成功释放路径都在同一事务内先收口 attempt/job，再清 slot。
                 if attempt_id:
                     cur.execute(
                         "UPDATE video_dispatch_attempts "
                         "SET submission_state = 'terminal', finished_at = %s, "
-                        "error_json = %s WHERE attempt_id = %s",
+                        "error_json = %s WHERE attempt_id = %s "
+                        "AND submission_state = %s",
                         (
                             now_ms(),
                             jsonb({
@@ -534,10 +592,15 @@ class VideoDispatchRepo:
                                 "forced": bool(force),
                             }),
                             attempt_id,
+                            submission_state,
                         ),
                     )
+                    if cur.rowcount != 1:
+                        raise QuarantineReleaseConflict(
+                            "submission_state_mismatch",
+                            "提交状态在释放前发生变化，请刷新后重试",
+                        )
                 if job_id:
-                    # failed 可补审计；succeeded/cancelled 业务终态不被覆盖。
                     cur.execute(
                         "UPDATE video_dispatch_jobs SET state = 'failed', "
                         "error_json = %s "
@@ -554,9 +617,15 @@ class VideoDispatchRepo:
                 cur.execute(
                     "UPDATE video_resource_slots SET active_attempt_id = NULL, "
                     "token = NULL, boot_id = NULL, heartbeat_at = NULL, "
-                    "quarantine_reason = NULL WHERE resource_key = %s",
-                    (resource_key,),
+                    "quarantine_reason = NULL WHERE resource_key = %s "
+                    "AND active_attempt_id IS NOT DISTINCT FROM %s "
+                    "AND quarantine_reason IS NOT NULL",
+                    (resource_key, attempt_id),
                 )
+                if cur.rowcount != 1:
+                    raise QuarantineReleaseConflict(
+                        "attempt_mismatch", "槽位绑定在释放前发生变化，请刷新后重试"
+                    )
                 return {
                     "resource_key": resource_key,
                     "attempt_id": attempt_id,
@@ -690,6 +759,126 @@ class VideoDispatchRepo:
                 )
                 return list(cur.fetchall())
 
+    def get_job_by_request(self, owner: str, request_key: str, item_id: str) -> Optional[Dict[str, Any]]:
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM video_dispatch_jobs WHERE owner = %s AND request_key = %s AND item_id = %s",
+                    (str(owner), str(request_key), str(item_id)),
+                )
+                return cur.fetchone()
+
+    def sandbox_record_job_states(self, owner: str, record_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+        ids = [str(item) for item in record_ids if str(item)]
+        if not ids:
+            return {}
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT j.source_id, j.state, a.postprocess_state "
+                    "FROM video_dispatch_jobs j "
+                    "LEFT JOIN LATERAL ("
+                    "  SELECT postprocess_state FROM video_dispatch_attempts "
+                    "  WHERE job_id = j.job_id ORDER BY attempt_no DESC LIMIT 1"
+                    ") a ON TRUE "
+                    "WHERE j.owner = %s AND j.source_kind = 'sandbox' "
+                    "AND j.source_id = ANY(%s) ORDER BY j.accepted_at DESC, j.job_id",
+                    (str(owner), ids),
+                )
+                result: Dict[str, Dict[str, Any]] = {}
+                for row in cur.fetchall():
+                    result.setdefault(str(row["source_id"]), dict(row))
+                return result
+
+    def delete_sandbox_history_record(
+        self, *, record_id: str, owner_login: str, owner_key: str,
+        before_delete: Callable[[Any], Any],
+    ) -> str:
+        """用户删除：与入队串行后按 job→record 锁序拒绝未完整成功的受管记录。"""
+        from db.repositories.resource_commits import delete_sandbox_cascade_in_transaction
+
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                # 必须先于首次 job 查询取得与 enqueue_batch 相同的锁，消除 job 出现前 TOCTOU。
+                cur.execute("SELECT pg_advisory_xact_lock(%s)", (_ENQUEUE_LOCK_KEY,))
+                cur.execute(
+                    "SELECT j.owner, j.state, a.postprocess_state "
+                    "FROM video_dispatch_jobs j "
+                    "LEFT JOIN LATERAL ("
+                    "  SELECT postprocess_state FROM video_dispatch_attempts "
+                    "  WHERE job_id = j.job_id ORDER BY attempt_no DESC LIMIT 1"
+                    ") a ON TRUE "
+                    "WHERE j.source_kind = 'sandbox' AND j.source_id = %s "
+                    "ORDER BY j.accepted_at DESC, j.job_id LIMIT 1 FOR UPDATE OF j",
+                    (str(record_id),),
+                )
+                job = cur.fetchone()
+                if job is not None:
+                    if str(job.get("owner") or "") != str(owner_key):
+                        return "not_found"
+                    if not (
+                        str(job.get("state") or "") == "succeeded"
+                        and str(job.get("postprocess_state") or "") == "complete"
+                    ):
+                        return "in_progress"
+                deleted = delete_sandbox_cascade_in_transaction(
+                    cur, str(record_id), str(owner_login), before_delete
+                )
+                return "deleted" if deleted else "not_found"
+
+    def list_terminal_jobs_by_source_kind(
+        self, source_kind: str, *, limit: int = 100
+    ) -> List[Dict[str, Any]]:
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM video_dispatch_jobs WHERE source_kind = %s "
+                    "AND state IN ('succeeded', 'failed', 'cancelled') "
+                    "ORDER BY accepted_at DESC, job_id LIMIT %s",
+                    (str(source_kind), int(limit)),
+                )
+                return list(cur.fetchall())
+
+    def list_jobs_by_owner(
+        self, owner: str, *, source_kind: Optional[str] = None, active_only: bool = False, limit: int = 100
+    ) -> List[Dict[str, Any]]:
+        conditions = ["owner = %s"]
+        params: List[Any] = [str(owner)]
+        if source_kind is not None:
+            conditions.append("source_kind = %s")
+            params.append(str(source_kind))
+        if active_only:
+            conditions.append("state NOT IN ('succeeded', 'failed', 'cancelled')")
+        params.append(int(limit))
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM video_dispatch_jobs WHERE " + " AND ".join(conditions)
+                    + " ORDER BY accepted_at DESC, job_id LIMIT %s",
+                    params,
+                )
+                return list(cur.fetchall())
+
+    def get_sandbox_job_for_task(self, owner_key: str, task_id: str) -> Optional[Dict[str, Any]]:
+        """按 job_id 或 record_id 解析 owner 的 sandbox 作业，包含终态与最新 attempt 状态。"""
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT j.*, a.postprocess_state, a.submission_state, a.completion_json "
+                    "FROM video_dispatch_jobs j "
+                    "LEFT JOIN LATERAL ("
+                    "  SELECT postprocess_state, submission_state, completion_json "
+                    "  FROM video_dispatch_attempts WHERE job_id = j.job_id "
+                    "  ORDER BY attempt_no DESC LIMIT 1"
+                    ") a ON TRUE "
+                    "WHERE j.owner = %s AND j.source_kind = 'sandbox' "
+                    "AND (j.job_id = %s OR j.source_id = %s) "
+                    "ORDER BY j.accepted_at DESC, j.job_id DESC LIMIT 1",
+                    (str(owner_key), str(task_id), str(task_id)),
+                )
+                row = cur.fetchone()
+                return dict(row) if row is not None else None
+
     def list_jobs_by_states(self, states: Iterable[str]) -> List[Dict[str, Any]]:
         values = [str(state) for state in states]
         if not values:
@@ -709,7 +898,7 @@ class VideoDispatchRepo:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT a.*, s.token AS slot_token, s.heartbeat_at, s.quarantine_reason,
+                    SELECT a.*, s.token AS slot_token, s.boot_id AS slot_boot_id, s.heartbeat_at, s.quarantine_reason,
                            j.owner, j.batch_id, j.execution_id, j.dispatch_mode, j.profile_id,
                            j.source_kind, j.source_id,
                            j.snapshot_json, j.state AS job_state, j.cancel_requested
@@ -769,6 +958,20 @@ class VideoDispatchRepo:
                 )
                 return {
                     str(row["execution_id"]): int(row["count"])
+                    for row in cur.fetchall()
+                }
+
+    def job_counts_by_profile(self) -> Dict[str, Dict[str, int]]:
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT profile_id, "
+                    "COUNT(*) FILTER (WHERE state = 'queued') AS queued, "
+                    "COUNT(*) FILTER (WHERE state IN ('reserved','submitting','remote_queued','running','unknown','reconciling','downloading')) AS inflight "
+                    "FROM video_dispatch_jobs WHERE profile_id IS NOT NULL GROUP BY profile_id"
+                )
+                return {
+                    str(row["profile_id"]): {"queued": int(row["queued"]), "inflight": int(row["inflight"])}
                     for row in cur.fetchall()
                 }
 
@@ -847,59 +1050,67 @@ class VideoDispatchRepo:
                 )
                 return cur.rowcount > 0
 
-    def begin_submission(self, *, job_id: str, attempt_id: str) -> bool:
-        """原子取得发送权：作业未取消、仍可发送且 attempt 仍为 prepared。
-
-        并发取消先落库时这里必须返回 False，调用方不得再发 POST；已取得发送权
-        的尝试则视为在途，取消只能等待核对。
-        """
+    def begin_submission(
+        self, *, job_id: str, attempt_id: str, expected_token: Optional[str] = None
+    ) -> bool:
+        """按 slot→job→attempt 固定锁序取得发送权，复核取消、期限及当前槽。"""
         with transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT j.state AS job_state, j.cancel_requested, "
-                    "       a.submission_state "
-                    "  FROM video_dispatch_jobs j "
-                    "  JOIN video_dispatch_attempts a ON a.job_id = j.job_id "
-                    " WHERE j.job_id = %s AND a.attempt_id = %s "
-                    "   FOR UPDATE OF j, a",
-                    (job_id, attempt_id),
+                    "SELECT job_id FROM video_dispatch_attempts WHERE attempt_id = %s",
+                    (attempt_id,),
                 )
-                row = cur.fetchone()
-                if row is None:
-                    return False
-                if row["cancel_requested"]:
-                    return False
-                if row["job_state"] not in ("queued", "reserved"):
-                    return False
-                if row["submission_state"] != "prepared":
+                binding = cur.fetchone()
+                if binding is None or str(binding["job_id"]) != str(job_id):
                     return False
                 cur.execute(
-                    "UPDATE video_dispatch_jobs SET state = 'submitting' WHERE job_id = %s",
-                    (job_id,),
+                    "SELECT * FROM video_resource_slots WHERE active_attempt_id = %s FOR UPDATE",
+                    (attempt_id,),
+                )
+                slot = cur.fetchone()
+                if slot is None or slot.get("quarantine_reason"):
+                    return False
+                if expected_token is not None and str(slot.get("token") or "") != str(expected_token):
+                    return False
+                cur.execute("SELECT * FROM video_dispatch_jobs WHERE job_id = %s FOR UPDATE", (job_id,))
+                job = cur.fetchone()
+                if job is None or job["cancel_requested"] or job["state"] not in ("queued", "reserved"):
+                    return False
+                if int(job["queue_deadline_at"]) <= now_ms():
+                    return False
+                cur.execute(
+                    "SELECT job_id, submission_state FROM video_dispatch_attempts WHERE attempt_id = %s FOR UPDATE",
+                    (attempt_id,),
+                )
+                attempt = cur.fetchone()
+                if attempt is None or attempt["job_id"] != job_id or attempt["submission_state"] != "prepared":
+                    return False
+                cur.execute(
+                    "UPDATE video_dispatch_jobs SET state = 'submitting' WHERE job_id = %s", (job_id,),
                 )
                 cur.execute(
-                    "UPDATE video_dispatch_attempts SET submission_state = 'submitting' "
-                    "WHERE attempt_id = %s",
+                    "UPDATE video_dispatch_attempts SET submission_state = 'submitting' WHERE attempt_id = %s",
                     (attempt_id,),
                 )
                 return True
 
     def cancel_prepared_attempt(self, *, attempt_id: str, reason: str = "") -> bool:
-        """原子撤销尚未取得发送权的 attempt：锁 attempt 后复核状态并释放槽。
-
-        与 begin_submission 通过 video_dispatch_attempts 行锁互斥；只有仍为
-        prepared 时才释放槽并标 terminal。已提交/unknown 不在这里处理。
-        """
+        """按 slot→job→attempt 锁序原子撤销准备项，已获发送权不得释放。"""
         with transaction() as conn:
             with conn.cursor() as cur:
-                # 与 release_quarantine 保持 slot -> attempt 的锁顺序，避免与管理
-                # 员释放隔离槽并发时形成环。
                 cur.execute(
                     "SELECT resource_key, token FROM video_resource_slots "
                     "WHERE active_attempt_id = %s FOR UPDATE",
                     (attempt_id,),
                 )
                 slot = cur.fetchone()
+                cur.execute("SELECT job_id FROM video_dispatch_attempts WHERE attempt_id = %s", (attempt_id,))
+                owner = cur.fetchone()
+                if owner is None:
+                    return False
+                cur.execute("SELECT job_id FROM video_dispatch_jobs WHERE job_id = %s FOR UPDATE", (owner["job_id"],))
+                if cur.fetchone() is None:
+                    return False
                 cur.execute(
                     "SELECT submission_state FROM video_dispatch_attempts "
                     "WHERE attempt_id = %s FOR UPDATE",
@@ -914,7 +1125,7 @@ class VideoDispatchRepo:
                     cur.execute(
                         "UPDATE video_resource_slots "
                         "SET active_attempt_id = NULL, token = NULL, boot_id = NULL, "
-                        "    heartbeat_at = NULL "
+                        "    heartbeat_at = NULL, quarantine_reason = NULL "
                         "WHERE resource_key = %s AND active_attempt_id = %s",
                         (slot["resource_key"], attempt_id),
                     )
@@ -928,7 +1139,7 @@ class VideoDispatchRepo:
                         attempt_id,
                     ),
                 )
-                return True
+                return cur.rowcount == 1
 
     def record_submitted(self, *, attempt_id: str, remote_job_id: str) -> None:
         """拿到远端 ID 后立即落库；后续查询/下载只认这条记录。"""
@@ -1076,6 +1287,205 @@ class VideoDispatchRepo:
                     "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                     (str(key), str(value)),
                 )
+
+    def record_remote_completion(
+        self, *, attempt_id: str, token: str, receipt: Dict[str, Any],
+        discarded: bool = False, now: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """完成回执、下载待办和条件释槽同事务；固定slot→job→attempt锁序。"""
+        moment = now_ms() if now is None else int(now)
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM video_resource_slots WHERE active_attempt_id = %s FOR UPDATE", (attempt_id,))
+                slot = cur.fetchone()
+                if slot is None:
+                    return None
+                cur.execute("SELECT job_id FROM video_dispatch_attempts WHERE attempt_id = %s", (attempt_id,))
+                binding = cur.fetchone()
+                if binding is None:
+                    return None
+                cur.execute("SELECT * FROM video_dispatch_jobs WHERE job_id = %s FOR UPDATE", (binding["job_id"],))
+                job = cur.fetchone()
+                if job is None:
+                    return None
+                cur.execute("SELECT * FROM video_dispatch_attempts WHERE attempt_id = %s FOR UPDATE", (attempt_id,))
+                attempt = cur.fetchone()
+                if attempt is None or attempt["postprocess_state"] != "none":
+                    return None
+                if slot is None or str(slot.get("token") or "") != str(token):
+                    return None
+                if not attempt.get("remote_job_id"):
+                    raise ValueError("完成回执缺少已登记的远端作业")
+                discarded = bool(discarded or job["cancel_requested"] or job["state"] in TERMINAL_JOB_STATES)
+                completion = {
+                    **receipt, "v": 1, "job_id": job["job_id"], "attempt_id": attempt_id,
+                    "remote_job_id": attempt["remote_job_id"], "origin_boot_id": str(slot.get("boot_id") or ""),
+                    "execution_id": job["execution_id"], "source_kind": job["source_kind"], "source_id": job["source_id"],
+                    "download_attempts": 0, "publish_attempts": 0,
+                }
+                phase = "discarded" if discarded else "download_pending"
+                cur.execute(
+                    "UPDATE video_dispatch_attempts SET submission_state = 'terminal', finished_at = %s, "
+                    "completion_json = %s, postprocess_state = %s, next_retry_at = %s "
+                    "WHERE attempt_id = %s RETURNING *",
+                    (moment, jsonb(completion), phase, None if discarded else moment, attempt_id),
+                )
+                updated = cur.fetchone()
+                job_state = job["state"] if job["state"] in TERMINAL_JOB_STATES else ("cancelled" if discarded else "downloading")
+                detail = job.get("error_json") if job["state"] in TERMINAL_JOB_STATES else completion.get("error_detail")
+                cur.execute("UPDATE video_dispatch_jobs SET state = %s, error_json = %s WHERE job_id = %s",
+                            (job_state, jsonb(detail) if detail is not None else None, job["job_id"]))
+                cur.execute(
+                    "UPDATE video_resource_slots SET active_attempt_id = NULL, token = NULL, boot_id = NULL, "
+                    "heartbeat_at = NULL, quarantine_reason = NULL WHERE resource_key = %s "
+                    "AND active_attempt_id = %s AND token = %s", (slot["resource_key"], attempt_id, token),
+                )
+                return {**job, **updated, "job_state": job_state, "cancel_requested": job["cancel_requested"]}
+
+    def get_postprocess_attempt(self, attempt_id: str) -> Optional[Dict[str, Any]]:
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT a.*, j.owner, j.batch_id, j.execution_id, j.dispatch_mode, j.profile_id, "
+                    "j.source_kind, j.source_id, j.snapshot_json, j.state AS job_state, j.cancel_requested "
+                    "FROM video_dispatch_attempts a JOIN video_dispatch_jobs j ON j.job_id = a.job_id "
+                    "WHERE a.attempt_id = %s",
+                    (str(attempt_id),),
+                )
+                row = cur.fetchone()
+                return dict(row) if row is not None else None
+
+    def list_needs_review_attempts(self, *, limit: int = 100) -> List[Dict[str, Any]]:
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT a.*, j.owner, j.batch_id, j.execution_id, j.dispatch_mode, j.profile_id, "
+                    "j.source_kind, j.source_id, j.snapshot_json, j.state AS job_state, j.cancel_requested "
+                    "FROM video_dispatch_attempts a JOIN video_dispatch_jobs j ON j.job_id = a.job_id "
+                    "WHERE a.postprocess_state IN ('needs_review', 'abandoning') "
+                    "ORDER BY j.accepted_at DESC, a.attempt_no DESC LIMIT %s",
+                    (int(limit),),
+                )
+                return list(cur.fetchall())
+
+    def list_postprocess_attempts(self, *, now: Optional[int] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        moment = now_ms() if now is None else int(now)
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT a.*, j.owner, j.batch_id, j.execution_id, j.dispatch_mode, j.profile_id, "
+                    "j.source_kind, j.source_id, j.snapshot_json, j.state AS job_state, j.cancel_requested "
+                    "FROM video_dispatch_attempts a JOIN video_dispatch_jobs j ON j.job_id = a.job_id "
+                    "WHERE a.postprocess_state IN ('download_pending', 'publish_pending') "
+                    "AND (a.next_retry_at IS NULL OR a.next_retry_at <= %s) ORDER BY a.finished_at, a.attempt_id LIMIT %s",
+                    (moment, int(limit)),
+                )
+                return list(cur.fetchall())
+
+    def has_postprocess_work(self) -> bool:
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT EXISTS(SELECT 1 FROM video_dispatch_attempts WHERE "
+                    "postprocess_state IN ('download_pending', 'publish_pending')) AS pending"
+                )
+                return bool(cur.fetchone()["pending"])
+
+    def update_postprocess(
+        self, *, attempt_id: str, expected: str, state: str, completion: Dict[str, Any],
+        next_retry_at: Optional[int] = None, job_state: Optional[str] = None,
+        result: Any = None, error: Any = None, discard_on_cancel: bool = True,
+        required_sandbox_record_id: Optional[str] = None,
+        required_sandbox_owner: Optional[str] = None,
+        allow_abandoning: bool = False,
+        expected_abandon_token: Optional[str] = None,
+        require_not_abandoning: bool = False,
+    ) -> Optional[str]:
+        """持久后处理CAS；完成写入再次复核取消，不能把已停止作业晋升。"""
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT job_id FROM video_dispatch_attempts WHERE attempt_id = %s", (attempt_id,))
+                binding = cur.fetchone()
+                if binding is None:
+                    return None
+                cur.execute("SELECT * FROM video_dispatch_jobs WHERE job_id = %s FOR UPDATE", (binding["job_id"],))
+                job = cur.fetchone()
+                if job is None:
+                    return None
+                record = None
+                if required_sandbox_record_id:
+                    cur.execute(
+                        "SELECT owner, tool FROM sandbox_records WHERE record_id = %s FOR UPDATE",
+                        (str(required_sandbox_record_id),),
+                    )
+                    record = cur.fetchone()
+                cur.execute(
+                    "SELECT postprocess_state, completion_json FROM video_dispatch_attempts WHERE attempt_id = %s FOR UPDATE",
+                    (attempt_id,),
+                )
+                attempt = cur.fetchone()
+                if attempt is None or attempt["postprocess_state"] != expected:
+                    return None
+                stored_completion = attempt.get("completion_json") or {}
+                abandoning = (
+                    str(attempt.get("postprocess_state") or "") == "abandoning"
+                    or str(stored_completion.get("review_phase") or "") == "abandoning"
+                )
+                if abandoning and not allow_abandoning:
+                    return None
+                if require_not_abandoning and abandoning:
+                    return None
+                if expected_abandon_token is not None and str(stored_completion.get("abandon_token") or "") != str(expected_abandon_token):
+                    return None
+                if job_state in ("succeeded", "failed") and (
+                    job["cancel_requested"] or job["state"] == "cancelled"
+                    or (job_state == "succeeded" and job["state"] == "failed")
+                ):
+                    if not discard_on_cancel:
+                        # 最终成功 CAS 先保留 pending，由 service 完成 sandbox 记录/对象补偿，
+                        # 再显式 discarded；避免补偿失败后永久失去重试入口。
+                        return None
+                    state, job_state = "discarded", (job["state"] if job["state"] in TERMINAL_JOB_STATES else "cancelled")
+                    error = job.get("error_json")
+                if required_sandbox_record_id:
+                    if (
+                        str(job.get("source_id") or "") != str(required_sandbox_record_id)
+                        or record is None
+                        or str(record.get("owner") or "") != str(required_sandbox_owner or "")
+                        or str(record.get("tool") or "") != "video"
+                    ):
+                        completion = dict(completion)
+                        completion["review_reason"] = "sandbox_record_missing"
+                        state = "needs_review"
+                        job_state = job["state"] if job["state"] in TERMINAL_JOB_STATES else "failed"
+                        result = None
+                        error = {
+                            "error_code": "sandbox_record_missing",
+                            "reason": "sandbox record 在最终提交前已缺失",
+                        }
+                cur.execute(
+                    "UPDATE video_dispatch_attempts SET completion_json = %s, postprocess_state = %s, next_retry_at = %s "
+                    "WHERE attempt_id = %s", (jsonb(completion), state, next_retry_at, attempt_id),
+                )
+                if job_state is not None:
+                    cur.execute(
+                        "UPDATE video_dispatch_jobs SET state = %s, result_json = COALESCE(%s, result_json), "
+                        "error_json = %s WHERE job_id = %s",
+                        (job_state, jsonb(result) if result is not None else None,
+                         jsonb(error) if error is not None else None, job["job_id"]),
+                    )
+                return state
+
+    def list_protected_attempts(self) -> List[Dict[str, Any]]:
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT a.*, j.snapshot_json, j.source_kind, j.source_id FROM video_dispatch_attempts a "
+                    "JOIN video_dispatch_jobs j ON j.job_id = a.job_id WHERE "
+                    "EXISTS(SELECT 1 FROM video_resource_slots s WHERE s.active_attempt_id = a.attempt_id) "
+                    "OR a.postprocess_state IN ('download_pending', 'publish_pending', 'needs_review', 'abandoning')"
+                )
+                return list(cur.fetchall())
 
     def _load_existing(
         self,

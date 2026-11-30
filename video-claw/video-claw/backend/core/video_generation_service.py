@@ -289,6 +289,15 @@ def managed_meta_for_grant(
 
 logger = logging.getLogger(__name__)
 
+SOURCE_DOMAINS = {
+    "workflow": "sessions", "sandbox": "sandbox", "pipeline": "tasks",
+    "model_test": "tasks", "qualification": "tasks",
+}
+SOURCE_PUBLICATION = {
+    "workflow": "workflow_execution", "sandbox": "sandbox_record",
+    "pipeline": "pipeline_task", "model_test": "none", "qualification": "none",
+}
+
 
 @dataclass(frozen=True)
 class BatchVideoItem:
@@ -352,6 +361,8 @@ class BatchHandle:
     batch_id: str
     owner: str
     job_ids: Mapping[str, str]  # item_id -> job_id
+    source_id: str = ""
+    execution_id: str = ""
 
 
 class VideoGenerationService:
@@ -377,7 +388,29 @@ class VideoGenerationService:
         max_queued_jobs: int = 1000,
         owner_login: str = "",
         publish_result: bool = False,
+        source_kind: str = "workflow",
+        source_id: Optional[str] = None,
+        request_key: Optional[str] = None,
+        dispatch_mode: str = "auto",
+        publish_policy: Optional[str] = None,
+        source_metadata: Optional[Mapping[str, Any]] = None,
     ) -> BatchHandle:
+        from core.identity import owner_key
+
+        owner_login = str(owner_login or "").strip()
+        if not owner_login or str(owner) != owner_key(owner_login):
+            raise PermissionError("受管提交缺少可信登录身份或 owner_key 不一致")
+        if source_kind not in SOURCE_DOMAINS or dispatch_mode not in ("auto", "manual"):
+            raise ValueError("受管提交来源或调度模式非法")
+        source_id = str(source_id or session_id or "").strip()
+        request_key = str(request_key or execution_id or "").strip()
+        if not source_id or not execution_id or not request_key:
+            raise ValueError("受管提交缺少来源、执行或幂等标识")
+        policy = publish_policy or (SOURCE_PUBLICATION[source_kind] if publish_result else "none")
+        if policy not in ("none", SOURCE_PUBLICATION[source_kind]):
+            raise ValueError("发布责任与受管来源不匹配")
+        if len({item.item_id for item in items}) != len(items) or any(not item.item_id for item in items):
+            raise ValueError("受管条目标识必须非空且唯一")
         base_snapshot = {
             "mode": contract.mode,
             "members": list(members),
@@ -385,29 +418,52 @@ class VideoGenerationService:
             "selection_source": contract.selection_source,
             "recommendation_reason": contract.recommendation_reason,
             "parameters": dict(contract.parameters),
+            "contract": dict(getattr(contract, "contract", {}) or {}),
             "enable_concurrency": bool(enable_concurrency),
             "max_concurrency_per_execution": int(max_concurrency_per_execution),
             "owner_login": str(owner_login or ""),
-            "publish_result": bool(publish_result),
+            "publish_result": policy == "workflow_execution",
+            "publish_policy": policy,
         }
-        jobs = [
-            {
-                "request_key": str(execution_id),
+        if source_metadata is not None:
+            base_snapshot["source_metadata"] = dict(source_metadata)
+        from core.video_dispatch_media import canonical_dispatch_media
+
+        jobs = []
+        request_parameters = {
+            "duration": "duration",
+            "ratio": "video_ratio",
+            "resolution": "resolution",
+            "fps": "fps",
+            "short_edge": "short_edge",
+        }
+        for item in items:
+            request = item.to_request()
+            for parameter, request_field in request_parameters.items():
+                if parameter in contract.parameters:
+                    request[request_field] = contract.parameters[parameter]
+            canonical = {}
+            for field, value in item.canonical_media().items():
+                if request.get(field) and not value:
+                    raise ValueError(f"受管媒体缺少规范引用：{field}")
+                def normalise(ref):
+                    return canonical_dispatch_media(
+                        ref, owner_login=owner_login, source_kind=source_kind,
+                        source_id=source_id, execution_id=execution_id,
+                    )
+                canonical[field] = [normalise(ref) for ref in value] if isinstance(value, list) else normalise(value)
+                request[field] = canonical[field]
+            jobs.append({
+                "request_key": request_key,
                 "item_id": item.item_id,
-                "source_kind": "workflow",
-                "source_id": str(session_id),
+                "source_kind": source_kind,
+                "source_id": source_id,
                 "execution_id": str(execution_id),
-                "dispatch_mode": "auto",
+                "dispatch_mode": dispatch_mode,
                 "profile_id": contract.profile_id,
                 "profile_revision": contract.revision,
-                "snapshot_json": {
-                    **base_snapshot,
-                    "request": item.to_request(),
-                    "canonical_media": item.canonical_media(),
-                },
-            }
-            for item in items
-        ]
+                "snapshot_json": {**base_snapshot, "request": request, "canonical_media": canonical},
+            })
         result = self._dispatch.enqueue_batch(
             owner=owner,
             batch_id=str(batch_id),
@@ -418,7 +474,12 @@ class VideoGenerationService:
         job_ids = {
             str(row["item_id"]): str(row["job_id"]) for row in result.jobs
         }
-        return BatchHandle(batch_id=str(batch_id), owner=owner, job_ids=job_ids)
+        original = result.jobs[0] if result.jobs else {}
+        return BatchHandle(
+            batch_id=str(original.get("batch_id") or batch_id), owner=owner, job_ids=job_ids,
+            source_id=str(original.get("source_id") or source_id),
+            execution_id=str(original.get("execution_id") or execution_id),
+        )
 
     def wait(
         self,

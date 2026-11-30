@@ -191,6 +191,37 @@ def _clear_resource_state():
                 cur.execute("DELETE FROM schema_meta WHERE key = %s", (ASYNC_CONFIRM_KEY,))
 
 
+def test_disabling_profile_closes_queued_jobs(client, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    path = _install(monkeypatch, tmp_path)
+    revision = load_pool_config(path).revision
+    repo = VideoDispatchRepo()
+    repo.enqueue_batch(
+        owner=make_owner_key("owner"), batch_id="offline-batch",
+        jobs=[{
+            "request_key": "offline-request", "item_id": "video", "source_kind": "sandbox",
+            "source_id": "offline-record", "execution_id": "offline-record",
+            "dispatch_mode": "auto", "profile_id": "pool", "profile_revision": 1,
+            "snapshot_json": {"mode": "first_frame", "members": ["sglang-01"], "request": {"prompt": "x"}},
+        }],
+    )
+    called = []
+    runtime = SimpleNamespace(service=SimpleNamespace(
+        fail_profile_queued=lambda profile_id: called.append(profile_id) or 1,
+    ))
+    monkeypatch.setattr("core.video_dispatch_runtime.get_dispatch_runtime", lambda: runtime)
+    values = _pool()
+    values["video_profiles"][0]["enabled"] = False
+    response = client.put(
+        "/api/video/profiles", headers={"X-User-Login-Name": "admin"},
+        json={"values": values, "expected_revision": revision},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["stopped_queued"] == {"pool": 1}
+    assert called == ["pool"]
+
+
 def test_async_impact_confirm_gates_pool_readiness(client, monkeypatch, tmp_path):
     path = _install_vllm(monkeypatch, tmp_path)
     _save_evidence(path)
@@ -222,170 +253,117 @@ def test_async_impact_confirm_gates_pool_readiness(client, monkeypatch, tmp_path
         _clear_resource_state()
 
 
+def _qualification_probe(monkeypatch, *, state="idle", coverage="complete", detail=None):
+    from types import SimpleNamespace
+    from core.video_instance_probe import ProbeObservation
+    calls = []
+
+    def check(instance):
+        calls.append(instance.instance_id)
+        return ProbeObservation(state, "2026-11-27T00:00:00Z", coverage, detail or {})
+
+    runtime = SimpleNamespace(service=SimpleNamespace(probe_service=SimpleNamespace(check=check)))
+    monkeypatch.setattr("core.video_dispatch_runtime.get_dispatch_runtime", lambda: runtime)
+    return calls
+
+
 def test_qualify_rejects_unconfirmed_async_model(client, monkeypatch, tmp_path):
     path = _install_vllm(monkeypatch, tmp_path)
+    calls = _qualification_probe(monkeypatch, detail={"jobs_complete": True, "sync_coverage": True})
     admin = {"X-User-Login-Name": "admin"}
     try:
-        pending = client.post(
-            "/api/video/instances/sglang-01/qualify",
-            json={"checks": {"config": True}, "confirmed": True},
-            headers=admin,
-        )
+        pending = client.post("/api/video/instances/sglang-01/qualify", json={}, headers=admin)
         assert pending.status_code == 400
         assert pending.json()["detail"]["error_code"] == "async_model_unconfirmed"
-
-        client.post(
-            "/api/video/models/async-impact/confirm",
-            json={"model_ids": ["vllm-model"]},
-            headers=admin,
-        )
-        ok = client.post(
-            "/api/video/instances/sglang-01/qualify",
-            json={"checks": {"config": True}, "confirmed": True},
-            headers=admin,
-        )
+        assert calls == []
+        client.post("/api/video/models/async-impact/confirm", json={"model_ids": ["vllm-model"]}, headers=admin)
+        ok = client.post("/api/video/instances/sglang-01/qualify", json={}, headers=admin)
         assert ok.status_code == 200, ok.text
+        assert calls == ["sglang-01"]
+        assert ok.json()["evidence"]["check_id"]
+        assert ok.json()["evidence"]["unverified"] == ["download"]
     finally:
         _clear_resource_state()
 
 
-def test_qualify_route_permissions_placeholder_and_generate_test(
-    client, monkeypatch, tmp_path
-):
+def test_qualify_route_permissions_placeholder_and_generate_test(client, monkeypatch, tmp_path):
     from api.routers.video_resources import configure_qualification_test_runner
 
     path = _install(monkeypatch, tmp_path)
+    calls = _qualification_probe(monkeypatch)
     owner = {"X-User-Login-Name": "owner"}
     admin = {"X-User-Login-Name": "admin"}
     try:
-        assert client.post(
-            "/api/video/instances/sglang-01/qualify",
-            json={"checks": {"config": True}, "confirmed": True},
-            headers=owner,
-        ).status_code == 403
-        invalid = client.post(
-            "/api/video/instances/sglang-01/qualify",
-            json={"checks": {"anything": True}, "confirmed": True},
-            headers=admin,
-        )
+        assert client.post("/api/video/instances/sglang-01/qualify", json={}, headers=owner).status_code == 403
+        invalid = client.post("/api/video/instances/sglang-01/qualify",
+                              json={"checks": {"anything": True}, "confirmed": True}, headers=admin)
         assert invalid.status_code == 400
-        assert invalid.json()["detail"]["error_code"] == "invalid_check"
+        assert invalid.json()["detail"]["error_code"] == "self_reported_checks"
+        assert calls == []
 
         placeholder = _pool()
-        placeholder["video_instances"][0].update(
-            {
-                "enabled": False,
-                "resource_key": "example-gpu-01",
-                "probe": {
-                    "kind": "vllm_omni",
-                    "jobs_url": "http://video.example/v1/videos",
-                    "metrics_url": "",
-                },
-            }
-        )
+        placeholder["video_instances"][0].update({"enabled": False, "resource_key": "example-gpu-01"})
         write_pool_config(path, placeholder)
-        called: list[int] = []
-        configure_qualification_test_runner(
-            lambda instance, snapshot: called.append(1)
-            or {"generate_test": True, "completed": True}
-        )
-        blocked = client.post(
-            "/api/video/instances/sglang-01/qualify",
-            json={"checks": {"config": True}, "confirmed": True, "generate_test": True},
-            headers=admin,
-        )
+        blocked = client.post("/api/video/instances/sglang-01/qualify", json={}, headers=admin)
         assert blocked.status_code == 400
         assert blocked.json()["detail"]["error_code"] == "placeholder_instance"
-        assert called == []
+        assert calls == []
 
         write_pool_config(path, _pool())
         configure_qualification_test_runner(None)
-        self_reported = client.post(
-            "/api/video/instances/sglang-01/qualify",
-            json={"checks": {"generate_test": True}, "confirmed": True},
-            headers=admin,
-        )
-        assert self_reported.status_code == 400
-        assert self_reported.json()["detail"]["error_code"] == "invalid_check"
-
-        configure_qualification_test_runner(
-            lambda instance, snapshot: {"generate_submitted": True}
-        )
-        incomplete = client.post(
-            "/api/video/instances/sglang-01/qualify",
-            json={"checks": {"config": True}, "confirmed": True, "generate_test": True},
-            headers=admin,
-        )
-        assert incomplete.status_code == 409
-        assert incomplete.json()["detail"]["error_code"] == "generate_test_incomplete"
-
-        configure_qualification_test_runner(
-            lambda instance, snapshot: {
-                "generate_test": True,
-                "completed": True,
-                "pending": "1",
-            }
-        )
-        pending = client.post(
-            "/api/video/instances/sglang-01/qualify",
-            json={"checks": {"config": True}, "confirmed": True, "generate_test": True},
-            headers=admin,
-        )
-        assert pending.status_code == 409
-        assert pending.json()["detail"]["error_code"] == "generate_test_incomplete"
-
-        configure_qualification_test_runner(
-            lambda instance, snapshot: {"generate_test": True, "completed": False}
-        )
-        unfinished = client.post(
-            "/api/video/instances/sglang-01/qualify",
-            json={"checks": {"config": True}, "confirmed": True, "generate_test": True},
-            headers=admin,
-        )
-        assert unfinished.status_code == 409
-        assert unfinished.json()["detail"]["error_code"] == "generate_test_incomplete"
-
-        configure_qualification_test_runner(None)
-        no_runner = client.post(
-            "/api/video/instances/sglang-01/qualify",
-            json={"checks": {"config": True}, "confirmed": True, "generate_test": True},
-            headers=admin,
-        )
+        no_confirm = client.post("/api/video/instances/sglang-01/qualify",
+                                 json={"generate_test": True}, headers=admin)
+        assert no_confirm.json()["detail"]["error_code"] == "confirmation_required"
+        no_runner = client.post("/api/video/instances/sglang-01/qualify",
+                                json={"generate_test": True, "confirm_cost": True}, headers=admin)
         assert no_runner.status_code == 400
         assert no_runner.json()["detail"]["error_code"] == "generate_test_not_available"
 
-        ok = client.post(
-            "/api/video/instances/sglang-01/qualify",
-            json={"checks": {"config": True}, "confirmed": True},
-            headers=admin,
-        )
-        assert ok.status_code == 200, ok.text
-        assert ok.json()["evidence"]["checks"] == {"config": True}
+        for result in ({"generate_submitted": True}, {"generate_test": True, "completed": False},
+                       {"generate_test": True, "completed": True, "pending": "1"}):
+            configure_qualification_test_runner(lambda instance, snapshot, value=result: value)
+            incomplete = client.post("/api/video/instances/sglang-01/qualify",
+                                     json={"generate_test": True, "confirm_cost": True}, headers=admin)
+            assert incomplete.status_code == 409
+            assert incomplete.json()["detail"]["error_code"] == "generate_test_incomplete"
 
-        called2: list[int] = []
-        configure_qualification_test_runner(
-            lambda instance, snapshot: called2.append(1)
-            or {"generate_test": True, "completed": True}
-        )
-        tested = client.post(
-            "/api/video/instances/sglang-01/qualify",
-            json={"checks": {"config": True}, "confirmed": True, "generate_test": True},
-            headers=admin,
-        )
+        configure_qualification_test_runner(None)
+        ok = client.post("/api/video/instances/sglang-01/qualify", json={}, headers=admin)
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["evidence"]["checks"] == {"config": True, "probe": True, "metrics": True}
+        assert ok.json()["evidence"]["unverified"] == ["download"]
+        before = len(calls)
+        called2 = []
+        configure_qualification_test_runner(lambda instance, snapshot: called2.append(1)
+                                           or {"generate_test": True, "completed": True})
+        tested = client.post("/api/video/instances/sglang-01/qualify",
+                             json={"generate_test": True, "confirm_cost": True}, headers=admin)
         assert tested.status_code == 200, tested.text
         assert called2 == [1]
         assert tested.json()["evidence"]["checks"]["generate_test"] is True
-
-        snapshot = load_pool_config(path)
-        instance = next(
-            row
-            for row in snapshot.data["video_instances"]
-            if row["instance_id"] == "sglang-01"
-        )
-        assert instance["enabled"] is True  # 资格检查不自动启用/停用
+        assert len(calls) == before + 1
+        assert load_pool_config(path).data["video_instances"][0]["enabled"] is True
     finally:
         configure_qualification_test_runner(None)
         _clear_resource_state()
+
+
+def test_qualify_readonly_failure_cannot_save_success(client, monkeypatch, tmp_path):
+    from api.routers.video_resources import configure_qualification_test_runner
+
+    _install(monkeypatch, tmp_path)
+    _qualification_probe(monkeypatch, state="unknown", coverage="none")
+    called = []
+    configure_qualification_test_runner(lambda *args: called.append(1))
+    try:
+        response = client.post("/api/video/instances/sglang-01/qualify",
+                               json={"generate_test": True, "confirm_cost": True},
+                               headers={"X-User-Login-Name": "admin"})
+        assert response.status_code == 409
+        assert response.json()["detail"]["error_code"] == "readonly_check_failed"
+        assert called == []
+    finally:
+        configure_qualification_test_runner(None)
 
 
 def test_job_visibility_is_owner_or_admin(client):
@@ -456,6 +434,290 @@ def test_admin_can_release_quarantined_slot(client):
     assert released.status_code == 200, released.text
     assert released.json()["released"] is True
     assert "gpu-quarantine" not in repo.quarantined_resource_keys()
+
+def test_release_unbound_quarantine_ignores_expected_submission_state(client):
+    repo = VideoDispatchRepo()
+    repo.save_qualification(
+        instance_id="i-unbound",
+        resource_key="gpu-unbound",
+        evidence={"checked_at": time.time()},
+    )
+    assert repo.quarantine_slot(
+        resource_key="gpu-unbound", reason="submission_unknown", only_with_attempt=False
+    )
+    response = client.post(
+        "/api/video/resources/quarantine/release",
+        json={
+            "resource_key": "gpu-unbound",
+            "reason": "旧 UI 可能携带状态，但槽已无 attempt",
+            "expected_attempt_id": None,
+            "expected_remote_job_id": None,
+            "expected_submission_state": "unknown",
+            "force": False,
+        },
+        headers={"X-User-Login-Name": "admin"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["released"] is True
+    assert response.json()["attempt_id"] is None
+    assert "gpu-unbound" not in repo.quarantined_resource_keys()
+
+
+def test_release_unbound_quarantine_rejects_stale_attempt_id(client):
+    repo = VideoDispatchRepo()
+    repo.save_qualification(
+        instance_id="i-unbound-stale",
+        resource_key="gpu-unbound-stale",
+        evidence={"checked_at": time.time()},
+    )
+    assert repo.quarantine_slot(
+        resource_key="gpu-unbound-stale", reason="submission_unknown", only_with_attempt=False
+    )
+    response = client.post(
+        "/api/video/resources/quarantine/release",
+        json={
+            "resource_key": "gpu-unbound-stale",
+            "expected_attempt_id": "stale-attempt",
+            "expected_remote_job_id": None,
+            "expected_submission_state": None,
+            "force": False,
+        },
+        headers={"X-User-Login-Name": "admin"},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["error_code"] == "attempt_mismatch"
+    assert "gpu-unbound-stale" in repo.quarantined_resource_keys()
+
+
+def test_release_remote_attempt_requires_matching_remote_id(client):
+    repo = VideoDispatchRepo()
+    owner = make_owner_key(f"remote-release-{uuid.uuid4().hex[:8]}")
+    key = f"gpu-remote-{uuid.uuid4().hex[:8]}"
+    job = repo.enqueue_batch(
+        owner=owner, batch_id=key,
+        jobs=[{
+            "request_key": key, "item_id": "seg", "source_kind": "workflow",
+            "execution_id": f"exec-{key}", "dispatch_mode": "auto", "profile_id": "p1",
+            "snapshot_json": {"prompt": "demo"},
+        }],
+    ).jobs[0]
+    attempt = repo.reserve(
+        job_id=job["job_id"], resource_key=key, instance_id="i-remote", boot_id="boot-remote"
+    )
+    repo.record_submitted(attempt_id=attempt["attempt_id"], remote_job_id="remote-one")
+    repo.quarantine_slot(resource_key=key, reason="engine_drain_unconfirmed", only_with_attempt=True)
+    base = {
+        "resource_key": key,
+        "expected_attempt_id": attempt["attempt_id"],
+        "expected_submission_state": "submitted",
+        "force": True,
+    }
+    admin = {"X-User-Login-Name": "admin"}
+
+    missing = client.post(
+        "/api/video/resources/quarantine/release", json=base, headers=admin
+    )
+    assert missing.status_code == 409
+    assert missing.json()["detail"]["error_code"] == "expected_remote_required"
+    wrong = client.post(
+        "/api/video/resources/quarantine/release",
+        json={**base, "expected_remote_job_id": "remote-other"},
+        headers=admin,
+    )
+    assert wrong.status_code == 409
+    assert wrong.json()["detail"]["error_code"] == "remote_job_mismatch"
+    assert repo.count_inflight() == 1
+
+    released = client.post(
+        "/api/video/resources/quarantine/release",
+        json={**base, "expected_remote_job_id": "remote-one"},
+        headers=admin,
+    )
+    assert released.status_code == 200, released.text
+    assert repo.count_inflight() == 0
+
+
+def test_admin_can_list_active_slot_and_release_safe_quarantine(client):
+    repo = VideoDispatchRepo()
+    owner = make_owner_key(f"safe-{uuid.uuid4().hex[:8]}")
+    job = repo.enqueue_batch(
+        owner=owner,
+        batch_id="safe-release",
+        jobs=[{
+            "request_key": "safe-release", "item_id": "seg", "source_kind": "workflow",
+            "execution_id": "exec-safe", "dispatch_mode": "auto", "profile_id": "p1",
+            "snapshot_json": {"prompt": "demo"},
+        }],
+    ).jobs[0]
+    attempt = repo.reserve(
+        job_id=job["job_id"], resource_key="gpu-safe", instance_id="i-safe", boot_id="boot-safe"
+    )
+    assert repo.quarantine_slot(
+        resource_key="gpu-safe", reason="submit_unknown", only_with_attempt=True
+    )
+    admin = {"X-User-Login-Name": "admin"}
+    diagnostics = client.get("/api/video/resources/diagnostics", headers=admin)
+    assert diagnostics.status_code == 200
+    assert any(item["resource_key"] == "gpu-safe" for item in diagnostics.json()["active_slots"])
+
+    denied = client.post(
+        "/api/video/resources/quarantine/release-safe",
+        json={"confirmed": False}, headers=admin,
+    )
+    assert denied.status_code == 400
+    forbidden = client.post(
+        "/api/video/resources/quarantine/release-safe",
+        json={"confirmed": True}, headers={"X-User-Login-Name": "owner"},
+    )
+    assert forbidden.status_code == 403
+
+    released = client.post(
+        "/api/video/resources/quarantine/release-safe",
+        json={"confirmed": True, "reason": "确认无远端任务"}, headers=admin,
+    )
+    assert released.status_code == 200, released.text
+    assert any(item["resource_key"] == "gpu-safe" for item in released.json()["released"])
+    assert repo.count_inflight() == 0
+    assert repo.get_attempt(attempt["attempt_id"])["submission_state"] == "terminal"
+
+
+def test_release_safe_skips_unknown_and_remote_id(client):
+    repo = VideoDispatchRepo()
+    owner = make_owner_key(f"safe-skip-{uuid.uuid4().hex[:8]}")
+
+    def make_attempt(resource_key: str, state: str):
+        job = repo.enqueue_batch(
+            owner=owner, batch_id=resource_key,
+            jobs=[{
+                "request_key": resource_key, "item_id": "seg", "source_kind": "workflow",
+                "execution_id": f"exec-{resource_key}", "dispatch_mode": "auto", "profile_id": "p1",
+                "snapshot_json": {"prompt": "demo"},
+            }],
+        ).jobs[0]
+        attempt = repo.reserve(
+            job_id=job["job_id"], resource_key=resource_key, instance_id="i-safe", boot_id="boot-safe"
+        )
+        if state == "unknown":
+            repo.mark_attempt_unknown(attempt_id=attempt["attempt_id"], reason="test")
+        else:
+            repo.record_submitted(attempt_id=attempt["attempt_id"], remote_job_id="remote-keep")
+        repo.quarantine_slot(
+            resource_key=resource_key, reason="submit_unknown", only_with_attempt=True
+        )
+        return attempt
+
+    unknown = make_attempt("gpu-unknown", "unknown")
+    remote = make_attempt("gpu-remote", "remote")
+    result = client.post(
+        "/api/video/resources/quarantine/release-safe",
+        json={"confirmed": True, "reason": "测试"},
+        headers={"X-User-Login-Name": "admin"},
+    )
+    assert result.status_code == 200, result.text
+    payload = result.json()
+    assert payload["released"] == []
+    reasons = {item["resource_key"]: item["reason"] for item in payload["skipped"]}
+    assert reasons["gpu-unknown"] == "not_prepared"
+    assert reasons["gpu-remote"] == "remote_job_id_present"
+    assert repo.count_inflight() == 2
+    assert repo.get_attempt(unknown["attempt_id"])["submission_state"] == "unknown"
+    assert repo.get_attempt(remote["attempt_id"])["remote_job_id"] == "remote-keep"
+
+
+def test_single_release_requires_expected_state_and_manual_confirmation(client):
+    repo = VideoDispatchRepo()
+    owner = make_owner_key(f"single-state-{uuid.uuid4().hex[:8]}")
+    job = repo.enqueue_batch(
+        owner=owner, batch_id="single-state",
+        jobs=[{
+            "request_key": "single-state", "item_id": "seg", "source_kind": "workflow",
+            "execution_id": "exec-single-state", "dispatch_mode": "auto", "profile_id": "p1",
+            "snapshot_json": {"prompt": "demo"},
+        }],
+    ).jobs[0]
+    attempt = repo.reserve(
+        job_id=job["job_id"], resource_key="gpu-single-state", instance_id="i-safe", boot_id="boot-safe"
+    )
+    repo.mark_attempt_unknown(attempt_id=attempt["attempt_id"], reason="test")
+    repo.quarantine_slot(
+        resource_key="gpu-single-state", reason="submit_unknown", only_with_attempt=True
+    )
+    admin = {"X-User-Login-Name": "admin"}
+
+    missing = client.post(
+        "/api/video/resources/quarantine/release",
+        json={"resource_key": "gpu-single-state", "expected_attempt_id": attempt["attempt_id"]},
+        headers=admin,
+    )
+    assert missing.status_code == 409
+    assert missing.json()["detail"]["error_code"] == "expected_submission_state_required"
+    mismatch = client.post(
+        "/api/video/resources/quarantine/release",
+        json={
+            "resource_key": "gpu-single-state", "expected_attempt_id": attempt["attempt_id"],
+            "expected_submission_state": "prepared",
+        },
+        headers=admin,
+    )
+    assert mismatch.status_code == 409
+    assert mismatch.json()["detail"]["error_code"] == "submission_state_mismatch"
+    unconfirmed = client.post(
+        "/api/video/resources/quarantine/release",
+        json={
+            "resource_key": "gpu-single-state", "expected_attempt_id": attempt["attempt_id"],
+            "expected_submission_state": "unknown",
+        },
+        headers=admin,
+    )
+    assert unconfirmed.status_code == 409
+    assert unconfirmed.json()["detail"]["error_code"] == "manual_confirmation_required"
+    assert repo.count_inflight() == 1
+
+    released = client.post(
+        "/api/video/resources/quarantine/release",
+        json={
+            "resource_key": "gpu-single-state", "expected_attempt_id": attempt["attempt_id"],
+            "expected_submission_state": "unknown", "force": True,
+        },
+        headers=admin,
+    )
+    assert released.status_code == 200, released.text
+    assert repo.count_inflight() == 0
+
+
+def test_release_safe_rechecks_state_after_stale_prepared_snapshot(client, monkeypatch):
+    repo = VideoDispatchRepo()
+    owner = make_owner_key(f"safe-race-{uuid.uuid4().hex[:8]}")
+    job = repo.enqueue_batch(
+        owner=owner, batch_id="safe-race",
+        jobs=[{
+            "request_key": "safe-race", "item_id": "seg", "source_kind": "workflow",
+            "execution_id": "exec-safe-race", "dispatch_mode": "auto", "profile_id": "p1",
+            "snapshot_json": {"prompt": "demo"},
+        }],
+    ).jobs[0]
+    attempt = repo.reserve(
+        job_id=job["job_id"], resource_key="gpu-race", instance_id="i-safe", boot_id="boot-safe"
+    )
+    repo.quarantine_slot(
+        resource_key="gpu-race", reason="submit_unknown", only_with_attempt=True
+    )
+    stale = repo.list_quarantined()
+    assert stale[0]["submission_state"] == "prepared"
+    assert repo.record_submitting(attempt["attempt_id"])
+    monkeypatch.setattr(VideoDispatchRepo, "list_quarantined", lambda self: stale)
+
+    result = client.post(
+        "/api/video/resources/quarantine/release-safe",
+        json={"confirmed": True, "reason": "模拟 TOCTOU"},
+        headers={"X-User-Login-Name": "admin"},
+    )
+    assert result.status_code == 200, result.text
+    assert result.json()["released"] == []
+    assert result.json()["skipped"][0]["reason"] == "submission_state_mismatch"
+    assert repo.count_inflight() == 1
+    assert repo.get_attempt(attempt["attempt_id"])["submission_state"] == "submitting"
+
 
 def test_job_cancel_is_owner_scoped(client, monkeypatch):
     from types import SimpleNamespace

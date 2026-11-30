@@ -7,7 +7,9 @@ import time
 import pytest
 from fastapi import HTTPException
 
+from api.dependencies import workflow_engine
 from api.routers.workflow import (
+    _preflight_auto_video_pool,
     _preflight_stage_models,
     _require_model_fields,
 )
@@ -161,6 +163,52 @@ def test_auto_preflight_never_uses_sentinel_model(monkeypatch, tmp_path):
                     cur.execute("DELETE FROM video_resource_slots WHERE resource_key = 'gpu-01'")
 
 
+@pytest.mark.parametrize("explicit", [None, "pool"])
+def test_auto_preflight_returns_parameter_invalid(monkeypatch, tmp_path, explicit):
+    path = tmp_path / "video_profiles.yaml"
+    write_pool_config(path, _pool())
+    snapshot = load_pool_config(path)
+    evidence = build_qualification_evidence(
+        instance_id="sglang-01", resource_key="gpu-01", config_revision=snapshot.revision,
+        boot_id=str(Config.BOOT_ID), checked_by="admin", checks={"jobs": True},
+        confirmed=True, checked_at=time.time(),
+    )
+    VideoDispatchRepo().save_qualification(
+        instance_id="sglang-01", resource_key="gpu-01", evidence=evidence.to_dict()
+    )
+    monkeypatch.setattr(settings, "VIDEO_PROFILES_FILE", str(path))
+    monkeypatch.setattr(Config, "VIDEO_PROFILES_FILE", str(path))
+    monkeypatch.setattr(settings, "VIDEO_DISPATCH_ENABLED", True)
+    values = _values(video_fps=24.5)
+    if explicit:
+        values["video_profile_id"] = explicit
+    with pytest.raises(HTTPException) as exc:
+        _preflight_stage_models("video_generation", values)
+    assert exc.value.status_code == 400
+    assert exc.value.detail["error_code"] == "parameter_invalid"
+    assert any(item["field"] == "video_fps" and item["code"] == "parameter_invalid"
+               for item in exc.value.detail["missing"])
+
+
+def test_parameter_invalid_precedes_pool_not_ready(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "VIDEO_PROFILES_FILE", str(tmp_path / "missing.yaml"))
+    monkeypatch.setattr(settings, "VIDEO_DISPATCH_ENABLED", True)
+    with pytest.raises(HTTPException) as exc:
+        _preflight_stage_models("video_generation", _values(video_fps=24.5))
+    assert exc.value.status_code == 400
+    assert exc.value.detail["error_code"] == "parameter_invalid"
+
+
+def test_workflow_preflight_rejects_overlong_integer_string(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "VIDEO_PROFILES_FILE", str(tmp_path / "missing.yaml"))
+    monkeypatch.setattr(settings, "VIDEO_DISPATCH_ENABLED", True)
+    with pytest.raises(HTTPException) as exc:
+        _preflight_stage_models("video_generation", _values(video_fps="9" * 5000))
+    assert exc.value.status_code == 400
+    assert exc.value.detail["error_code"] == "parameter_invalid"
+    assert exc.value.detail["missing"][0]["field"] == "video_fps"
+
+
 def test_auto_empty_pool_returns_structured_pool_not_ready(monkeypatch, tmp_path):
     path = tmp_path / "video_profiles.yaml"
     write_pool_config(
@@ -271,6 +319,49 @@ def test_ready_pool_without_mode_contract_is_incompatible(monkeypatch, tmp_path)
                     )
 
 
+def test_start_end_frame_preflight_keeps_mode_and_rejects_incompatible_output(monkeypatch, tmp_path):
+    data = _pool()
+    data["video_profiles"][0]["contracts"]["start_end_frame"] = data["video_profiles"][0]["contracts"].pop("first_frame")
+    path = tmp_path / "video_profiles.yaml"
+    write_pool_config(path, data)
+    snapshot = load_pool_config(path)
+    evidence = build_qualification_evidence(
+        instance_id="sglang-01", resource_key="gpu-01", config_revision=snapshot.revision,
+        boot_id=str(Config.BOOT_ID), checked_by="admin", checks={"jobs": True}, confirmed=True, checked_at=time.time(),
+    )
+    VideoDispatchRepo().save_qualification(instance_id="sglang-01", resource_key="gpu-01", evidence=evidence.to_dict())
+    monkeypatch.setattr(settings, "VIDEO_PROFILES_FILE", str(path))
+    monkeypatch.setattr(Config, "VIDEO_PROFILES_FILE", str(path))
+    monkeypatch.setattr(settings, "VIDEO_DISPATCH_ENABLED", True)
+    try:
+        _preflight_stage_models("video_generation", _values(video_generation_mode="start_end_frame", video_profile_id="pool"))
+        with pytest.raises(HTTPException) as exc:
+            _preflight_stage_models("video_generation", _values(
+                video_generation_mode="start_end_frame", video_profile_id="pool", video_ratio="9:16"))
+        assert exc.value.status_code == 409
+        assert exc.value.detail["error_code"] == "pool_incompatible"
+        assert any(item["field"] == "video_ratio" for item in exc.value.detail["missing"])
+    finally:
+        with database.get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM video_resource_slots WHERE resource_key = 'gpu-01'")
+
+
+def test_queue_full_preflight_returns_429_without_creating_execution(monkeypatch):
+    from types import SimpleNamespace
+    from core.video_dispatch_service import DispatchService
+    from core.video_pool_config import compute_revision
+    service = SimpleNamespace(stopped=False, draining_profiles=set(),
+                              runtime=lambda: SimpleNamespace(max_queued_jobs=1))
+    monkeypatch.setattr("core.video_dispatch_runtime.get_dispatch_runtime", lambda: SimpleNamespace(service=service))
+    monkeypatch.setattr(VideoDispatchRepo, "count_queued", lambda self: 1)
+    with pytest.raises(HTTPException) as exc:
+        _preflight_auto_video_pool("video_generation", _values())
+    assert exc.value.status_code == 429
+    assert exc.value.detail["error_code"] == "queue_full"
+    assert "retry" in exc.value.detail["actions"]
+
+
 def test_unconfirmed_async_model_blocks_pool_until_confirmed(monkeypatch, tmp_path):
     data = _pool()
     data["video_instances"][0].update(
@@ -343,4 +434,57 @@ def test_manual_preflight_still_checks_concrete_model(monkeypatch):
         )
     assert exc.value.status_code == 409
     assert exc.value.detail["code"] == "model_unavailable"
+
+
+@pytest.mark.parametrize("digits", [19, 5000])
+def test_project_start_rejects_overlong_integer_before_creating_session(client, monkeypatch, digits):
+    created = []
+    monkeypatch.setattr(
+        workflow_engine, "create_session",
+        lambda *args, **kwargs: created.append((args, kwargs)) or {},
+    )
+    response = client.post(
+        "/api/project/start", headers={"X-User-Login-Name": "owner"},
+        json={"idea": "test", "video_fps": "9" * digits},
+    )
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["error_code"] == "parameter_invalid"
+    assert detail["stage"] == "project_start"
+    assert detail["missing"][0]["field"] == "video_fps"
+    assert created == []
+
+
+@pytest.mark.parametrize("value", [24.0, True])
+def test_project_start_rejects_bool_and_float_before_pydantic_coercion(client, monkeypatch, value):
+    created = []
+    monkeypatch.setattr(
+        workflow_engine, "create_session",
+        lambda *args, **kwargs: created.append((args, kwargs)) or {},
+    )
+    response = client.post(
+        "/api/project/start", headers={"X-User-Login-Name": "owner"},
+        json={"idea": "test", "video_fps": value},
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["error_code"] == "parameter_invalid"
+    assert created == []
+
+
+def test_project_start_mixed_validation_errors_keep_all_errors(client):
+    response = client.post(
+        "/api/project/start", headers={"X-User-Login-Name": "owner"},
+        json={"idea": "test", "video_fps": "abc", "video_dispatch_mode": "invalid"},
+    )
+    assert response.status_code == 422, response.text
+    fields = {str(error.get("loc", [])[-1]) for error in response.json()["detail"]}
+    assert {"video_fps", "video_dispatch_mode"} <= fields
+
+
+def test_project_start_other_validation_errors_keep_default_422(client):
+    response = client.post(
+        "/api/project/start", headers={"X-User-Login-Name": "owner"},
+        json={"idea": "test", "video_dispatch_mode": "invalid"},
+    )
+    assert response.status_code == 422
 

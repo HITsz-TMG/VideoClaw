@@ -16,9 +16,10 @@ class _FakeService:
 
     def enqueue_batch(self, **kwargs):
         self.job = kwargs["jobs"][0]
-        return SimpleNamespace(jobs=[{"job_id": self.job["request_key"]}])
+        return SimpleNamespace(jobs=[{"job_id": "actual-dispatch-job"}])
 
     def get_job(self, job_id):
+        assert job_id == "actual-dispatch-job"
         assert self.job is not None
         if not self.succeed:
             return {"job_id": job_id, "state": "queued"}
@@ -74,6 +75,7 @@ def test_qualification_runner_enqueues_diagnostic_job(monkeypatch, tmp_path):
     assert result["generate_test"] is True
     assert result["completed"] is True
     assert result["mode"] == "first_frame"
+    assert result["job_id"] == "actual-dispatch-job"
     assert service.job["profile_id"] == "p1"
     assert service.job["profile_revision"] == 7
     assert service.job["snapshot_json"]["diagnostic"] is True
@@ -123,7 +125,9 @@ def test_qualification_runner_timeout_requests_cancel(monkeypatch, tmp_path):
     assert result["pending"] is True
     assert result["generate_test"] is False
     assert result["cancel_requested"] is True
-    assert service.cancelled == result["job_id"]
+    assert service.cancelled == "actual-dispatch-job"
+    assert result["job_id"] == "actual-dispatch-job"
+    assert os.path.exists(os.path.join(os.path.dirname(service.job["snapshot_json"]["request"]["save_path"]), "input.png"))
 
 
 def test_profile_selection_skips_incompatible_first_pool(monkeypatch, tmp_path):

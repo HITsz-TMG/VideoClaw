@@ -53,6 +53,14 @@ class VideoSubmissionUnknown(RuntimeError):
     """提交结果未知（可能已被远端受理）；禁止换创建形态重发。"""
 
 
+class VideoSubmissionRejected(RuntimeError):
+    """明确的 4xx 拒绝：服务端证明未受理，可安全释放槽位。"""
+
+    def __init__(self, message: str, *, status_code: int = 0) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code or 0)
+
+
 _FORM_LABELS = {
     "http://": "http",
     "https://": "https",
@@ -1092,6 +1100,7 @@ class CustomVideoClient:
             variants = conditions_variants + variants
         last_error = ""
         last_exc: Optional[Exception] = None
+        last_status = 0
         for encoding, field_spec, form_extra in variants:
             try:
                 response = self._post_create(
@@ -1127,6 +1136,7 @@ class CustomVideoClient:
                     )
                 return job
 
+            last_status = int(response.status_code)
             last_error = f"HTTP {response.status_code}: {response.text[:200]}"
             logger.warning(
                 "Custom video create via %s%s failed (%s), trying fallback",
@@ -1140,7 +1150,16 @@ class CustomVideoClient:
                     "无法判断是否已受理"
                 )
             if response.status_code not in RETRYABLE_STATUS_CODES:
-                response.raise_for_status()
+                raise VideoSubmissionRejected(
+                    f"自定义视频模型 {self._model} 创建任务被拒绝（HTTP {response.status_code}）: "
+                    f"{response.text[:200]}",
+                    status_code=response.status_code,
+                )
+        if 400 <= last_status < 500:
+            raise VideoSubmissionRejected(
+                f"自定义视频模型 {self._model} 创建任务被拒绝（HTTP {last_status}）: {last_error}",
+                status_code=last_status,
+            )
         raise RuntimeError(
             f"自定义视频模型 {self._model} 创建任务失败（目标 {self._base_url}/videos）: {last_error}"
             f"{connection_hint(last_exc or Exception(last_error), self._base_url)}"

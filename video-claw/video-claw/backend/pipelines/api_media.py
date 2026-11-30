@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Any, Optional
 
 from models.config_model import (
@@ -109,10 +110,16 @@ def generate_video_api(
                 "duration": duration,
                 "ratio": video_ratio,
                 "resolution": video_resolution,
+                "fps": params.get("fps"),
+                "short_edge": params.get("short_edge"),
             },
         )
         if resolution.error:
-            raise ManagedBridgeError(resolution.error, "没有支持当前生成方式的就绪资源池")
+            raise ManagedBridgeError(
+                resolution.error,
+                "输入参数不合法" if resolution.error == "parameter_invalid" else "没有支持当前生成方式的就绪资源池",
+                issues=list(getattr(resolution, "issues", ()) or ()),
+            )
         effective_profile = str(resolution.contract.profile_id or "")
         pool_runtime = runtime.service.runtime()
         for member in resolution.members:
@@ -177,6 +184,11 @@ def generate_video_api(
             owner=owner,
             session_id=execution_id,
             execution_id=execution_id,
+            source_kind="pipeline",
+            source_id=execution_id,
+            item_id=os.path.basename(output_path),
+            request_key=execution_id,
+            dispatch_mode=dispatch_mode,
             mode=mode,
             duration=safe_duration,
             video_ratio=video_ratio,
@@ -185,6 +197,9 @@ def generate_video_api(
             last_image_path=last_image_path,
             reference_image_paths=reference_image_paths,
             reference_video_paths=reference_video_paths,
+            audio_reference_url=params.pop("audio_reference_url", None),
+            fps=params.pop("fps", None),
+            short_edge=params.pop("short_edge", None),
             profile_id=effective_profile or None,
             instance_id=selected_instance,
             on_job_created=lambda job_id: record_video_job(execution_id, job_id),

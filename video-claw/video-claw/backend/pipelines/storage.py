@@ -37,7 +37,6 @@ from .events import publish_task_event
 
 logger = logging.getLogger(__name__)
 
-PROCESS_BOOT_ID = uuid.uuid4().hex
 PIPELINE_STAGE = "pipeline"
 _publishers: Dict[str, ResourcePublisher] = {}
 _VIDEO_JOBS: Dict[str, list[str]] = {}
@@ -45,7 +44,7 @@ _publishers_lock = threading.RLock()
 
 
 def _boot_id() -> str:
-    return current_boot_id() or PROCESS_BOOT_ID
+    return current_boot_id()
 
 
 def new_task_id() -> str:

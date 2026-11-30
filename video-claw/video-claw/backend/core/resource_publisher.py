@@ -19,6 +19,7 @@ import os
 import threading
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from config import settings
 from core import media_refs
 from core.artifact_publisher import (
     PublicationManifest,
@@ -59,6 +60,7 @@ class ResourcePublisher:
         domain: str,
         resource_id: str,
         stage: str,
+        attempt_id: str = "",
         boot_id: str = "",
         runtime_map: Optional[Dict[str, str]] = None,
     ) -> None:
@@ -68,7 +70,8 @@ class ResourcePublisher:
         self.resource_id = resource_id
         self.execution_id = resource_id
         self.stage = stage
-        self.boot_id = boot_id
+        self.attempt_id = str(attempt_id or "")
+        self.boot_id = str(boot_id or settings.BOOT_ID)
         self.runtime_map: Dict[str, str] = dict(runtime_map or {})
         self.work_root = execution_work_root(self.owner_key, domain, resource_id, self.execution_id)
         self.committed: Dict[str, str] = {}
@@ -117,6 +120,7 @@ class ResourcePublisher:
                 resource_id=self.resource_id,
                 stage=self.stage,
                 execution_id=self.execution_id,
+                attempt_id=self.attempt_id,
                 work_root=self.work_root,
                 runtime_map=self.runtime_map,
             )

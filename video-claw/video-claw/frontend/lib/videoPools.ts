@@ -20,6 +20,9 @@ export interface VideoProfile {
   missing?: Array<{ field: string; code: string }>;
   blocking_reasons?: string[];
   observation?: VideoPoolObservation;
+  queued_jobs?: number;
+  inflight_jobs?: number;
+  access_modes?: Record<string, string>;
 }
 
 export interface VideoProfilesPayload {
@@ -48,6 +51,8 @@ export interface VideoJobView {
   state: string;
   dispatch_phase?: string;
   error_detail?: unknown;
+  source_kind?: string;
+  record_id?: string | null;
 }
 
 export async function fetchVideoJob(jobId: string): Promise<VideoJobView> {

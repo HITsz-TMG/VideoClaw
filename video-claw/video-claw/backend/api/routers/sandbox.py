@@ -1,12 +1,15 @@
+import asyncio
 import logging
 import os
 import threading
+import time
 import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 
 from api.schemas.sandbox import (
     SandboxI2IRequest,
@@ -15,16 +18,19 @@ from api.schemas.sandbox import (
     SandboxVideoRequest,
     SandboxVLMRequest,
 )
-from core.identity import CurrentUser, get_current_user
+from core.identity import CurrentUser, get_current_user, owner_key
 from core.media_refs import canonicalize_media_value, materialize_media_value
 from core.object_operations import current_boot_id, register_resource_delete
 from core.ownership import is_owner
 from core.resource_publisher import ResourcePublisher
 from core.video_dispatch_runtime import get_dispatch_runtime
 from core.video_generation_service import resolve_managed_instance
-from core.video_managed_bridge import ManagedBridgeError, managed_video_sync
+from core.video_managed_bridge import ManagedBridgeError, managed_video_submit
+from core.video_pool_selection import parse_strict_int
+from core.video_dispatch_errors import HTTP_STATUS_BY_ERROR
+from core.video_dispatch_service import DispatchUnavailable
 from db.repositories import SandboxRepo
-from db.repositories.resource_commits import commit_sandbox_record, delete_sandbox_cascade
+from db.repositories.video_dispatch import VideoDispatchRepo
 
 router = APIRouter(tags=["Sandbox"])
 logger = logging.getLogger(__name__)
@@ -68,24 +74,30 @@ def _record_view(row: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _record_visible(record_id: str, job: Optional[Dict[str, Any]]) -> bool:
+    if job is None:
+        return True
+    return (
+        str(job.get("state") or "") == "succeeded"
+        and str(job.get("postprocess_state") or "") == "complete"
+    )
+
+
 def _load_history(owner: str) -> List[dict]:
-    return [_record_view(row) for row in SandboxRepo().list(owner, limit=HISTORY_LIMIT)]
+    rows = SandboxRepo().list(owner, limit=HISTORY_LIMIT)
+    states = VideoDispatchRepo().sandbox_record_job_states(
+        owner_key(owner), [str(row["record_id"]) for row in rows]
+    )
+    return [
+        _record_view(row) for row in rows
+        if _record_visible(str(row["record_id"]), states.get(str(row["record_id"])))
+    ]
 
 
 def _publisher(record_id: str, user: CurrentUser) -> ResourcePublisher:
     return ResourcePublisher(
         owner=user.login, domain="sandbox", resource_id=record_id, stage=SANDBOX_STAGE, boot_id=current_boot_id(),
     )
-
-
-def _replace(node: Any, mapping: Dict[str, str]) -> Any:
-    if isinstance(node, dict):
-        return {key: _replace(value, mapping) for key, value in node.items()}
-    if isinstance(node, list):
-        return [_replace(value, mapping) for value in node]
-    if isinstance(node, str) and node in mapping:
-        return mapping[node]
-    return node
 
 
 def _commit_record(
@@ -97,30 +109,18 @@ def _commit_record(
     output_data: dict,
     media: List[Tuple[str, str]] = (),
 ) -> Tuple[Dict[str, Any], Dict[str, str]]:
-    """成功结果：发布本次输出 → 记录 + 文件行 + 路径索引同事务；任一步失败补偿本批对象。"""
-    result, rows, mapping = publisher.publish(media)
-    output = _replace(output_data, mapping)
-    public_files = [str(row["public_path"]) for row in rows]
-    try:
-        row = commit_sandbox_record(
-            record={
-                "record_id": publisher.resource_id, "owner": publisher.owner, "tool": tool, "model": model,
-                "input": input_data, "output": output, "files": public_files,
-            },
-            files=rows,
-            retained=(result or {}).get("operation_ids") or [],
-            paths=public_files,
-        )
-    except BaseException:
-        publisher.abort(result)
-        raise
-    publisher.mark_committed(result)
-    return _record_view(row), mapping
+    """成功结果：发布本次输出 → 记录 + 文件行 + 路径索引同事务。"""
+    from core.sandbox_records import publish_sandbox_record
+
+    return publish_sandbox_record(
+        publisher, tool=tool, model=model, input_data=input_data,
+        output_data=output_data, media=media,
+    )
 
 
-def _start_active_task(tool: str, model: str, input_data: dict, owner: str) -> str:
+def _start_active_task(tool: str, model: str, input_data: dict, owner: str, task_id: Optional[str] = None) -> str:
     with SANDBOX_LOCK:
-        task_id = uuid.uuid4().hex
+        task_id = str(task_id or uuid.uuid4().hex)
         SANDBOX_ACTIVE_TASKS[task_id] = {
             "id": task_id,
             "owner": str(owner),
@@ -202,10 +202,55 @@ async def sandbox_get_active_tasks(user: CurrentUser = Depends(get_current_user)
     """获取临时工作台正在执行的任务"""
     with SANDBOX_LOCK:
         tasks = [
-            task for task in SANDBOX_ACTIVE_TASKS.values()
+            dict(task) for task in SANDBOX_ACTIVE_TASKS.values()
             if is_owner(task.get("owner"), user)
         ]
+    repo = VideoDispatchRepo()
+    for job in await run_in_threadpool(
+        repo.list_jobs_by_owner, user.owner_key, source_kind="sandbox", active_only=True
+    ):
+        snapshot = dict(job.get("snapshot_json") or {})
+        metadata = snapshot.get("source_metadata") or {}
+        tasks.append({
+            "id": str(job["job_id"]),
+            "job_id": str(job["job_id"]),
+            "record_id": str(job.get("source_id") or ""),
+            "owner": str(job.get("owner") or ""),
+            "tool": "video",
+            "model": str(metadata.get("model") or ""),
+            "input": dict(metadata.get("input") or {}),
+            "status": str(job.get("state") or "queued"),
+            "progress": 1,
+            "created_at": _iso(job.get("accepted_at")),
+        })
     return {"success": True, "tasks": tasks}
+
+
+@router.get("/api/sandbox/tasks/{task_id}")
+async def sandbox_get_task(task_id: str, user: CurrentUser = Depends(get_current_user)):
+    """解析受管视频深链：job_id/record_id 均可，返回活动或终态作业。"""
+    job = await run_in_threadpool(VideoDispatchRepo().get_sandbox_job_for_task, user.owner_key, task_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="task not found")
+    snapshot = dict(job.get("snapshot_json") or {})
+    metadata = snapshot.get("source_metadata") or {}
+    return {
+        "success": True,
+        "task": {
+            "id": str(job["job_id"]),
+            "job_id": str(job["job_id"]),
+            "record_id": str(job.get("source_id") or ""),
+            "owner": str(job.get("owner") or ""),
+            "tool": "video",
+            "model": str(metadata.get("model") or ""),
+            "input": dict(metadata.get("input") or {}),
+            "status": str(job.get("state") or "queued"),
+            "dispatch_phase": str(job.get("postprocess_state") or job.get("state") or ""),
+            "error_detail": job.get("error_json"),
+            "progress": 1,
+            "created_at": _iso(job.get("accepted_at")),
+        },
+    }
 
 
 @router.get("/api/sandbox/history/{record_id}")
@@ -213,7 +258,12 @@ async def sandbox_get_record(record_id: str, user: CurrentUser = Depends(get_cur
     """获取单条历史记录详情"""
     row = await run_in_threadpool(SandboxRepo().get, record_id)
     if row and is_owner(row.get("owner"), user):
-        return {"success": True, "record": _record_view(row)}
+        states = await run_in_threadpool(
+            VideoDispatchRepo().sandbox_record_job_states,
+            user.owner_key, [str(record_id)],
+        )
+        if _record_visible(str(record_id), states.get(str(record_id))):
+            return {"success": True, "record": _record_view(row)}
     return {"success": False, "error": "记录不存在"}
 
 
@@ -222,13 +272,21 @@ async def sandbox_delete_record(record_id: str, user: CurrentUser = Depends(get_
     """删除历史记录：同事务登记对象/本地文件清理后删记录（级联文件行与路径索引）。"""
     owner = user.login
 
-    def delete() -> bool:
-        return delete_sandbox_cascade(
-            record_id, owner,
-            lambda cur: register_resource_delete(cur, owner=owner, domain="sandbox", resource_id=record_id),
+    def delete() -> str:
+        return VideoDispatchRepo().delete_sandbox_history_record(
+            record_id=record_id, owner_login=owner, owner_key=user.owner_key,
+            before_delete=lambda cur: register_resource_delete(
+                cur, owner=owner, domain="sandbox", resource_id=record_id
+            ),
         )
 
-    if not await run_in_threadpool(delete):
+    status = await run_in_threadpool(delete)
+    if status == "in_progress":
+        return JSONResponse(status_code=409, content={
+            "success": False, "error_code": "sandbox_record_in_progress",
+            "error": "受管视频仍在生成或收尾，完成前不能删除记录",
+        })
+    if status != "deleted":
         return {"success": False, "error": "记录不存在"}
     logger.info("Sandbox history deleted (object cleanup queued): record_id=%s", record_id)
     return {"success": True}
@@ -359,32 +417,102 @@ async def sandbox_i2i(
     return await _image_tool("i2i", req.model, req.prompt, req.ratio, input_data, [image_path], user)
 
 
+def _sandbox_record_id(user: CurrentUser, submission_id: str) -> str:
+    return "sandbox-" + uuid.uuid5(
+        uuid.NAMESPACE_URL, f"videoclaw:sandbox-video:{user.owner_key}:{submission_id}"
+    ).hex
+
+
+async def _wait_managed_job(job_id: str, timeout: float) -> Dict[str, Any]:
+    job_id = str(job_id or "")
+    if not job_id:
+        raise ManagedBridgeError("dispatch_unavailable", "受管作业缺少 job_id")
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    while time.monotonic() < deadline:
+        job = await run_in_threadpool(VideoDispatchRepo().get_job, job_id)
+        if job is None:
+            raise ManagedBridgeError("dispatch_unavailable", "受管作业不存在")
+        state = str(job.get("state") or "queued")
+        if state == "succeeded":
+            return job
+        if state in ("failed", "cancelled"):
+            error = job.get("error_json") or {}
+            raise ManagedBridgeError(
+                str(error.get("error_code") or "video_dispatch_failed"),
+                str(error.get("reason") or error.get("error") or "受管视频生成失败"),
+            )
+        if state == "unknown" and str((job.get("error_json") or {}).get("error_code") or "") == "dispatch_unknown":
+            raise ManagedBridgeError("dispatch_unknown", "提交结果未知，作业已进入人工核对")
+        await asyncio.sleep(0.2)
+    raise ManagedBridgeError("queue_timeout", "本地等待受管视频作业超时")
+
+
+def _integer_parameter(value: Any, field: str, *, default: Optional[int] = None) -> Optional[int]:
+    if value is None or value == "":
+        return default
+    parsed = parse_strict_int(value)
+    if parsed is None:
+        raise ManagedBridgeError(
+            "parameter_invalid", f"{field} 必须为严格整数",
+            issues=[{"field": field, "code": "parameter_invalid", "reason": "拒绝 bool、浮点及非整数字符串"}],
+        )
+    return parsed
+
+
+def _managed_error(exc: ManagedBridgeError) -> JSONResponse:
+    if exc.error_code in (
+        "invalid_dispatch_mode", "model_required", "async_requires_managed",
+        "invalid_submission", "parameter_invalid",
+    ):
+        status = 400
+    elif exc.error_code == "dispatch_unavailable":
+        status = 500
+    else:
+        status = HTTP_STATUS_BY_ERROR.get(exc.error_code, 409)
+    return JSONResponse(status_code=status, content={
+        "success": False, "error": exc.reason, "error_code": exc.error_code,
+        "issues": exc.issues,
+    })
+
+
 @router.post("/api/sandbox/video")
 async def sandbox_video(
     req: SandboxVideoRequest, request: Request, user: CurrentUser = Depends(get_current_user)
 ):
-    """临时工作台 - 视频生成"""
-    del request  # 不再按请求基址拼裸 `/code` 地址
+    """临时工作台视频：受管默认异步受理，非受管保留同步兼容入口。"""
+    del request
     from models.video_client import VideoClient
-    client = VideoClient()
-    duration = int(req.duration or 5)
-    task_id = _start_active_task("video", req.model, {"prompt": req.prompt}, user.login)
-    model_name = str(req.model or "").strip()
-    staged = None
-    publisher = _publisher(task_id, user)
+
     try:
-        # 图片/视频参考：本地路径白名单校验（失败即报错，不静默降级）；image 可选（文生视频）
+        duration = _integer_parameter(req.duration, "duration", default=5)
+        fps = _integer_parameter(req.fps, "fps")
+        short_edge = _integer_parameter(req.short_edge, "short_edge")
+    except ManagedBridgeError as exc:
+        return _managed_error(exc)
+    submission_id = str(req.client_submission_id or "").strip()
+    if len(submission_id) > 200:
+        return _managed_error(ManagedBridgeError("invalid_submission", "client_submission_id 过长"))
+    model_name = str(req.model or "").strip()
+    dispatch_mode = str(req.video_dispatch_mode or "manual").strip().lower()
+    if dispatch_mode not in ("auto", "manual"):
+        return _managed_error(ManagedBridgeError("invalid_dispatch_mode", "video_dispatch_mode 必须是 auto 或 manual"))
+    async_requested = bool(req.async_job)
+    if async_requested and not submission_id:
+        return _managed_error(ManagedBridgeError("invalid_submission", "异步受管视频必须提供 client_submission_id"))
+    submission_id = submission_id or uuid.uuid4().hex
+    record_id = _sandbox_record_id(user, submission_id)
+    publisher = _publisher(record_id, user)
+    staged = None
+    accepted_managed = False
+    preserve_root = False
+    try:
         try:
-            image_input, image_path = _media_input(req.image, "参考图片", user) if req.image else ("", "")
-            video_inputs, reference_video_paths = _media_inputs(req.reference_videos, "参考视频", user)
-            audio_input, audio_reference_url = ("", None)
-            if req.audio_url:
-                audio_input, audio_reference_url, staged = await run_in_threadpool(
-                    _audio_reference, req.audio_url, user, task_id,
-                )
-        except ValueError as e:
-            logger.warning("Sandbox video media reference rejected: model=%s %s", req.model, e)
-            return {"success": False, "error": str(e)}
+            image_input = str(canonicalize_media_value(req.image, user)) if req.image else ""
+            video_inputs = [str(canonicalize_media_value(value, user)) for value in (req.reference_videos or []) if str(value or "").strip()]
+            audio_input = str(canonicalize_media_value(req.audio_url, user)) if req.audio_url else ""
+        except ValueError as exc:
+            logger.warning("Sandbox video media reference rejected: model=%s %s", req.model, exc)
+            return JSONResponse(status_code=400, content={"success": False, "error": str(exc), "error_code": "invalid_media"})
         input_data = {
             "prompt": req.prompt,
             "reference_image": image_input,
@@ -393,64 +521,92 @@ async def sandbox_video(
             "ratio": req.ratio,
             "resolution": req.resolution,
             "duration": duration,
-            "fps": req.fps,
-            "short_edge": req.short_edge,
+            "fps": fps,
+            "short_edge": short_edge,
         }
-        with SANDBOX_LOCK:
-            if task_id in SANDBOX_ACTIVE_TASKS:
-                SANDBOX_ACTIVE_TASKS[task_id]["input"] = input_data
-        # 参数夹取/忽略记录：随响应透出（可用时）
-        adjustments: list = []
-        save_dir = await run_in_threadpool(publisher.ensure_root)
-        save_path = os.path.join(save_dir, "video.mp4")
-        logger.info(
-            "Sandbox video started: model=%s image=%s audio_ref=%s video_refs=%d ratio=%s resolution=%s duration=%ss fps=%s short_edge=%s",
-            model_name,
-            bool(image_path),
-            bool(audio_reference_url),
-            len(req.reference_videos or []),
-            req.ratio,
-            req.resolution,
-            duration,
-            req.fps,
-            req.short_edge,
+        mode = "first_frame" if image_input else ("reference" if video_inputs else "t2va")
+        request_key = f"sandbox:{submission_id}"
+        existing = await run_in_threadpool(
+            VideoDispatchRepo().get_job_by_request, user.owner_key, request_key, "video"
         )
-
-        mode = (
-            "first_frame"
-            if image_path
-            else ("reference" if reference_video_paths else "t2va")
-        )
-        model_name = str(req.model or "").strip()
+        if existing is not None:
+            snapshot = dict(existing.get("snapshot_json") or {})
+            metadata = dict(snapshot.get("source_metadata") or {})
+            same_input = (
+                str(existing.get("source_kind") or "") == "sandbox"
+                and str(existing.get("source_id") or "") == record_id
+                and str(snapshot.get("mode") or "") == mode
+                and dict(metadata.get("input") or {}) == input_data
+                and str(metadata.get("dispatch_mode") or "") == dispatch_mode
+                and str(metadata.get("requested_profile_id") or "") == str(req.video_profile_id or "")
+                and (dispatch_mode != "manual" or str(metadata.get("model") or "") == model_name)
+            )
+            if not same_input:
+                preserve_root = True
+                return _managed_error(ManagedBridgeError("submission_conflict", "同一 client_submission_id 已绑定不同输入"))
+            accepted_managed = True
+            if async_requested:
+                return JSONResponse(status_code=202, content={
+                    "success": True, "async_job": True, "job_id": existing["job_id"],
+                    "record_id": record_id, "submission_id": submission_id,
+                    "dispatch": {
+                        "state": str(existing.get("state") or "queued"),
+                        "profile_id": existing.get("profile_id"),
+                        "queue_deadline_at": existing.get("queue_deadline_at"),
+                    },
+                })
+            if str(existing.get("state") or "") == "succeeded":
+                record = await run_in_threadpool(SandboxRepo().get, record_id)
+                if record is None:
+                    return _managed_error(ManagedBridgeError("publish_failed", "受管视频已完成但 sandbox 记录未提交"))
+                view = _record_view(record)
+                return {
+                    "success": True, "result": view["output"].get("video"),
+                    "video_path": view["output"].get("video_path", ""),
+                    "record_id": record_id, "job_id": existing["job_id"], "warnings": [],
+                }
+            await _wait_managed_job(existing["job_id"], 10800.0 + 600.0)
+            record = await run_in_threadpool(SandboxRepo().get, record_id)
+            if record is None:
+                return _managed_error(ManagedBridgeError("publish_failed", "受管视频已完成但 sandbox 记录未提交"))
+            view = _record_view(record)
+            return {
+                "success": True, "result": view["output"].get("video"),
+                "video_path": view["output"].get("video_path", ""),
+                "record_id": record_id, "job_id": existing["job_id"], "warnings": [],
+            }
         selected_instance = None
         effective_profile = str(req.video_profile_id or "")
-        dispatch_mode = str(req.video_dispatch_mode or "manual").strip().lower()
-        if dispatch_mode not in ("auto", "manual"):
-            return {"success": False, "error": "video_dispatch_mode 必须是 auto 或 manual", "error_code": "invalid_dispatch_mode"}
+        runtime = get_dispatch_runtime()
         if dispatch_mode == "auto":
-            runtime = get_dispatch_runtime()
             if runtime is None:
-                return {"success": False, "error": "视频调度运行时尚未启动", "error_code": "dispatch_not_started"}
+                return _managed_error(ManagedBridgeError("dispatch_not_started", "视频调度运行时尚未启动"))
             try:
                 resolution = runtime.service.resolve_execution_pool(
                     mode=mode,
                     explicit_profile_id=effective_profile or None,
                     parameters={
-                        "duration": duration,
-                        "ratio": req.ratio,
-                        "resolution": req.resolution,
-                        "fps": req.fps,
-                        "short_edge": req.short_edge,
+                        "duration": duration, "ratio": req.ratio, "resolution": req.resolution,
+                        "fps": fps, "short_edge": short_edge,
                     },
                 )
+            except DispatchUnavailable as exc:
+                return _managed_error(ManagedBridgeError(
+                    str(getattr(exc, "error_code", "dispatch_unavailable") or "dispatch_unavailable"),
+                    str(exc),
+                ))
             except Exception as exc:  # noqa: BLE001
-                return {"success": False, "error": str(exc), "error_code": "pool_not_ready"}
+                logger.exception("sandbox auto pool resolution failed")
+                return _managed_error(ManagedBridgeError("dispatch_unavailable", str(exc)))
             if resolution.error:
-                return {
-                    "success": False,
-                    "error": "没有支持当前生成方式的就绪资源池",
-                    "error_code": resolution.error,
-                }
+                reason = (
+                    "输入参数不合法" if resolution.error == "parameter_invalid"
+                    else "没有支持当前生成方式的就绪资源池"
+                )
+                return _managed_error(ManagedBridgeError(
+                    resolution.error, reason,
+                    issues=list(getattr(resolution, "issues", ()) or ()),
+                ))
             effective_profile = str(resolution.contract.profile_id or "")
             pool_runtime = runtime.service.runtime()
             for member in resolution.members:
@@ -460,99 +616,99 @@ async def sandbox_video(
                     model_name = instance.model_id
                     break
             if not selected_instance:
-                return {"success": False, "error": "资源池暂无可用实例", "error_code": "pool_not_ready"}
+                return _managed_error(ManagedBridgeError("pool_not_ready", "资源池暂无可用实例"))
         elif not model_name:
-            return {"success": False, "error": "手动模式必须选择视频模型", "error_code": "model_required"}
+            return _managed_error(ManagedBridgeError("model_required", "手动模式必须选择视频模型"))
 
-        with SANDBOX_LOCK:
-            if task_id in SANDBOX_ACTIVE_TASKS:
-                SANDBOX_ACTIVE_TASKS[task_id]["model"] = model_name
-        managed = None
         try:
-            managed = (
-                resolve_managed_instance(model_name, selected_instance)
-                if selected_instance
-                else resolve_managed_instance(model_name)
-            )
-        except Exception as exc:  # noqa: BLE001 - 草稿/多实例不能绕过调度
-            logger.warning("Sandbox managed model rejected: model=%s %s", model_name, exc)
-            message = str(exc)
-            error_code = str(
-                getattr(exc, "error_code", "managed_instance_invalid")
-                or "managed_instance_invalid"
-            )
-            return {
-                "success": False,
-                "error": message,
-                "error_code": error_code,
-            }
-        if managed is not None:
-            bridged = await run_in_threadpool(
-                managed_video_sync,
-                model=model_name,
-                prompt=req.prompt,
-                save_path=save_path,
-                owner=user.login,
-                session_id=task_id,
-                execution_id=f"sandbox-{task_id}",
-                mode=mode,
-                duration=duration,
-                video_ratio=req.ratio or "16:9",
-                resolution=req.resolution or "720P",
-                fps=req.fps,
-                short_edge=req.short_edge,
-                image_path=image_path or None,
-                reference_video_paths=reference_video_paths or None,
-                audio_reference_url=audio_reference_url,
-                profile_id=effective_profile or None,
-                instance_id=selected_instance,
-            )
-            result = bridged
-        else:
-            result = await run_in_threadpool(
-                client.generate_video,
-                prompt=req.prompt,
-                image_path=image_path or "",
-                save_path=save_path,
-                model=req.model,
-                duration=duration,
-                shot_type="multi",
-                video_ratio=req.ratio or "16:9",
-                resolution=req.resolution or "720P",
-                fps=req.fps,
-                short_edge=req.short_edge,
-                audio_reference_url=audio_reference_url,
-                reference_video_paths=reference_video_paths or None,
-                adjustments=adjustments,
-            )
-        media = [(save_path, "video")] if os.path.isfile(save_path) else []
-        record, mapping = await run_in_threadpool(
-            _commit_record, publisher, tool="video", model=model_name, input_data=input_data,
-            output_data={"video": result, "video_path": save_path if media else ""}, media=media,
+            managed = resolve_managed_instance(model_name, selected_instance) if selected_instance else resolve_managed_instance(model_name)
+        except Exception as exc:  # noqa: BLE001
+            return _managed_error(ManagedBridgeError(
+                str(getattr(exc, "error_code", "managed_instance_invalid") or "managed_instance_invalid"), str(exc),
+            ))
+        if managed is None:
+            if async_requested:
+                return _managed_error(ManagedBridgeError("async_requires_managed", "异步接口仅用于受管视频；非受管模型请使用同步入口"))
+            task_id = _start_active_task("video", model_name, input_data, user.login, task_id=record_id)
+            try:
+                image_path = materialize_media_value(image_input, user) if image_input else ""
+                reference_video_paths = [materialize_media_value(value, user) for value in video_inputs]
+                audio_reference_url = None
+                if audio_input:
+                    _canonical, audio_reference_url, staged = await run_in_threadpool(_audio_reference, audio_input, user, task_id)
+                save_dir = await run_in_threadpool(publisher.ensure_root)
+                save_path = os.path.join(save_dir, "video.mp4")
+                result = await run_in_threadpool(
+                    VideoClient().generate_video,
+                    prompt=req.prompt, image_path=image_path or "", save_path=save_path, model=req.model,
+                    duration=duration, shot_type="multi", video_ratio=req.ratio or "16:9",
+                    resolution=req.resolution or "720P", fps=fps, short_edge=short_edge,
+                    audio_reference_url=audio_reference_url, reference_video_paths=reference_video_paths or None,
+                    adjustments=[],
+                )
+                media = [(save_path, "video")] if os.path.isfile(save_path) else []
+                record, _mapping = await run_in_threadpool(
+                    _commit_record, publisher, tool="video", model=model_name, input_data=input_data,
+                    output_data={"video": result, "video_path": save_path if media else ""}, media=media,
+                )
+                return {
+                    "success": True, "result": record["output"].get("video"),
+                    "video_path": record["output"].get("video_path", ""),
+                    "record_id": record_id, "warnings": [],
+                }
+            finally:
+                _finish_active_task(task_id)
+
+        save_dir = await run_in_threadpool(publisher.ensure_root)
+        save_path = os.path.join(save_dir, "video.mp4")
+        submission = await run_in_threadpool(
+            managed_video_submit,
+            model=model_name, prompt=req.prompt, save_path=save_path, owner=user.login,
+            session_id=record_id, execution_id=record_id, source_kind="sandbox", source_id=record_id,
+            item_id="video", request_key=f"sandbox:{submission_id}", dispatch_mode=dispatch_mode,
+            publish_policy="sandbox_record",
+            canonical_image_path=image_input or None,
+            canonical_reference_video_paths=video_inputs or None,
+            canonical_audio_reference_url=audio_input or None,
+            source_metadata={
+                "model": model_name, "input": input_data, "dispatch_mode": dispatch_mode,
+                "requested_profile_id": str(req.video_profile_id or ""),
+            },
+            mode=mode, duration=duration, video_ratio=req.ratio or "16:9",
+            resolution=req.resolution or "720P", fps=fps, short_edge=short_edge,
+            profile_id=effective_profile or None, instance_id=selected_instance,
         )
-        video_path = record["output"].get("video_path") or ""
-        logger.info("Sandbox video completed: model=%s record_id=%s video=%s", model_name, task_id, video_path)
+        accepted_managed = True
+        if async_requested:
+            job = await run_in_threadpool(runtime.service.get_job, submission["job_id"])
+            return JSONResponse(status_code=202, content={
+                "success": True, "async_job": True, "job_id": submission["job_id"],
+                "record_id": record_id, "submission_id": submission_id,
+                "dispatch": {
+                    "state": str((job or {}).get("state") or "queued"),
+                    "profile_id": submission["profile_id"],
+                    "queue_deadline_at": (job or {}).get("queue_deadline_at"),
+                },
+            })
+        queue_timeout = float(runtime.service.runtime().queue_timeout_seconds) if runtime is not None else 3600.0
+        await _wait_managed_job(submission["job_id"], queue_timeout + 10800.0 + 600.0)
+        record = await run_in_threadpool(SandboxRepo().get, record_id)
+        if record is None:
+            raise ManagedBridgeError("publish_failed", "受管视频已完成但 sandbox 记录未提交")
+        view = _record_view(record)
         return {
-            "success": True,
-            "result": record["output"].get("video"),
-            "video_path": video_path,
-            "record_id": task_id,
-            "warnings": adjustments,
+            "success": True, "result": view["output"].get("video"),
+            "video_path": view["output"].get("video_path", ""),
+            "record_id": record_id, "job_id": submission["job_id"], "warnings": [],
         }
-    except ManagedBridgeError as e:
-        logger.warning(
-            "Sandbox managed video rejected: model=%s code=%s %s",
-            model_name, e.error_code, e.reason,
-        )
-        return {
-            "success": False,
-            "error": e.reason,
-            "error_code": e.error_code,
-        }
-    except Exception as e:
+    except ManagedBridgeError as exc:
+        preserve_root = exc.error_code == "submission_conflict"
+        logger.warning("Sandbox managed video rejected: model=%s code=%s %s", model_name, exc.error_code, exc.reason)
+        return _managed_error(exc)
+    except Exception as exc:
         logger.exception("Sandbox video failed: model=%s", model_name)
-        return {"success": False, "error": str(e)}
+        return JSONResponse(status_code=500, content={"success": False, "error": str(exc)})
     finally:
         _release(staged)
-        await run_in_threadpool(publisher.cleanup_root)
-        _finish_active_task(task_id)
+        if not accepted_managed and not preserve_root:
+            await run_in_threadpool(publisher.cleanup_root)

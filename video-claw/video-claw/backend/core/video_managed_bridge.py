@@ -9,14 +9,20 @@ from config import Config
 from core.identity import owner_key
 from core.video_dispatch_runtime import get_dispatch_runtime
 from core.video_dispatch_service import DispatchUnavailable
+from db.repositories.video_dispatch import DispatchConflict
 from core.video_generation_service import BatchVideoItem, resolve_managed_instance
+from core.video_dispatch_media import canonical_dispatch_media
+from core.video_pool_selection import parse_strict_int
 
 
 class ManagedBridgeError(RuntimeError):
-    def __init__(self, error_code: str, reason: str) -> None:
+    def __init__(
+        self, error_code: str, reason: str, *, issues: Optional[List[Dict[str, str]]] = None
+    ) -> None:
         super().__init__(reason)
         self.error_code = error_code
         self.reason = reason
+        self.issues = [dict(item) for item in (issues or [])]
 
 
 def is_managed_video_model(model: str) -> bool:
@@ -37,7 +43,7 @@ def _profile_for_instance(runtime, instance_id: str, mode: str) -> Optional[str]
     return None
 
 
-def managed_video_sync(
+def managed_video_submit(
     *,
     model: str,
     prompt: str,
@@ -58,10 +64,28 @@ def managed_video_sync(
     audio_reference_url: Optional[str] = None,
     profile_id: Optional[str] = None,
     instance_id: Optional[str] = None,
-    wait_timeout: Optional[float] = None,
     on_job_created: Optional[Callable[[str], None]] = None,
+    source_kind: str = "workflow",
+    source_id: Optional[str] = None,
+    item_id: Optional[str] = None,
+    request_key: Optional[str] = None,
+    dispatch_mode: str = "manual",
+    publish_policy: str = "none",
+    canonical_image_path: Optional[str] = None,
+    canonical_last_image_path: Optional[str] = None,
+    canonical_reference_image_paths: Optional[List[str]] = None,
+    canonical_reference_video_paths: Optional[List[str]] = None,
+    canonical_audio_reference_url: Optional[str] = None,
+    source_metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """同步等待一个受管片段；调用方负责在线程池中执行。"""
+    """受理一个受管片段并立即返回持久作业句柄，不等待模型完成。"""
+    invalid = []
+    for field, value in (("duration", duration), ("fps", fps), ("short_edge", short_edge)):
+        if value not in (None, "") and parse_strict_int(value) is None:
+            invalid.append({"field": field, "code": "parameter_invalid",
+                            "reason": "必须为严格整数，拒绝 bool、浮点及非整数字符串"})
+    if invalid:
+        raise ManagedBridgeError("parameter_invalid", "输入参数不合法", issues=invalid)
     dispatch_runtime = get_dispatch_runtime()
     if dispatch_runtime is None:
         raise ManagedBridgeError(
@@ -116,12 +140,22 @@ def managed_video_sync(
     )
     if resolution_obj.error:
         raise ManagedBridgeError(
-            resolution_obj.error, "所选资源池不可用或与新执行不兼容"
+            resolution_obj.error,
+            "输入参数不合法" if resolution_obj.error == "parameter_invalid" else "所选资源池不可用或与新执行不兼容",
+            issues=list(getattr(resolution_obj, "issues", ()) or ()),
+        )
+
+    trusted_source = str(source_id or session_id)
+
+    def canonical(value):
+        return canonical_dispatch_media(
+            value, owner_login=owner, source_kind=source_kind,
+            source_id=trusted_source, execution_id=execution_id,
         )
 
     os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
     item = BatchVideoItem(
-        item_id=str(uuid.uuid4().hex),
+        item_id=str(item_id or "video"),
         prompt=prompt,
         save_path=save_path,
         image_path=image_path,
@@ -134,6 +168,15 @@ def managed_video_sync(
         fps=fps,
         short_edge=short_edge,
         audio_reference_url=audio_reference_url,
+        canonical_image_path=canonical(canonical_image_path or image_path),
+        canonical_last_image_path=canonical(canonical_last_image_path or last_image_path),
+        canonical_reference_image_paths=[canonical(value) for value in (
+            canonical_reference_image_paths if canonical_reference_image_paths is not None else reference_image_paths or []
+        )] or None,
+        canonical_reference_video_paths=[canonical(value) for value in (
+            canonical_reference_video_paths if canonical_reference_video_paths is not None else reference_video_paths or []
+        )] or None,
+        canonical_audio_reference_url=canonical(canonical_audio_reference_url or audio_reference_url),
     )
     batch_id = f"{execution_id}-{uuid.uuid4().hex[:8]}"
     try:
@@ -143,13 +186,22 @@ def managed_video_sync(
             execution_id=execution_id,
             batch_id=batch_id,
             contract=resolution_obj.contract,
-            members=list(resolution_obj.members),
+            members=[instance_id] if dispatch_mode == "manual" else list(resolution_obj.members),
             items=[item],
             enable_concurrency=False,
             max_concurrency_per_execution=1,
             queue_timeout_seconds=runtime.queue_timeout_seconds,
             max_queued_jobs=runtime.max_queued_jobs,
+            owner_login=owner,
+            source_kind=source_kind,
+            source_id=trusted_source,
+            request_key=request_key or execution_id,
+            dispatch_mode=dispatch_mode,
+            publish_policy=publish_policy,
+            source_metadata=source_metadata,
         )
+    except DispatchConflict as exc:
+        raise ManagedBridgeError("submission_conflict", str(exc)) from exc
     except DispatchUnavailable as exc:
         raise ManagedBridgeError(
             str(getattr(exc, "error_code", "dispatch_unavailable")), str(exc)
@@ -160,6 +212,23 @@ def managed_video_sync(
             on_job_created(job_id)
         except Exception:  # noqa: BLE001 - 观测回调不得影响派发
             pass
+    return {
+        "handle": handle,
+        "job_id": job_id,
+        "profile_id": resolution_obj.contract.profile_id,
+        "execution_id": str(getattr(handle, "execution_id", "") or execution_id),
+        "source_id": str(getattr(handle, "source_id", "") or trusted_source),
+        "save_path": save_path,
+    }
+
+
+def managed_video_sync(**kwargs) -> Dict[str, Any]:
+    """兼容同步调用：内部先异步受理，再订阅持久作业结果。"""
+    wait_timeout = kwargs.pop("wait_timeout", None)
+    cancel_check = kwargs.pop("cancel_check", None)
+    submission = managed_video_submit(**kwargs)
+    dispatch_runtime = get_dispatch_runtime()
+    runtime = dispatch_runtime.service.runtime()
     timeout = wait_timeout
     if timeout is None:
         timeout = (
@@ -167,10 +236,12 @@ def managed_video_sync(
             + float(getattr(Config, "TIMEOUT_VIDEO", 10800) or 10800)
             + 600.0
         )
-    results = dispatch_runtime.generation.wait(
-        handle, timeout=timeout
-    )
-    result = results.get(item.item_id) or {}
+    wait_kwargs = {"timeout": timeout}
+    if cancel_check is not None:
+        wait_kwargs["cancel_check"] = cancel_check
+    results = dispatch_runtime.generation.wait(submission["handle"], **wait_kwargs)
+    item_id = next(iter(submission["handle"].job_ids))
+    result = results.get(item_id) or {}
     if result.get("state") != "succeeded":
         error = result.get("error") or {}
         raise ManagedBridgeError(
@@ -178,15 +249,17 @@ def managed_video_sync(
             str(error.get("reason") or error.get("error") or "受管视频生成失败"),
         )
     return {
-        "save_path": result.get("save_path") or save_path,
-        "job_id": job_id,
-        "profile_id": resolution_obj.contract.profile_id,
-        "execution_id": execution_id,
+        "save_path": result.get("save_path") or submission["save_path"],
+        "job_id": submission["job_id"],
+        "profile_id": submission["profile_id"],
+        "execution_id": submission["execution_id"],
+        "source_id": submission["source_id"],
     }
 
 
 __all__ = [
     "ManagedBridgeError",
     "is_managed_video_model",
+    "managed_video_submit",
     "managed_video_sync",
 ]

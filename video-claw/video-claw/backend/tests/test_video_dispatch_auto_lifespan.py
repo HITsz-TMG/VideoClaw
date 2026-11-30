@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from api.app import app
 from config import settings
+from core.identity import owner_key
 from core.agents.video_agent import VideoDirectorAgent
 from core.video_dispatch_runtime import get_dispatch_runtime
 from core.video_dispatch_service import PollOutcome, SubmitOutcome
@@ -40,7 +42,8 @@ class FakeTransport:
 
 
 def test_auto_uses_lifespan_runtime(tmp_path, monkeypatch):
-    image = tmp_path / "input.png"
+    image = Path(settings.TEMP_DIR) / "users" / owner_key("owner-auto") / uuid.uuid4().hex / "input.png"
+    image.parent.mkdir(parents=True)
     image.write_bytes(b"png")
     data = {
         "video_dispatch": {

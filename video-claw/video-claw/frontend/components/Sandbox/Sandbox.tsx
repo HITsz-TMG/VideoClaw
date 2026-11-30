@@ -5,12 +5,14 @@ import { Sparkles, Image, Video, MessageSquare, Zap, Loader2, Copy, Check, Trash
 import { useSearchParams } from 'next/navigation';
 import { VIDEO_RATIOS, VIDEO_RESOLUTIONS, type ModelOption, type ProviderGroup } from '@/config/models';
 import BrandHeader from '@/components/BrandHeader';
-import { DIRECT_API_BASE, fetchSandboxTasks, uploadMedia } from '@/lib/workflowApi';
+import { DIRECT_API_BASE, fetchSandboxTask, fetchSandboxTasks, uploadMedia, type SandboxTask } from '@/lib/workflowApi';
+import { VideoCancelFence, VideoPollCoordinator } from '@/lib/sandboxVideoPolling.mjs';
+import { resolveSandboxDeepLink } from '@/lib/sandboxDeepLink.mjs';
 import { fetchModelGroupsByType, fetchVideoModelGroupsByAbility } from '@/lib/modelRegistry';
 
 import { apiFetch } from "@/lib/identityGuard";
 import { mediaUrl } from "@/lib/basePath";
-import { fetchVideoProfiles, type VideoProfile } from "@/lib/videoPools";
+import { fetchVideoJob, fetchVideoProfiles, type VideoJobView, type VideoProfile } from "@/lib/videoPools";
 // 辅助函数：将后端媒体路径转换为同源 + 部署前缀的 URL（见 lib/basePath）
 const toMediaUrl = (path: string) => {
   if (!path) return '';
@@ -69,6 +71,15 @@ const tools: Tool[] = [
 ];
 
 // 历史记录类型
+interface ActiveVideoJob {
+  job_id: string;
+  record_id: string;
+  submission_id?: string;
+  state: string;
+  dispatch_phase?: string;
+  error_detail?: unknown;
+}
+
 interface HistoryRecord {
   id: string;
   tool: string;
@@ -542,10 +553,32 @@ export default function SandboxPage() {
   const [result, setResult] = useState<string | null>(null);
   const [currentOutput, setCurrentOutput] = useState<HistoryRecord['output'] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [errorDetail, setErrorDetail] = useState<unknown>(null);
   const [copied, setCopied] = useState(false);
+  const [activeVideoJob, setActiveVideoJob] = useState<ActiveVideoJob | null>(null);
+  const videoSubmissionRef = useRef<{ id: string; fingerprint: string } | null>(null);
+  const activeToolRef = useRef(activeTool);
+  const activeVideoJobRef = useRef<ActiveVideoJob | null>(null);
+  const updateActiveVideoJob = (
+    next: ActiveVideoJob | null | ((current: ActiveVideoJob | null) => ActiveVideoJob | null),
+  ) => {
+    const value = typeof next === 'function' ? next(activeVideoJobRef.current) : next;
+    activeVideoJobRef.current = value;
+    setActiveVideoJob(value);
+  };
+  const cancelFenceRef = useRef<VideoCancelFence | null>(null);
+  const loadedDeepLinkRef = useRef<string | null>(null);
+  const deepLinkToolRef = useRef<ToolType | null>(null);
+  useEffect(() => {
+    activeToolRef.current = activeTool;
+  }, [activeTool]);
 
   // 历史记录状态
   const [history, setHistory] = useState<HistoryRecord[]>([]);
+  const historyRef = useRef<HistoryRecord[]>([]);
+  useEffect(() => {
+    historyRef.current = history;
+  }, [history]);
   const [manageMode, setManageMode] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [selectedRecord, setSelectedRecord] = useState<HistoryRecord | null>(null);
@@ -582,6 +615,7 @@ export default function SandboxPage() {
       const resp = await apiFetch('/api/sandbox/history');
       const data = await readJsonResponse(resp);
       if (data.success) {
+        historyRef.current = data.records;
         setHistory(data.records);
       }
     } catch (e) {
@@ -593,6 +627,20 @@ export default function SandboxPage() {
     // 延后到微任务执行：fetchHistory 传递包含 setState 的函数调用，
     // effect 体内同步调用会触发级联渲染（react-hooks/set-state-in-effect）
     queueMicrotask(() => { fetchHistory(); });
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchSandboxTasks().then(tasks => {
+      if (cancelled) return;
+      const active = tasks.find(task => task.tool === 'video' && task.job_id);
+      if (!active) return;
+      updateActiveVideoJob(current => current || {
+        job_id: active.job_id!, record_id: active.record_id || active.id,
+        state: active.status,
+      });
+    }).catch(() => {});
+    return () => { cancelled = true; };
   }, []);
 
   useEffect(() => {
@@ -642,6 +690,7 @@ export default function SandboxPage() {
 
   const applyRecord = (record: HistoryRecord) => {
     setSelectedRecord(record);
+    activeToolRef.current = record.tool as ToolType;
     setActiveTool(record.tool as ToolType);
     setSelectedModel(record.model);
     setPrompt(record.input.prompt || '');
@@ -659,6 +708,7 @@ export default function SandboxPage() {
     setCurrentOutput(record.output || null);
     setLoading(false);
     setError(null);
+    setErrorDetail(null);
   };
 
   // 检查 URL 参数，自动加载历史记录
@@ -677,43 +727,140 @@ export default function SandboxPage() {
     }
   }, [searchParams, history]);
 
+  const deepLinkTaskId = searchParams.get('task');
   useEffect(() => {
-    const taskId = searchParams.get('task');
-    if (!taskId) return;
+    const taskId = deepLinkTaskId;
+    if (!taskId) {
+      loadedDeepLinkRef.current = null;
+      deepLinkToolRef.current = null;
+      return;
+    }
+    if (loadedDeepLinkRef.current === taskId) return;
     let cancelled = false;
+    let loading = false;
+    let terminalResolved = false;
+    let managedVideo = false;
+    const initialTool = activeToolRef.current;
 
-    const loadTask = async () => {
-      const historyRecord = history.find(r => r.id === taskId);
-      if (historyRecord) {
-        applyRecord(historyRecord);
-        return;
-      }
+    const markLoaded = () => {
+      if (!cancelled) loadedDeepLinkRef.current = taskId;
+    };
 
-      const activeTasks = await fetchSandboxTasks();
-      const activeTask = activeTasks.find(item => item.id === taskId);
-      if (!activeTask || cancelled) return;
-      setActiveTool(activeTask.tool as ToolType);
-      setSelectedModel(activeTask.model);
-      setPrompt(activeTask.input?.prompt || '');
-      setImageUrl(activeTask.input?.reference_image || activeTask.input?.images?.[0] || '');
-      setVideoRatio(String(activeTask.input?.ratio || '16:9'));
-      setVideoResolution(String(activeTask.input?.resolution || '720P'));
-      setVideoDuration(Number(activeTask.input?.duration) || 5);
+    const applyTaskInput = (task: SandboxTask) => {
+      const tool = task.tool as ToolType;
+      deepLinkToolRef.current = tool;
+      activeToolRef.current = tool;
+      setActiveTool(tool);
+      setSelectedModel(task.model);
+      setPrompt(task.input?.prompt || '');
+      setImageUrl(task.input?.reference_image || task.input?.images?.[0] || '');
+      setVideoRatio(String(task.input?.ratio || '16:9'));
+      setVideoResolution(String(task.input?.resolution || '720P'));
+      setVideoDuration(Number(task.input?.duration) || 5);
+      setAudioRefUrl(task.input?.audio_url || '');
+      setVideoRefPaths(task.input?.reference_videos || []);
       setCurrentOutput(null);
       setResult(null);
       setError(null);
-      setLoading(true);
+      setErrorDetail(null);
     };
 
-    loadTask().catch(() => {});
+    const clearVideoTerminal = () => {
+      updateActiveVideoJob(null);
+      setLoading(false);
+      videoSubmissionRef.current = null;
+      sessionStorage.removeItem('vc:sandbox-video-submission');
+      terminalResolved = true;
+      void fetchHistory();
+    };
+
+    const loadTerminalVideo = async (task: SandboxTask) => {
+      if (task.status === 'succeeded') {
+        let applied = false;
+        try {
+          const response = await apiFetch(`/api/sandbox/history/${task.record_id || task.id}`);
+          const detail = await readJsonResponse(response);
+          if (cancelled || activeToolRef.current !== 'video') return false;
+          if (detail.success) {
+            setCurrentOutput(detail.record.output || null);
+            setResult(detail.record.output?.response || null);
+            setError(null);
+            setErrorDetail(null);
+          } else {
+            setError(detail.error || '视频作业已完成，但历史详情加载失败');
+            setErrorDetail(detail.detail || detail.error_detail || null);
+          }
+          applied = true;
+        } catch (exc) {
+          if (!cancelled && activeToolRef.current === 'video') {
+            setError(exc instanceof Error ? exc.message : '视频作业已完成，但历史详情加载失败');
+            setErrorDetail(null);
+            applied = true;
+          }
+        } finally {
+          if (!cancelled && activeToolRef.current === 'video') clearVideoTerminal();
+        }
+        return applied;
+      }
+      if (cancelled) return false;
+      const detail = task.error_detail as { reason?: string; error_code?: string } | undefined;
+      setError(detail?.reason || `视频作业已${task.status === 'cancelled' ? '取消' : '失败'}`);
+      setErrorDetail(task.error_detail || null);
+      clearVideoTerminal();
+      return true;
+    };
+
+    const loadTask = async () => {
+      if (loading || cancelled) return false;
+      loading = true;
+      try {
+        const resolved = await resolveSandboxDeepLink({
+          taskId,
+          fetchTask: fetchSandboxTask,
+          getHistory: () => historyRef.current,
+          fetchTasks: fetchSandboxTasks,
+        });
+        if (cancelled || activeToolRef.current !== initialTool || !resolved) return false;
+        if (resolved.kind === 'record') {
+          applyRecord(resolved.record as HistoryRecord);
+          markLoaded();
+          return true;
+        }
+        const task = resolved.task as SandboxTask;
+        applyTaskInput(task);
+        if (task.tool === 'video') managedVideo = true;
+        if (task.tool === 'video' && ['succeeded', 'failed', 'cancelled'].includes(task.status)) {
+          const applied = await loadTerminalVideo(task);
+          if (applied) markLoaded();
+          return applied;
+        }
+        setLoading(true);
+        if (task.job_id) {
+          updateActiveVideoJob({
+            job_id: task.job_id,
+            record_id: task.record_id || task.id,
+            state: task.status,
+            dispatch_phase: task.dispatch_phase,
+            error_detail: task.error_detail,
+          });
+        }
+        markLoaded();
+        return true;
+      } finally {
+        loading = false;
+      }
+    };
+
+    void loadTask().catch(() => {});
     const timer = window.setInterval(() => {
-      fetchHistory().then(() => loadTask()).catch(() => {});
+      if (terminalResolved || managedVideo || activeToolRef.current !== deepLinkToolRef.current) return;
+      void fetchHistory().then(() => loadTask()).catch(() => {});
     }, 3000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [searchParams, history]);
+  }, [deepLinkTaskId]);
 
   // 删除历史记录
   const deleteRecord = async (id: string) => {
@@ -722,7 +869,9 @@ export default function SandboxPage() {
       const resp = await apiFetch(`/api/sandbox/history/${id}`, { method: 'DELETE' });
       const data = await readJsonResponse(resp);
       if (data.success) {
-        setHistory(history.filter(r => r.id !== id));
+        const nextHistory = history.filter(r => r.id !== id);
+        historyRef.current = nextHistory;
+        setHistory(nextHistory);
         if (selectedRecord?.id === id) {
           setSelectedRecord(null);
           setResult(null);
@@ -738,11 +887,14 @@ export default function SandboxPage() {
 
   // 工具切换时重置模型选择
   const handleToolChange = (tool: ToolType) => {
+    activeToolRef.current = tool;
     setActiveTool(tool);
     setSelectedModel(firstModelId(modelGroups[tool]));
     setResult(null);
     setCurrentOutput(null);
     setError(null);
+    setErrorDetail(null);
+    setLoading(false);
     setImageUrl('');
     setAudioRefUrl('');
     setVideoRefPaths([]);
@@ -773,6 +925,7 @@ export default function SandboxPage() {
 
   // 检查是否可以提交
   const canSubmit = () => {
+    if (activeTool === 'video' && activeVideoJob) return false;
     if (activeTool === 'video' ? (videoDispatchMode === 'manual' && !selectedModel) : !selectedModel) return false;
     if (!prompt.trim() && activeTool !== 't2i') return false;
     if ((activeTool === 'i2i') && !imageUrl) return false;
@@ -786,6 +939,7 @@ export default function SandboxPage() {
     setResult(null);
     setCurrentOutput(null);
     setError(null);
+    setErrorDetail(null);
 
     try {
       let apiUrl = '';
@@ -796,6 +950,23 @@ export default function SandboxPage() {
       if (activeTool === 'video') {
         body.video_dispatch_mode = videoDispatchMode;
         if (videoProfileId) body.video_profile_id = videoProfileId;
+        if (videoDispatchMode === 'auto') {
+          body.async_job = true;
+          const fingerprint = JSON.stringify({
+            prompt, image: imageUrl, audio: audioRefUrl, videos: videoRefPaths,
+            ratio: videoRatio, resolution: videoResolution, duration: videoDuration,
+            profile: videoProfileId, mode: videoDispatchMode,
+          });
+          let stored: { id: string; fingerprint: string } | null = null;
+          try { stored = JSON.parse(sessionStorage.getItem('vc:sandbox-video-submission') || 'null'); } catch { stored = null; }
+          const current = videoSubmissionRef.current || stored;
+          const submissionId = current?.fingerprint === fingerprint
+            ? current.id
+            : (globalThis.crypto?.randomUUID?.() || `sub-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+          videoSubmissionRef.current = { id: submissionId, fingerprint };
+          sessionStorage.setItem('vc:sandbox-video-submission', JSON.stringify(videoSubmissionRef.current));
+          body.client_submission_id = submissionId;
+        }
       }
 
       switch (activeTool) {
@@ -834,6 +1005,17 @@ export default function SandboxPage() {
 
       const data = await readJsonResponse(response);
 
+      if (activeTool === 'video' && response.status === 202 && data.job_id) {
+        updateActiveVideoJob({
+          job_id: data.job_id,
+          record_id: data.record_id,
+          submission_id: data.submission_id,
+          state: data.dispatch?.state || 'queued',
+        });
+        setLoading(false);
+        return;
+      }
+
       if (data.success) {
         if (activeTool === 't2i' || activeTool === 'i2i' || activeTool === 'video') {
           const output = activeTool === 'video'
@@ -848,12 +1030,110 @@ export default function SandboxPage() {
         }
         fetchHistory();
       } else {
-        setError(data.error || '未知错误');
+        setError(data.error || data.detail?.reason || '未知错误');
+        setErrorDetail(data.detail || data.error_detail || null);
       }
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : '请求失败');
+      setErrorDetail(null);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const pollingJobId = activeVideoJob?.job_id;
+  const pollingRecordId = activeVideoJob?.record_id;
+  useEffect(() => {
+    if (!pollingJobId || activeTool !== 'video') return;
+    let cancelled = false;
+    const coordinator = new VideoPollCoordinator();
+    const clearTerminal = () => {
+      updateActiveVideoJob(null);
+      setLoading(false);
+      videoSubmissionRef.current = null;
+      sessionStorage.removeItem('vc:sandbox-video-submission');
+      void fetchHistory();
+    };
+    const poll = async () => {
+      const ticket = coordinator.begin();
+      if (ticket === null) return;
+      try {
+        const job: VideoJobView = await fetchVideoJob(pollingJobId);
+        if (cancelled || !coordinator.isCurrent(ticket)) return;
+        updateActiveVideoJob(current => current ? {
+          ...current, state: job.state, dispatch_phase: job.dispatch_phase,
+          record_id: job.record_id || current.record_id, error_detail: job.error_detail,
+        } : null);
+        if (job.state === 'succeeded') {
+          window.clearInterval(timer);
+          try {
+            const response = await apiFetch(`/api/sandbox/history/${job.record_id || pollingRecordId}`);
+            const detail = await readJsonResponse(response);
+            if (cancelled || !coordinator.isCurrent(ticket)) return;
+            if (detail.success) {
+              setCurrentOutput(detail.record.output || null);
+              setResult(detail.record.output?.response || null);
+              setError(null);
+              setErrorDetail(null);
+            } else {
+              setError(detail.error || '视频作业已完成，但历史详情加载失败');
+              setErrorDetail(detail.detail || detail.error_detail || null);
+            }
+          } catch (exc) {
+            if (!cancelled && coordinator.isCurrent(ticket)) {
+              setError(exc instanceof Error ? exc.message : '视频作业已完成，但历史详情加载失败');
+              setErrorDetail(null);
+            }
+          } finally {
+            if (!cancelled && coordinator.isCurrent(ticket)) clearTerminal();
+          }
+          coordinator.finish(ticket, true);
+          return;
+        }
+        if (job.state === 'failed' || job.state === 'cancelled') {
+          window.clearInterval(timer);
+          const detail = job.error_detail as { reason?: string; error_code?: string } | undefined;
+          setError(detail?.reason || `视频作业已${job.state === 'cancelled' ? '取消' : '失败'}`);
+          setErrorDetail(job.error_detail || null);
+          clearTerminal();
+          coordinator.finish(ticket, true);
+          return;
+        }
+        coordinator.finish(ticket, false);
+      } catch (exc) {
+        if (!cancelled && coordinator.isCurrent(ticket)) {
+          coordinator.finish(ticket, false);
+          console.error('Failed to poll video job:', exc);
+        }
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 2000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [pollingJobId, pollingRecordId, activeTool]);
+
+  const cancelVideoJob = async () => {
+    const jobId = activeVideoJobRef.current?.job_id;
+    if (!jobId) return;
+    if (!cancelFenceRef.current) {
+      cancelFenceRef.current = new VideoCancelFence(() => ({
+        tool: activeToolRef.current,
+        jobId: activeVideoJobRef.current?.job_id || null,
+      }));
+    }
+    const ticket = cancelFenceRef.current.begin(jobId);
+    try {
+      const response = await apiFetch(`/api/video/jobs/${jobId}/cancel`, { method: 'POST' });
+      const data = await readJsonResponse(response);
+      if (!response.ok) throw new Error(data.error || data.detail?.reason || '取消失败');
+      if (!cancelFenceRef.current?.isCurrent(ticket)) return;
+      updateActiveVideoJob(current => current && current.job_id === jobId
+        ? { ...current, state: data.state || 'reconciling' }
+        : current);
+    } catch (e) {
+      if (!cancelFenceRef.current?.isCurrent(ticket)) return;
+      setError(e instanceof Error ? e.message : '取消失败');
+      setErrorDetail(null);
     }
   };
 
@@ -1051,6 +1331,25 @@ export default function SandboxPage() {
                 />
               </div>
 
+              {activeTool === 'video' && activeVideoJob && (
+                <div className="mb-4 rounded-xl border border-indigo-100 bg-indigo-50 p-3 text-xs text-indigo-700">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <p className="font-medium">受管视频作业：{activeVideoJob.state}</p>
+                      <p className="mt-1 break-all text-[10px] text-indigo-500">job {activeVideoJob.job_id} · record {activeVideoJob.record_id}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void cancelVideoJob()}
+                      disabled={activeVideoJob.state === 'cancelled'}
+                      className="rounded-lg bg-white px-3 py-1.5 text-[11px] text-indigo-600 disabled:opacity-50"
+                    >
+                      停止
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* 提交按钮 */}
               <button
                 onClick={handleSubmit}
@@ -1085,7 +1384,12 @@ export default function SandboxPage() {
                   )}
                 </div>
                 {error ? (
-                  <p className="text-red-600 text-sm">{error}</p>
+                  <div className="space-y-2">
+                    <p className="text-red-600 text-sm">{error}</p>
+                    {errorDetail != null && (
+                      <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-white/70 p-2 text-[10px] text-red-500">{JSON.stringify(errorDetail, null, 2)}</pre>
+                    )}
+                  </div>
                 ) : (
                   <SandboxOutput output={currentOutput} />
                 )}

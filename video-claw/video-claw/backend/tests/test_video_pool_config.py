@@ -170,6 +170,27 @@ def test_default_profile_must_exist_and_declare_mode():
         validate_pool_config(data)
 
 
+def test_t2va_contract_is_allowed_without_becoming_workflow_mode():
+    raw = _raw_config()
+    raw["video_dispatch"]["default_profiles"] = {}
+    raw["video_profiles"][0]["contracts"] = {
+        "t2va": {"task": "t2va", "resolutions": ["720P"], "short_edge": 720,
+                 "ratios": ["16:9"], "duration": {"min": 1, "max": 10}, "fps": [24]}
+    }
+    data = normalize_pool_config(raw)
+    validate_pool_config(data)
+    assert "t2va" in data["video_profiles"][0]["contracts"]
+
+    raw["video_dispatch"]["default_profiles"] = {"t2va": "h3-fl2va"}
+    with pytest.raises(VideoPoolConfigError):
+        normalize_pool_config(raw)
+
+    raw["video_dispatch"]["default_profiles"] = {}
+    raw["video_profiles"][0]["contracts"]["t2va"]["task"] = "fl2va"
+    with pytest.raises(VideoPoolConfigError, match="必须为 t2va"):
+        normalize_pool_config(raw)
+
+
 def test_reference_validation_with_registry():
     data = normalize_pool_config(_raw_config())
     models = {"pool-h3-fl2va": {"provider": "pool_sglang_01"}}

@@ -41,5 +41,6 @@ def test_failed_or_deleted_without_drain_never_releases_slot():
     assert may_release_slot(status="failed") is False
     assert may_release_slot(status="deleted") is False
     assert may_release_slot(status="failed", drain_confirmed=True) is True
-    assert may_release_slot(status="deleted", cancel_confirmed=True) is True
+    assert may_release_slot(status="deleted", cancel_confirmed=True) is False
+    assert may_release_slot(status="failed", cancel_confirmed=True) is False
     assert may_release_slot(status="queued") is False

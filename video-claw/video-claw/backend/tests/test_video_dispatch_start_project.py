@@ -6,7 +6,8 @@ from config import settings
 
 
 def _headers() -> dict:
-    return {"X-User-Login-Name": "local"}
+    # 生成配置请求值只对管理员生效；本文件验证 auto/manual 语义，使用管理员身份。
+    return {"X-User-Login-Name": "admin"}
 
 
 def _body(mode: str) -> dict:

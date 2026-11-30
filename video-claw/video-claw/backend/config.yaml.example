@@ -98,6 +98,14 @@ generation:
   video_ratio: '16:9'
   video_resolution: 720P
   video_generation_mode: first_frame
+  # 可选：时长/帧率留空表示跟随分镜或服务端默认
+  video_duration:
+  video_fps:
+  # 可选：auto=按资源池排队；manual=使用下方模型槽位
+  video_dispatch_mode: auto
+  # 可选：默认资源池 ID；留空使用后端推荐
+  video_profile_id: ''
+  enable_concurrency: true
 
 # 原生 H3 提示词改写：默认开启，在「参考图」与「视频」之间注入「提示词改写」阶段
 # （本地 LLM 调用，知识资产内嵌于 prompts/prompt_rewrite/，无外部服务依赖）。

@@ -15,6 +15,10 @@ from api.schemas.pipelines import (
     GenericPipelineRequest,
     StandardPipelineRequest,
 )
+from api.generation_defaults import (
+    apply_pipeline_generation_defaults,
+    validate_pipeline_generation_defaults,
+)
 from config import BASE_DIR
 from core.identity import CurrentUser, get_current_user
 from core.media_refs import canonicalize_media_value
@@ -323,6 +327,12 @@ async def start_standard_pipeline(
         or bool(params.get("generate_videos"))
         or str(params.get("template_media_kind") or "image") == "video"
     )
+    if not user.is_admin:
+        params = apply_pipeline_generation_defaults(params, "standard")
+        try:
+            validate_pipeline_generation_defaults(params, "standard", needs_video=needs_video)
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
     _validate_video_dispatch_params(params, needs_video=needs_video)
     return _start_task(background_tasks, "standard", params, user.login)
 
@@ -334,6 +344,12 @@ async def start_action_transfer_pipeline(
     user: CurrentUser = Depends(get_current_user),
 ):
     params = req.model_dump(exclude_none=True)
+    if not user.is_admin:
+        params = apply_pipeline_generation_defaults(params, "action_transfer")
+        try:
+            validate_pipeline_generation_defaults(params, "action_transfer", needs_video=True)
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
     try:
         _guard_pipeline_media_params(params, user)
     except ValueError as exc:
@@ -349,6 +365,12 @@ async def start_digital_human_pipeline(
     user: CurrentUser = Depends(get_current_user),
 ):
     params = req.model_dump(exclude_none=True)
+    if not user.is_admin:
+        params = apply_pipeline_generation_defaults(params, "digital_human")
+        try:
+            validate_pipeline_generation_defaults(params, "digital_human", needs_video=True)
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
     try:
         _guard_pipeline_media_params(params, user)
     except ValueError as exc:
@@ -365,11 +387,14 @@ async def start_generic_pipeline(
     user: CurrentUser = Depends(get_current_user),
 ):
     normalized = "standard" if pipeline == "quick_create" else pipeline
+    params = req.params
+    if not user.is_admin:
+        params = apply_pipeline_generation_defaults(params, normalized)
     try:
-        _guard_pipeline_media_params(req.params, user)
+        _guard_pipeline_media_params(params, user)
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
-    return _start_task(background_tasks, normalized, req.params, user.login)
+    return _start_task(background_tasks, normalized, params, user.login)
 
 
 @router.get("/api/tasks")

@@ -37,6 +37,7 @@ import { assessPromptRewrite } from '@/lib/promptRewriteQuality';
 import ModelFallbackDialog from './ModelFallbackDialog';
 import HomePage, { type ProjectParams } from './HomePage';
 import { fetchVideoProfiles } from '@/lib/videoPools';
+import { useIdentity } from '@/lib/identityGuard';
 import {
   ScriptStage,
   CharacterStage,
@@ -324,6 +325,7 @@ function staleOfProgress(entry: { stale?: unknown; stale_episodes?: unknown } | 
 export default function WorkflowPanel() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const { isAdmin } = useIdentity();
 
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [activeStage, setActiveStage] = useState<string | null>(null);
@@ -2600,6 +2602,7 @@ export default function WorkflowPanel() {
         <ModelFallbackDialog
           detail={modelFallback.detail}
           stage={modelFallback.stage}
+          canChangeModel={isAdmin}
           onClose={() => setModelFallback(null)}
           onUpload={() => {
             const target = modelFallback.stage;

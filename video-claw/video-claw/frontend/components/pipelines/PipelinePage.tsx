@@ -42,6 +42,7 @@ import {
   type StandardTemplateOption,
 } from '@/lib/workflowApi';
 import { fetchModelGroupsByType, groupModelOptions } from '@/lib/modelRegistry';
+import { apiFetch, useIdentity } from '@/lib/identityGuard';
 import {
   VIDEO_RATIOS,
   VIDEO_RESOLUTIONS,
@@ -691,6 +692,7 @@ function PipelineHistory({
 
 export default function PipelinePage({ pipeline, title, subtitle }: PipelinePageProps) {
   const searchParams = useSearchParams();
+  const { isAdmin } = useIdentity();
   const TitleIcon = PIPELINE_TITLE_ICONS[pipeline];
   const [showSettings, setShowSettings] = useState(false);
   const [running, setRunning] = useState(false);
@@ -787,6 +789,46 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
       .catch(() => {});
     return () => { cancelled = true; };
   }, []);
+
+  // 生成配置默认值来自管理员保存的全局配置；非管理员面板隐藏后仍按此初始化。
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch('/api/config', { cache: 'no-store' })
+      .then(resp => {
+        if (!resp.ok) throw new Error('读取生成配置失败');
+        return resp.json();
+      })
+      .then(data => {
+        if (cancelled) return;
+        const models = (data?.config?.models || {}) as Record<string, string>;
+        const generation = (data?.config?.generation || {}) as Record<string, unknown>;
+        if (models.llm) setLlmModel(models.llm);
+        if (pipeline === 'standard' && models.image_t2i) setImageModel(models.image_t2i);
+        if (pipeline === 'digital_human' && models.image_it2i) setImageModel(models.image_it2i);
+        const videoDefault = pipeline === 'standard'
+          ? (models.video_first_frame || models.video)
+          : (models.video_reference || models.video);
+        if (videoDefault) setVideoModel(videoDefault);
+        if (typeof generation.video_ratio === 'string' && generation.video_ratio) {
+          setRatio(generation.video_ratio);
+        }
+        if (typeof generation.video_resolution === 'string' && generation.video_resolution) {
+          setVideoResolution(generation.video_resolution);
+        }
+        if (generation.video_dispatch_mode === 'manual' || generation.video_dispatch_mode === 'auto') {
+          setVideoDispatchMode(generation.video_dispatch_mode);
+        }
+        if (typeof generation.video_profile_id === 'string') {
+          setVideoProfileId(generation.video_profile_id);
+        }
+        const durationValue = Number(generation.video_duration);
+        if (Number.isFinite(durationValue) && durationValue > 0) {
+          setDuration(durationValue);
+        }
+      })
+      .catch(() => { /* 保持页面现有默认值，后端仍会按全局配置收口 */ });
+    return () => { cancelled = true; };
+  }, [pipeline]);
 
   useEffect(() => {
     if (pipeline !== 'standard') return;
@@ -1304,16 +1346,18 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
             )}
 
             <div className="mt-4 pt-4 border-t border-gray-100 flex flex-wrap items-center gap-2">
-              <button
-                onClick={() => setShowSettings(!showSettings)}
-                className={clsx(
-                  'flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors',
-                  showSettings ? 'bg-blue-50 text-blue-600' : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'
-                )}
-              >
-                <Settings2 className="w-3.5 h-3.5" />
-                生成配置
-              </button>
+              {isAdmin && (
+                <button
+                  onClick={() => setShowSettings(!showSettings)}
+                  className={clsx(
+                    'flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors',
+                    showSettings ? 'bg-blue-50 text-blue-600' : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'
+                  )}
+                >
+                  <Settings2 className="w-3.5 h-3.5" />
+                  生成配置
+                </button>
+              )}
               {pipeline === 'standard' && (
                 <>
                   <label className="flex items-center gap-2 h-9 rounded-lg border border-gray-200 bg-white px-3 text-xs font-medium text-gray-600">
@@ -1365,7 +1409,7 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
               </button>
             </div>
 
-            {showSettings && (
+            {isAdmin && showSettings && (
               <div className="mt-4 p-4 bg-gray-50 rounded-xl space-y-3">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   {(pipeline === 'digital_human' || pipeline === 'standard') && (

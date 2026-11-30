@@ -70,6 +70,17 @@ const GROUPS: Array<{ title: string; description: string; fields: Field[] }> = [
       { path: 'generation.video_resolution', label: 'video_resolution 视频分辨率', type: 'select', options: VIDEO_RESOLUTIONS },
       { path: 'generation.video_duration', label: 'video_duration 默认时长/秒（留空跟随分镜，实际按模型能力夹取）', type: 'text' },
       { path: 'generation.video_fps', label: 'video_fps 帧率（留空使用服务端默认，需模型声明 fps 能力）', type: 'text' },
+      {
+        path: 'generation.video_dispatch_mode',
+        label: 'video_dispatch_mode 视频调度方式',
+        type: 'select',
+        options: [
+          { id: 'auto', label: '自动调度（按资源池排队）' },
+          { id: 'manual', label: '手动指定视频模型' },
+        ],
+      },
+      { path: 'generation.video_profile_id', label: 'video_profile_id 默认资源池 ID（留空使用后端推荐）', type: 'text' },
+      { path: 'generation.enable_concurrency', label: 'enable_concurrency 并发生成', type: 'boolean' },
     ],
   },
   {
@@ -340,15 +351,21 @@ export default function SettingsPage() {
             <Settings className="w-7 h-7 text-blue-500" />
             <h1 className="text-2xl font-bold text-gray-800">设置</h1>
           </div>
-          <p className="text-sm text-gray-500">
-            修改后端配置并保存到 <span className="font-mono">{formatConfigPath(path)}</span>
-          </p>
-          <p className="mt-1 text-xs text-gray-400">
-            API Server / Common 与内置供应商密钥已改为通过 <span className="font-mono">.env</span> 或 config.yaml 配置（参考项目 .env.example）；模型接入请使用下方「自定义供应商 / 自定义模型」。
-          </p>
+          {isAdmin ? (
+            <p className="text-sm text-gray-500">
+              修改后端配置并保存到 <span className="font-mono">{formatConfigPath(path)}</span>
+            </p>
+          ) : (
+            <p className="text-sm text-gray-500">生成配置由管理员统一管理</p>
+          )}
+          {isAdmin && (
+            <p className="mt-1 text-xs text-gray-400">
+              API Server / Common 与内置供应商密钥已改为通过 <span className="font-mono">.env</span> 或 config.yaml 配置（参考项目 .env.example）；模型接入请使用下方「自定义供应商 / 自定义模型」。
+            </p>
+          )}
           {!isAdmin && (
             <p className="mt-2 text-xs text-amber-600">
-              当前账号只读：仅管理员白名单（VC_USERS__ADMIN_LOGINS）可保存配置。
+              当前账号只读：生成配置由管理员统一维护，普通成员无需修改。
             </p>
           )}
         </div>
@@ -357,6 +374,13 @@ export default function SettingsPage() {
           <div className="h-56 rounded-2xl border border-gray-200 bg-white flex items-center justify-center text-sm text-gray-400">
             <Loader2 className="w-4 h-4 mr-2 animate-spin" />
             正在读取配置
+          </div>
+        ) : !isAdmin ? (
+          <div className="rounded-2xl border border-gray-200 bg-white p-8 text-center">
+            <p className="text-sm font-medium text-gray-700">配置由管理员统一管理</p>
+            <p className="mt-2 text-xs text-gray-400">
+              模型、画幅、视频调度等生成配置对普通成员不可见；如需调整请联系管理员。
+            </p>
           </div>
         ) : (
           <div className="space-y-5">
@@ -368,7 +392,14 @@ export default function SettingsPage() {
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   {group.fields.map(field => {
-                    const value = getValue(config, field.path);
+                    const rawValue = getValue(config, field.path);
+                    const value = rawValue !== undefined
+                      ? rawValue
+                      : field.path === 'generation.enable_concurrency'
+                        ? true
+                        : field.path === 'generation.video_dispatch_mode'
+                          ? 'auto'
+                          : rawValue;
                     // 被 .env 覆盖的字段只读展示（保存不会写回覆盖值）
                     const overridden = envOverrides.fields.includes(field.path);
                     return (

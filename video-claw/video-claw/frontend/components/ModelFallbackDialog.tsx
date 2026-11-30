@@ -102,6 +102,7 @@ export default function ModelFallbackDialog({
   onChangeModel,
   onRetry,
   onClose,
+  canChangeModel = true,
 }: {
   detail: ModelUnavailableDetail;
   stage: string;
@@ -109,6 +110,7 @@ export default function ModelFallbackDialog({
   onChangeModel: () => void;
   onRetry: () => void;
   onClose: () => void;
+  canChangeModel?: boolean;
 }) {
   const copy = (detail.error_code ? ERROR_CODE_COPY[detail.error_code] : undefined) ?? STAGE_COPY[stage] ?? DEFAULT_COPY;
   const stageLabel = STAGE_LABELS[stage] || '模型生成';
@@ -145,6 +147,11 @@ export default function ModelFallbackDialog({
           <p>原因：{detail.reason || '模型不可用'}</p>
           <p className="mt-1.5 text-amber-600">{copy.body}</p>
           <p className="mt-1.5 text-amber-600">{copy.hint}</p>
+          {!canChangeModel && (
+            <p className="mt-1.5 text-amber-700">
+              生成配置由管理员统一管理，请联系管理员处理模型配置。
+            </p>
+          )}
         </div>
 
         <div className="mt-4 flex flex-wrap items-center gap-2">
@@ -158,14 +165,16 @@ export default function ModelFallbackDialog({
               上传图片
             </button>
           )}
-          <button
-            type="button"
-            onClick={onChangeModel}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-gray-100 px-4 py-2 text-xs font-medium text-gray-700 hover:bg-gray-200"
-          >
-            <Settings2 className="h-3.5 w-3.5" />
-            更换模型
-          </button>
+          {canChangeModel && (
+            <button
+              type="button"
+              onClick={onChangeModel}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-gray-100 px-4 py-2 text-xs font-medium text-gray-700 hover:bg-gray-200"
+            >
+              <Settings2 className="h-3.5 w-3.5" />
+              更换模型
+            </button>
+          )}
           <button
             type="button"
             onClick={onRetry}

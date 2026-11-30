@@ -15,9 +15,10 @@ import { fetchModelGroupsByType, fetchVideoModelGroupsByAbility, fetchVideoModel
 import ProviderSelect from '@/components/ProviderSelect';
 import ReferenceLimitHint from '@/components/ReferenceLimitHint';
 
-import { apiFetch } from "@/lib/identityGuard";
+import { apiFetch, useIdentity } from "@/lib/identityGuard";
 import { withBasePath } from '@/lib/basePath';
 import { fetchVideoProfiles, type VideoProfile } from '@/lib/videoPools';
+import { saveGlobalGenerationDefaults } from '@/lib/generationDefaults';
 const MODEL_SELECT_CLASS = 'bg-gray-50 border border-gray-200 rounded-lg px-2 py-1.5 text-xs text-gray-700 outline-none w-full';
 
 export type StageStatus = 'pending' | 'running' | 'waiting' | 'completed' | 'error' | 'stopped';
@@ -130,9 +131,11 @@ interface TopBarProps {
 function ModelSelector({
   config,
   onChange,
+  isAdmin,
 }: {
   config: ModelConfig;
   onChange: (config: ModelConfig) => void;
+  isAdmin: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -148,6 +151,9 @@ function ModelSelector({
   const [startEndVideoProviders, setStartEndVideoProviders] = useState<ProviderGroup[]>([]);
   const [referenceVideoProviders, setReferenceVideoProviders] = useState<ProviderGroup[]>([]);
   const [videoPools, setVideoPools] = useState<VideoProfile[]>([]);
+  const [savingGlobal, setSavingGlobal] = useState(false);
+  const [globalMessage, setGlobalMessage] = useState('');
+  const [globalError, setGlobalError] = useState('');
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -331,6 +337,43 @@ function ModelSelector({
       onChange({ ...config, video_reference_model: model, video_model: model });
     } else {
       onChange({ ...config, video_first_frame_model: model, video_model: model });
+    }
+  };
+
+  const saveAsGlobalDefault = async () => {
+    setSavingGlobal(true);
+    setGlobalMessage('');
+    setGlobalError('');
+    try {
+      const result = await saveGlobalGenerationDefaults({
+        models: {
+          llm: config.llm_model,
+          vlm: config.vlm_model,
+          image_t2i: config.image_t2i_model,
+          image_it2i: config.image_it2i_model,
+          video_first_frame: config.video_first_frame_model,
+          video_start_end: config.video_start_end_model,
+          video_reference: config.video_reference_model,
+        },
+        generation: {
+          video_ratio: config.video_ratio,
+          video_resolution: config.video_resolution,
+          video_duration: config.video_duration,
+          video_fps: config.video_fps,
+          video_generation_mode: config.video_generation_mode,
+          video_dispatch_mode: config.video_dispatch_mode || 'auto',
+          video_profile_id: config.video_profile_id || '',
+          enable_concurrency: config.enable_concurrency,
+        },
+      });
+      const blocked = result.blockedFields.length
+        ? `；以下字段由 .env 覆盖，保存后不会生效：${result.blockedFields.join('、')}`
+        : '';
+      setGlobalMessage(`已保存为全体默认，后续新建项目生效${blocked}`);
+    } catch (e: unknown) {
+      setGlobalError((e as Error | null)?.message || '保存全局生成配置失败');
+    } finally {
+      setSavingGlobal(false);
     }
   };
 
@@ -518,6 +561,24 @@ function ModelSelector({
             />
             <span className="text-gray-500">并发生成</span>
           </label>
+          {isAdmin && (
+            <div className="space-y-1.5 border-t border-gray-100 pt-2">
+              <button
+                type="button"
+                onClick={() => void saveAsGlobalDefault()}
+                disabled={savingGlobal}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-blue-500 px-2 py-1.5 text-[10px] font-medium text-white transition-colors hover:bg-blue-600 disabled:cursor-not-allowed disabled:bg-gray-300"
+              >
+                {savingGlobal ? <Loader className="h-3 w-3 animate-spin" /> : null}
+                设为全体默认
+              </button>
+              <p className="text-[9px] text-gray-400">
+                保存后所有成员新建项目生效；当前会话不变。
+              </p>
+              {globalMessage && <p className="text-[9px] text-green-600">{globalMessage}</p>}
+              {globalError && <p className="text-[9px] text-red-500">{globalError}</p>}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -541,6 +602,7 @@ export default function TopBar({
   castReparseActive = false,
 }: TopBarProps) {
   const enabledStages = useEnabledStages();
+  const { isAdmin } = useIdentity();
   const visibleStages = STAGES.filter(s => enabledStages.includes(s.id));
   const getStageIcon = (status: StageStatus, isActive: boolean) => {
     switch (status) {
@@ -627,9 +689,13 @@ export default function TopBar({
 
       {/* 右侧控制区 */}
       <div className="ml-auto flex min-w-0 items-center justify-end gap-2 flex-shrink-0">
-        {/* 模型选择 */}
-        {hasSession && modelConfig && onModelConfigChange && (
-          <ModelSelector config={modelConfig} onChange={onModelConfigChange} />
+        {/* 模型选择（仅管理员可见；普通成员使用管理员统一配置） */}
+        {hasSession && isAdmin && modelConfig && onModelConfigChange && (
+          <ModelSelector
+            config={modelConfig}
+            onChange={onModelConfigChange}
+            isAdmin={isAdmin}
+          />
         )}
 
         {/* 代理模式切换 */}

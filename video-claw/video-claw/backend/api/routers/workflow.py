@@ -6,6 +6,10 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 
 from api.dependencies import workflow_engine
+from api.generation_defaults import (
+    apply_generation_defaults_for_non_admin,
+    strip_generation_fields,
+)
 from api.media_paths import resolve_uploaded_document
 from api.routers.files import merge_uploaded_file_into_idea
 from api.schemas.project import (
@@ -429,7 +433,7 @@ def _require_model_fields(values: dict) -> None:
             status_code=400,
             detail=(
                 f"Missing required model configuration: {', '.join(missing)}"
-                "（默认模型未配置：请在「设置 → Default Models」选择，或在开始生成页重新指定）"
+                "（默认模型未配置：请管理员在「设置 → Default Models」完成配置）"
             ),
         )
 
@@ -583,40 +587,51 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
             final_idea = merge_uploaded_file_into_idea(req.idea, req.file_path, user.owner_key)
         except ValueError as exc:
             raise HTTPException(400, detail=str(exc)) from exc
-    _require_model_fields(req.model_dump())
+    effective_values = req.model_dump()
+    if not user.is_admin:
+        # 非管理员统一使用管理员保存的全局生成配置；请求值只作为被忽略的输入。
+        effective_values = apply_generation_defaults_for_non_admin(effective_values)
+    effective_mode = str(effective_values.get("video_generation_mode") or "first_frame")
+    _require_model_fields(effective_values)
 
     session_id = str(int(time.time() * 1000))
-    dispatch_mode = (req.video_dispatch_mode or "auto").strip().lower()
+    dispatch_mode = str(effective_values.get("video_dispatch_mode") or "auto").strip().lower()
+    if dispatch_mode not in {"auto", "manual"}:
+        dispatch_mode = "auto"
     auto_dispatch = dispatch_mode == "auto"
     meta = {
         "idea": final_idea,
         "user_textbox_input": req.idea,
         "script_source": script_source,
-        "style": req.style or getattr(settings, "STYLE", None) or "realistic",
-        "video_ratio": req.video_ratio or "9:16",
-        "video_resolution": req.video_resolution or "720P",
-        "video_duration": req.video_duration,
-        "video_fps": req.video_fps,
+        "style": effective_values.get("style") or getattr(settings, "STYLE", None) or "realistic",
+        "video_ratio": effective_values.get("video_ratio") or "9:16",
+        "video_resolution": effective_values.get("video_resolution") or "720P",
+        "video_duration": effective_values.get("video_duration"),
+        "video_fps": effective_values.get("video_fps"),
         "video_short_edge": req.video_short_edge,
         "audio_reference_url": req.audio_reference_url,
         "expand_idea": req.expand_idea if req.expand_idea is not None else True,
-        "llm_model": req.llm_model,
-        "vlm_model": req.vlm_model,
-        "image_t2i_model": req.image_t2i_model,
-        "image_it2i_model": req.image_it2i_model,
-        # auto 只保留用户显式值或空，不读 settings 具体模型；manual 才走设置链。
-        "video_first_frame_model": req.video_first_frame_model
-        or req.video_model
+        "llm_model": effective_values.get("llm_model"),
+        "vlm_model": effective_values.get("vlm_model"),
+        "image_t2i_model": effective_values.get("image_t2i_model"),
+        "image_it2i_model": effective_values.get("image_it2i_model"),
+        # auto 不落具体视频模型；manual 才走设置链/全局配置。
+        "video_first_frame_model": effective_values.get("video_first_frame_model")
+        or effective_values.get("video_model")
         or ("" if auto_dispatch else getattr(settings, "VIDEO_FIRST_FRAME_MODEL", "")),
-        "video_start_end_model": req.video_start_end_model
+        "video_start_end_model": effective_values.get("video_start_end_model")
         or ("" if auto_dispatch else getattr(settings, "VIDEO_START_END_MODEL", "")),
-        "video_reference_model": req.video_reference_model
+        "video_reference_model": effective_values.get("video_reference_model")
         or ("" if auto_dispatch else getattr(settings, "VIDEO_REFERENCE_MODEL", "")),
-        "video_generation_mode": req.video_generation_mode or getattr(settings, "VIDEO_GENERATION_MODE", "first_frame"),
+        "video_generation_mode": effective_mode,
         "video_dispatch_mode": dispatch_mode,
-        "video_profile_id": req.video_profile_id,
-        "video_model": req.video_model,
-        "enable_concurrency": req.enable_concurrency if req.enable_concurrency is not None else True,
+        "video_profile_id": effective_values.get("video_profile_id"),
+        "video_model": effective_values.get("video_model"),
+        "enable_concurrency": (
+            effective_values.get("enable_concurrency")
+            if effective_values.get("enable_concurrency") is not None
+            else True
+        ),
         "web_search": req.web_search if req.web_search is not None else False,
         "episodes": req.episodes if req.episodes is not None else 4,
     }
@@ -653,7 +668,7 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
         "params": {
             "idea": final_idea,
             "file_path": req.file_path,
-            "style": req.style,
+            "style": meta["style"],
             "llm_model": meta["llm_model"],
             "vlm_model": meta["vlm_model"],
             "image_t2i_model": meta["image_t2i_model"],
@@ -662,7 +677,12 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
             "video_start_end_model": meta["video_start_end_model"],
             "video_reference_model": meta["video_reference_model"],
             "video_generation_mode": meta["video_generation_mode"],
+            "video_dispatch_mode": meta["video_dispatch_mode"],
+            "video_profile_id": meta["video_profile_id"],
             "video_model": meta["video_model"],
+            "video_duration": meta["video_duration"],
+            "video_fps": meta["video_fps"],
+            "enable_concurrency": meta["enable_concurrency"],
             "episodes": meta["episodes"],
             "video_ratio": meta["video_ratio"],
             "video_resolution": meta["video_resolution"],
@@ -683,6 +703,9 @@ async def execute_stage(
     except Exception:
         body = {}
     body = _canonical_payload(body if isinstance(body, dict) else {}, session_id, user)
+    if not user.is_admin:
+        # 非管理员在阶段执行时不得覆盖创建时的生成配置快照。
+        body = strip_generation_fields(body)
 
     state, input_data = await _engine_call(workflow_engine.prepare_stage_execution, session_id, stage, body)
     _require_model_fields(input_data)
@@ -749,6 +772,8 @@ async def get_artifact(
 async def update_models(
     session_id: str, request: Request, user: CurrentUser = Depends(current_owner_session)
 ):
+    if not user.is_admin:
+        raise HTTPException(403, detail="生成配置由管理员统一管理")
     body = await request.json()
     body = _canonical_payload(body if isinstance(body, dict) else {}, session_id, user)
     if "video_dispatch_mode" in body:
@@ -828,6 +853,9 @@ async def intervene(
     user: CurrentUser = Depends(current_owner_session),
 ):
     modifications = _canonical_payload(req.modifications, session_id, user)
+    if not user.is_admin:
+        # 非管理员干预请求不得携带生成配置；沿用会话 meta 快照。
+        modifications = strip_generation_fields(modifications)
     state, input_data = await _engine_call(
         workflow_engine.prepare_intervention_execution,
         session_id=session_id,

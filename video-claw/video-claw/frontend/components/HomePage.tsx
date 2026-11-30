@@ -17,8 +17,9 @@ import { fetchModelGroupsByType, fetchVideoModelGroupsByAbility } from '@/lib/mo
 import ReferenceLimitHint from '@/components/ReferenceLimitHint';
 import ProviderSelect from './ProviderSelect';
 
-import { apiFetch } from "@/lib/identityGuard";
+import { apiFetch, useIdentity } from "@/lib/identityGuard";
 import { fetchVideoProfiles, type VideoProfilesPayload } from '@/lib/videoPools';
+import { saveGlobalGenerationDefaults } from '@/lib/generationDefaults';
 const HOME_MODEL_SELECT_CLASS = 'bg-white border border-gray-200 rounded-lg px-2.5 py-2 text-gray-700 outline-none';
 
 export interface ProjectParams {
@@ -88,6 +89,7 @@ function stageProgressLabel(statusMap: Record<string, string> | undefined, total
 
 export default function HomePage({ onStartProject, onResumeProject, onDeleteSession, history }: HomePageProps) {
   const enabledStages = useEnabledStages();
+  const { isAdmin } = useIdentity();
   const [idea, setIdea] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const [selectedStyle, setSelectedStyle] = useState('realistic');
@@ -109,6 +111,9 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
   const [selectedFps, setSelectedFps] = useState('');
   const [configLoading, setConfigLoading] = useState(true);
   const [configError, setConfigError] = useState('');
+  const [savingGlobal, setSavingGlobal] = useState(false);
+  const [globalMessage, setGlobalMessage] = useState('');
+  const [globalError, setGlobalError] = useState('');
   const [enableConcurrency, setEnableConcurrency] = useState(true);
   const [episodes, setEpisodes] = useState(4);
   const [showEpisodesPanel, setShowEpisodesPanel] = useState(false);
@@ -215,6 +220,9 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
         setSelectedFirstFrameVideo(firstFrameModel);
         setSelectedStartEndVideo(startEndModel);
         setSelectedReferenceVideo(referenceModel);
+        setDispatchMode(generation.video_dispatch_mode === 'manual' ? 'manual' : 'auto');
+        setSelectedProfileId(String(generation.video_profile_id || ''));
+        setEnableConcurrency(generation.enable_concurrency !== false);
         setSelectedRatio(generation.video_ratio || '16:9');
         setSelectedResolution(generation.video_resolution || '720P');
         setSelectedDuration(generation.video_duration ? String(generation.video_duration) : '');
@@ -291,6 +299,44 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
 
   const handleExampleClick = (text: string) => {
     setIdea(text);
+  };
+
+  const saveAsGlobalDefault = async () => {
+    setSavingGlobal(true);
+    setGlobalMessage('');
+    setGlobalError('');
+    try {
+      const result = await saveGlobalGenerationDefaults({
+        models: {
+          llm: selectedLLM,
+          vlm: selectedVLM,
+          image_t2i: selectedT2I,
+          image_it2i: selectedI2I,
+          video_first_frame: selectedFirstFrameVideo,
+          video_start_end: selectedStartEndVideo,
+          video_reference: selectedReferenceVideo,
+        },
+        generation: {
+          style: selectedStyle,
+          video_ratio: selectedRatio,
+          video_resolution: selectedResolution,
+          video_duration: selectedDuration,
+          video_fps: selectedFps,
+          video_generation_mode: selectedVideoMode,
+          video_dispatch_mode: dispatchMode,
+          video_profile_id: selectedProfileId,
+          enable_concurrency: enableConcurrency,
+        },
+      });
+      const blocked = result.blockedFields.length
+        ? `；以下字段由 .env 覆盖，保存后不会生效：${result.blockedFields.join('、')}`
+        : '';
+      setGlobalMessage(`已保存为全体默认，后续新建项目生效${blocked}`);
+    } catch (e: unknown) {
+      setGlobalError((e as Error | null)?.message || '保存全局生成配置失败');
+    } finally {
+      setSavingGlobal(false);
+    }
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -471,18 +517,20 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                 )}
               </div>
 
-              <button
-                onClick={() => setShowSettings(!showSettings)}
-                className={clsx(
-                  'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors',
-                  showSettings
-                    ? 'bg-blue-50 text-blue-600'
-                    : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'
-                )}
-              >
-                <Settings2 className="w-3.5 h-3.5" />
-                生成配置
-              </button>
+              {isAdmin && (
+                <button
+                  onClick={() => setShowSettings(!showSettings)}
+                  className={clsx(
+                    'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors',
+                    showSettings
+                      ? 'bg-blue-50 text-blue-600'
+                      : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'
+                  )}
+                >
+                  <Settings2 className="w-3.5 h-3.5" />
+                  生成配置
+                </button>
+              )}
             </div>
             <div className="flex items-center gap-2">
               {/* 隐藏的文件输入框 */}
@@ -559,12 +607,14 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
           </div>
           {(configLoading || configError) && (
             <div className={clsx('mt-3 text-xs', configError ? 'text-red-500' : 'text-gray-400')}>
-              {configError || '正在读取 backend/config.yaml 中的默认模型...'}
+              {configError
+                ? (isAdmin ? configError : '管理员尚未完成生成配置，请联系管理员')
+                : (isAdmin ? '正在读取 backend/config.yaml 中的默认模型...' : '正在读取生成配置...')}
             </div>
           )}
 
-          {/* 模型设置折叠面板 */}
-          {showSettings && (
+          {/* 模型设置折叠面板（仅管理员可见） */}
+          {isAdmin && showSettings && (
             <div className="mt-4 p-4 bg-gray-50 rounded-xl space-y-4 text-xs max-h-[60vh] overflow-y-auto overscroll-contain pr-3">
               <div className="grid grid-cols-1 gap-3">
                 <label className="flex flex-col gap-1">
@@ -753,6 +803,23 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                   <span className="text-gray-600">并发生成</span>
                 </label>
                 </div>
+              </div>
+
+              <div className="space-y-2 border-t border-gray-200/70 pt-4">
+                <button
+                  type="button"
+                  onClick={() => void saveAsGlobalDefault()}
+                  disabled={savingGlobal}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-blue-500 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-600 disabled:cursor-not-allowed disabled:bg-gray-300"
+                >
+                  {savingGlobal ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                  设为全体默认
+                </button>
+                <p className="text-[10px] text-gray-400">
+                  保存后所有成员新建的项目使用该配置；当前已存在项目不受影响。
+                </p>
+                {globalMessage && <p className="text-[10px] text-green-600">{globalMessage}</p>}
+                {globalError && <p className="text-[10px] text-red-500">{globalError}</p>}
               </div>
             </div>
           )}

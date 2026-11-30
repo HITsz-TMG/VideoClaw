@@ -26,6 +26,17 @@ MODELS = {
 }
 
 
+def _use_global_test_models(monkeypatch) -> None:
+    """非管理员创建项目改用全局配置；上传校验测试只需固定这些默认模型。"""
+    monkeypatch.setattr(settings, "LLM_MODEL", MODELS["llm_model"])
+    monkeypatch.setattr(settings, "VLM_MODEL", MODELS["vlm_model"])
+    monkeypatch.setattr(settings, "IMAGE_T2I_MODEL", MODELS["image_t2i_model"])
+    monkeypatch.setattr(settings, "IMAGE_IT2I_MODEL", MODELS["image_it2i_model"])
+    monkeypatch.setattr(settings, "VIDEO_FIRST_FRAME_MODEL", MODELS["video_first_frame_model"])
+    monkeypatch.setattr(settings, "VIDEO_GENERATION_MODE", "first_frame")
+    monkeypatch.setattr(settings, "VIDEO_DISPATCH_MODE", "auto")
+
+
 def headers(login: str) -> dict[str, str]:
     return {"X-User-Login-Name": login}
 
@@ -58,7 +69,8 @@ def uploads(tmp_path, monkeypatch):
     shutil.rmtree(root, ignore_errors=True)
 
 
-def test_r01_project_start_rejects_foreign_upload(client, session_dir, uploads):
+def test_r01_project_start_rejects_foreign_upload(client, session_dir, uploads, monkeypatch):
+    _use_global_test_models(monkeypatch)
     foreign = uploads("bob", "bob-script.txt", "bob 的剧本")
     response = client.post(
         "/api/project/start",
@@ -71,7 +83,8 @@ def test_r01_project_start_rejects_foreign_upload(client, session_dir, uploads):
     assert client.get("/api/sessions", headers=headers("alice")).json()["sessions"] == []
 
 
-def test_r01_project_start_accepts_own_upload(client, session_dir, uploads):
+def test_r01_project_start_accepts_own_upload(client, session_dir, uploads, monkeypatch):
+    _use_global_test_models(monkeypatch)
     own = uploads("alice", "alice-script.txt")
     response = client.post(
         "/api/project/start",

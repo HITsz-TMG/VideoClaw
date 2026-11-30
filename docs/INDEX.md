@@ -14,6 +14,7 @@
 | `reference/` | 外部与运维参考 | 模型服务手册、迁移机配置模板、打包迁移 tips |
 | `designs/` | 方案设计 | 面向未实施需求的方案提案与设计取舍；实施前需转 OpenSpec 四工件，定稿快照再入 `decisions/` |
 | `weekly-reports/` | 阶段汇报 | 按模块编排的阶段技术周报与补充周报，汇总提交区间内各模块改动、验证与保留项 |
+| `requirements/` | 投产需求 | 面向投产评审的 20 项需求拆分：范围、功能点、代码落点、非功能要求、验收清单与风险 |
 
 ## 一、reviews/（评审记录）
 
@@ -24,6 +25,7 @@
 | `code-review-3ac13de-to-eaa012a.md` | 第三轮 | `3ac13de..eaa012a` | 2026-10-07 |
 | `code-review-eaa012a-to-9bb51fe.md` | 第四轮 | `eaa012a..9bb51fe`（18 个提交） | 2026-10-12 |
 | `code-review-9bb51fe-to-2f720f8.md` | 第五轮 | `9bb51fe..2f720f8`（23 个提交，即 `452e96d` 及之后） | 2026-10-19 |
+| [code-review-7e1c749-to-d65d0eb.md](reviews/code-review-7e1c749-to-d65d0eb.md) | 第七轮 | `7e1c749^..d65d0eb`（141 个提交，含起始提交） | 2026-11-26；2026-11-28 追加隔离修复/验证状态 |
 | `minor-plan-07b4bdb-to-3ac13de.md` | 配套方案 | Minor 项 M-a~M-f 的处置方案（源自第二轮） | 2026-09-30 |
 
 约定：提交区间报告命名 `code-review-<起始短SHA>-to-<结束短SHA>.md`；区间端点取“上轮报告终点 → 本轮 HEAD”，因此新一轮的第一个提交就是上轮终点的下一个提交，两轮不重叠也不漏审。问题编号（C1/I1–I4/M1–M3 → C-1/I-A/M-a → I-1/M-1 → C-1/I-1/M-1）跨轮沿用同名编号的含义，新一轮新发现用本轮前缀并在头部声明“引用上轮问题时标注‘上轮’”；每份报告头部保留「修复更新」段，并含「上轮未修项核实表」。
@@ -102,6 +104,7 @@
 | [用户空间-R15-nginx-X-Accel-Redirect方案-2026-11-10.md](designs/用户空间-R15-nginx-X-Accel-Redirect方案-2026-11-10.md) | v4 审核修订草案（未实施） | R15 媒体加速：覆盖 `/code/` 与 saved-media；边缘 nginx 处理后端鉴权后的 X-Accel；固定 MinIO upstream + 字节保真 presign query；HEAD 留后端；SSE 泛 location；网络隔离、真实 IP、限流与日志作用域；不承诺自动回退、不做 missing 回调 |
 | [会话状态镜像导出方案-2026-11-04.md](designs/会话状态镜像导出方案-2026-11-04.md) | 设计提案（v2，未实施、未转 OpenSpec；Q1–Q4 已拍板） | 将 DB 中**已提交**的会话元数据与各阶段产物（剧本正文、角色/场景、分镜、改写提示词、选中版本引用、状态图）**以及 Pipeline 任务与沙盒记录**单向镜像为宿主可读的 JSON/Markdown，落 `./data/code/mirror/{sessions,tasks,sandbox}/<owner_key>/<id>/`；含数据来源（`load_committed` / `task_view` / `_record_view` + `FileRepo`，及四处待新增只读查询方法）、M1–M8 不变量（非状态源、失败隔离、与 `result/`、`work/executions`、`_refs` 目录隔离、归属分区、原子写与 symlink 拒绝、fingerprint 去重、不含秘密、幂等 GC）、三档触发选型（已定定时 60s + CLI，不采提交即时）、`VC_MIRROR__*` 配置四处改动、既有机制影响核对表、容器内 T1–T14 验收矩阵与宿主实测取证、~3d 分步工作量、R1–R7 风险与 Q5/Q6 未拍板项；附零改动替代做法与修订记录 |
 | [工作流与Prompts优化计划-2026-10-29.md](designs/工作流与Prompts优化计划-2026-10-29.md) | 待确认的优化提案，未实施 | 承接 [工作流专题审查](reviews/工作流与Prompts审查报告-2026-10-29.md)：局部契约修复 → H3／视频有效输入统一 → 正文语义与模板分型 → 缓存／调用／上下文优化；含问题映射、待确认决策、Docker 验收矩阵和分步确认边界 |
+| [第七轮代码审核修正方案-2026-11-27.md](designs/第七轮代码审核修正方案-2026-11-27.md) | 已批准；R5—R9 边界均已本地修复，当前 25/27、待用户审核，生产/真机未放行 | V01—V19/D01、N1—N4 及后续复审已覆盖跨 boot、冻结契约、原子观测、参数透传、受管 t2va、legacy 收口、sandbox 补偿/history、DELETE/CAS、统一 boot_id/cleanup、needs_review 管理出口、Python 3.9 分块摘要、18 位整数上限、`/api/project/start` 严格 schema、attempt 级对象隔离、abandoning fencing、混合 validation、深链终态 loading、资格检查按实例锁、轮询工具隔离/单飞序号、终态 task 解析、probe/check 代际 fencing 和 review CAS 取消竞争。R9 反向/相关 152 passed、定向 219 passed、全量 1353 passed，前端自动测试与 Browser 取证通过，原始日志见 `tmp_verify/r9_*.log`；007 仅隔离测试库执行，R5 旧数字仍缺原始日志 |
 
 区分：`designs/` 放未定稿、待评审的方案提案；`decisions/` 放已拍板的定稿快照（保留历史原貌）。机制性变更实施前仍需按项目约定在 `openspec/changes/` 补齐 proposal / specs / design / tasks 四工件。
 
@@ -109,4 +112,33 @@
 
 | 文件 | 覆盖区间 | 内容 |
 |---|---|---|
-| [阶段技术周报汇总-2026-09-24至2026-11-19.md](weekly-reports/阶段技术周报汇总-2026-09-24至2026-11-19.md) | `6ba2f19`..`f621741`（2026-09-24 ~ 2026-11-19，199 次提交） | 按模块编排的 14 期专题周报：剧本、分镜、参考图、视频与提示词、平台与工作流、质量保障与成本治理，以及 11/10、11/16 之后的补充周报与视频生成/后期剪辑存量能力梳理；含各期改动点、容器内验证口径与保留项。期号按模块顺序，不对应真实日历周 |
+| [阶段技术周报汇总-2026-09-24至2026-11-27.md](weekly-reports/阶段技术周报汇总-2026-09-24至2026-11-27.md) | `6ba2f19`..`523c4c2`（2026-09-24 ~ 2026-11-27，210 次提交） | 按模块编排的 19 期专题周报：剧本、分镜、参考图、视频与提示词、平台与工作流、质量保障与成本治理，以及 11/10、11/16、11/24 之后的补充周报与视频生成/后期剪辑存量能力梳理；含各期改动点、容器内验证口径与保留项。期号按模块顺序，不对应真实日历周 |
+
+## 九、requirements/（投产需求拆分）
+
+面向投产评审的 20 项需求，按“可独立验收、可独立放行”拆分；每份包含范围、功能点、现有实现落点、非功能要求、验收清单、风险与待办。总表、放行口径、跨需求不变量与全局阻断项见 [requirements/README.md](requirements/README.md)。
+
+| 编号 | 需求 | 优先级 | 文档 |
+|---|---|---|---|
+| R01 | 项目创建与灵感输入 | P0 | [R01](requirements/R01-项目创建与灵感输入.md) |
+| R02 | 剧本上传与导入解析 | P0 | [R02](requirements/R02-剧本上传与导入解析.md) |
+| R03 | 剧本 AI 生成与续写 | P0 | [R03](requirements/R03-剧本AI生成与续写.md) |
+| R04 | 剧本质检、修订与重解析 | P0 | [R04](requirements/R04-剧本质检修订与重解析.md) |
+| R05 | 角色与场景设计 | P0 | [R05](requirements/R05-角色与场景设计.md) |
+| R06 | 分镜设计 | P0 | [R06](requirements/R06-分镜设计.md) |
+| R07 | 参考图生成 | P0 | [R07](requirements/R07-参考图生成.md) |
+| R08 | H3 提示词改写（可选阶段） | P0（启用时） | [R08](requirements/R08-H3提示词改写.md) |
+| R09 | 视频生成 | P0 | [R09](requirements/R09-视频生成.md) |
+| R10 | 视频资源池与受管派发 | P0 | [R10](requirements/R10-视频资源池与受管派发.md) |
+| R11 | 后期剪辑与成片导出 | P0 | [R11](requirements/R11-后期剪辑与成片导出.md) |
+| R12 | 六阶段工作流编排与停点干预 | P0 | [R12](requirements/R12-六阶段工作流编排与停点干预.md) |
+| R13 | 会话持久化与检查点恢复 | P0 | [R13](requirements/R13-会话持久化与检查点恢复.md) |
+| R14 | 用户身份与个人空间 | P0 | [R14](requirements/R14-用户身份与个人空间.md) |
+| R15 | 媒体存储与访问安全 | P0 | [R15](requirements/R15-媒体存储与访问安全.md) |
+| R16 | 模型注册与 Provider 配置 | P0 | [R16](requirements/R16-模型注册与Provider配置.md) |
+| R17 | 一次性 Pipeline 任务 | P1 | [R17](requirements/R17-一次性Pipeline任务.md) |
+| R18 | 临时工作台 Sandbox | P1 | [R18](requirements/R18-临时工作台Sandbox.md) |
+| R19 | 多端接入 | P1 | [R19](requirements/R19-多端接入.md) |
+| R20 | 投产部署、运维与质量保障 | P0 | [R20](requirements/R20-投产部署运维与质量保障.md) |
+
+约定：编号为稳定标识，不随迭代复用；需求状态只写“已实现 / 部分实现 / 未实现”，验收记录按日期追加，不覆盖历史结论。

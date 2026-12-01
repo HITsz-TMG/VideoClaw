@@ -39,20 +39,26 @@ export const STYLES = [
 ];
 
 /* ─── 视频比例 ─── */
+// 适配 Pika-H3-Flex 模型：使用文档声明的 11 种画幅（原生 480p/768p）。
 export const VIDEO_RATIOS = [
-    { id: '16:9', label: '16:9', ratio: '16:9' },
-    { id: '9:16', label: '9:16', ratio: '9:16' },
-    { id: '1:1', label: '1:1', ratio: '1:1' },
-    { id: '4:3', label: '4:3', ratio: '4:3' },
-    { id: '3:4', label: '3:4', ratio: '3:4' },
     { id: '21:9', label: '21:9', ratio: '21:9' },
+    { id: '16:9', label: '16:9', ratio: '16:9' },
+    { id: '3:2', label: '3:2', ratio: '3:2' },
+    { id: '4:3', label: '4:3', ratio: '4:3' },
+    { id: '5:4', label: '5:4', ratio: '5:4' },
+    { id: '1:1', label: '1:1', ratio: '1:1' },
+    { id: '4:5', label: '4:5', ratio: '4:5' },
+    { id: '3:4', label: '3:4', ratio: '3:4' },
+    { id: '2:3', label: '2:3', ratio: '2:3' },
+    { id: '9:16', label: '9:16', ratio: '9:16' },
+    { id: '9:21', label: '9:21', ratio: '9:21' },
 ];
 
 /* ─── 视频分辨率 ─── */
+// 适配 Pika-H3-Flex 模型：严格对照文档，仅保留原生 480P/768P。
 export const VIDEO_RESOLUTIONS = [
+    { id: '480P', label: '480P' },
     { id: '768P', label: '768P（默认短边 768）' },
-    { id: '720P', label: '720P' },
-    { id: '1080P', label: '1080P' },
 ];
 
 /* ─── 视频模型能力（/api/models capabilities 下发；未声明维度按全量选项处理） ─── */

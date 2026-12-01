@@ -642,7 +642,7 @@ async def sandbox_video(
                     VideoClient().generate_video,
                     prompt=req.prompt, image_path=image_path or "", save_path=save_path, model=req.model,
                     duration=duration, shot_type="multi", video_ratio=req.ratio or "16:9",
-                    resolution=req.resolution or "720P", fps=fps, short_edge=short_edge,
+                    resolution=req.resolution or "768P", fps=fps, short_edge=short_edge,
                     audio_reference_url=audio_reference_url, reference_video_paths=reference_video_paths or None,
                     adjustments=[],
                 )
@@ -675,7 +675,7 @@ async def sandbox_video(
                 "requested_profile_id": str(req.video_profile_id or ""),
             },
             mode=mode, duration=duration, video_ratio=req.ratio or "16:9",
-            resolution=req.resolution or "720P", fps=fps, short_edge=short_edge,
+            resolution=req.resolution or "768P", fps=fps, short_edge=short_edge,
             profile_id=effective_profile or None, instance_id=selected_instance,
         )
         accepted_managed = True

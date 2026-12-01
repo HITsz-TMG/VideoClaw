@@ -104,7 +104,7 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
             output_dir=output_dir,
             task_id=task_id,
             image_paths=reference_images,
-            video_ratio=params.get("video_ratio") or "9:16",
+            video_ratio=params.get("video_ratio") or "16:9",
             resolution=params.get("image_resolution") or "1080P",
         )
         reference_images = [generated_image]
@@ -218,7 +218,7 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
             output_path=segment_video_path,
             image_path=tail_frame,
             duration=safe_segment_duration,
-            video_ratio=params.get("video_ratio") or "9:16",
+            video_ratio=params.get("video_ratio") or "16:9",
             reference_image_paths=segment_reference_images,
             reference_audio_path=segment_audio_path,
             audio=True,

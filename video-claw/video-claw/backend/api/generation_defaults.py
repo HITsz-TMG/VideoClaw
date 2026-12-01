@@ -8,7 +8,7 @@ Pipeline 创建任务时按管线语义套用全局默认。
 """
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Iterable
 
 from config import settings
 
@@ -32,6 +32,18 @@ GENERATION_CONFIG_KEYS = frozenset(
         "video_first_frame_model",
         "video_start_end_model",
         "video_reference_model",
+    }
+)
+
+# 普通成员可在开始页修改的生成配置；其余字段（模型、时长、FPS、调度/资源池）
+# 只能使用管理员保存的全局值。
+USER_EDITABLE_GENERATION_KEYS = frozenset(
+    {
+        "style",
+        "video_ratio",
+        "video_resolution",
+        "video_generation_mode",
+        "enable_concurrency",
     }
 )
 
@@ -100,8 +112,8 @@ def resolve_generation_defaults() -> Dict[str, Any]:
         "video_reference_model": str(_attr("VIDEO_REFERENCE_MODEL", "") or ""),
         "video_model": video_model,
         "style": _attr("STYLE", "realistic") or "realistic",
-        "video_ratio": _attr("VIDEO_RATIO", "9:16") or "9:16",
-        "video_resolution": _attr("VIDEO_RESOLUTION", "720P") or "720P",
+        "video_ratio": _attr("VIDEO_RATIO", "16:9") or "16:9",
+        "video_resolution": _attr("VIDEO_RESOLUTION", "768P") or "768P",
         "video_duration": _as_optional_int(_attr("VIDEO_DURATION", None)),
         "video_fps": _as_optional_int(_attr("VIDEO_FPS", None)),
         "video_generation_mode": mode,
@@ -118,10 +130,23 @@ def resolve_generation_defaults() -> Dict[str, Any]:
     return defaults
 
 
-def apply_generation_defaults_for_non_admin(values: Dict[str, Any]) -> Dict[str, Any]:
-    """用全局配置覆盖非管理员请求中的生成字段。"""
+def apply_generation_defaults_for_non_admin(
+    values: Dict[str, Any],
+    *,
+    explicit_fields: Iterable[str] | None = None,
+) -> Dict[str, Any]:
+    """用全局配置覆盖非管理员请求中的生成字段。
+
+    普通成员明确提交的五个可编辑字段保留；未提交时回退管理员默认值。
+    模型、时长、FPS、调度与资源池始终使用全局值。
+    """
     merged = dict(values)
-    merged.update(resolve_generation_defaults())
+    defaults = resolve_generation_defaults()
+    explicit = set(explicit_fields or ())
+    for key, value in defaults.items():
+        if key in USER_EDITABLE_GENERATION_KEYS and key in explicit:
+            continue
+        merged[key] = value
     return merged
 
 
@@ -150,8 +175,10 @@ def apply_pipeline_generation_defaults(params: Dict[str, Any], pipeline: str) ->
         merged["video_dispatch_mode"] = normalize_dispatch_mode(
             merged.get("video_dispatch_mode") or "manual"
         )
-    merged["video_ratio"] = _attr("VIDEO_RATIO", "9:16") or "9:16"
-    merged["video_resolution"] = _attr("VIDEO_RESOLUTION", "720P") or "720P"
+    if not str(merged.get("video_ratio") or "").strip():
+        merged["video_ratio"] = _attr("VIDEO_RATIO", "16:9") or "16:9"
+    if not str(merged.get("video_resolution") or "").strip():
+        merged["video_resolution"] = _attr("VIDEO_RESOLUTION", "768P") or "768P"
     profile_id = str(_attr("VIDEO_PROFILE_ID", "") or "")
     if profile_id:
         merged["video_profile_id"] = profile_id

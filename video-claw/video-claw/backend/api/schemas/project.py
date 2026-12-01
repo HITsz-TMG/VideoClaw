@@ -14,8 +14,8 @@ class ProjectStartRequest(BaseModel):
     # 显式语言（zh/en）；缺省时由会话在首次阶段执行前统一推断并落库
     language: Optional[str] = None
     style: Optional[str] = None
-    video_ratio: Optional[str] = "9:16"
-    video_resolution: Optional[str] = "720P"
+    video_ratio: Optional[str] = "16:9"
+    video_resolution: Optional[str] = "768P"
     video_duration: Optional[int] = None
     video_fps: Optional[int] = None
     video_short_edge: Optional[int] = None

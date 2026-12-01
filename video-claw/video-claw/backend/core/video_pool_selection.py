@@ -161,6 +161,37 @@ def resolve_contract_parameters(
                 normalized[field] = int(spec["min"])
             continue
         allowed = contract.get({"ratio": "ratios", "resolution": "resolutions"}.get(field, field))
+        if field == "short_edge" and isinstance(allowed, Mapping):
+            selected_resolution = str(normalized.get("resolution") or "").strip().upper()
+            allowed_map = {
+                str(key).strip().upper(): int(value) for key, value in allowed.items()
+            }
+            if supplied is not None:
+                number = parse_strict_int(supplied)
+                if number is None:
+                    issues.append({"field": names[-1], "code": "parameter_invalid",
+                                   "reason": f"{field} 必须为严格整数"})
+                    continue
+                if selected_resolution and selected_resolution in allowed_map:
+                    if allowed_map[selected_resolution] != number:
+                        issues.append({
+                            "field": names[-1],
+                            "code": "short_edge_incompatible",
+                            "reason": (
+                                f"short_edge {number} 与 resolution "
+                                f"{selected_resolution} 的映射 {allowed_map[selected_resolution]} 不一致"
+                            ),
+                        })
+                        continue
+                elif number not in allowed_map.values():
+                    issues.append({"field": names[-1], "code": "short_edge_incompatible",
+                                   "reason": f"参数不在池契约 {allowed} 内"})
+                    continue
+                normalized[field] = number
+            elif selected_resolution and selected_resolution in allowed_map:
+                normalized[field] = allowed_map[selected_resolution]
+            # 未选择 resolution 或映射缺项时不注入；适配层会按 ratio+resolution 推导。
+            continue
         allowed_values = allowed if isinstance(allowed, (list, tuple, set)) else ([] if allowed is None else [allowed])
         if supplied is not None:
             comparable = parse_strict_int(supplied) if field in ("fps", "short_edge") else str(supplied)

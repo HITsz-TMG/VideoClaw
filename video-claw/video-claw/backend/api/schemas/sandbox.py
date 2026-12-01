@@ -40,7 +40,7 @@ class SandboxVideoRequest(BaseModel):
     client_submission_id: Optional[str] = None
     image: Optional[str] = None
     ratio: Optional[str] = "16:9"
-    resolution: Optional[str] = "720P"
+    resolution: Optional[str] = "768P"
     duration: Optional[Any] = 5
     fps: Optional[Any] = None
     short_edge: Optional[Any] = None

@@ -5,6 +5,7 @@ from api.dependencies import workflow_engine
 from api.generation_defaults import strip_generation_fields
 from api.routers import pipelines as pipelines_router
 from config import settings
+from models.custom_common import video_size
 
 
 def _headers(login: str) -> dict[str, str]:
@@ -38,21 +39,21 @@ def _set_global_generation(monkeypatch) -> None:
 def _start_body() -> dict:
     return {
         "idea": "生成配置收口测试",
-        "style": "realistic",
-        "video_ratio": "9:16",
-        "video_resolution": "720P",
+        "style": "comic-book",
+        "video_ratio": "3:2",
+        "video_resolution": "480P",
         "llm_model": "user-llm",
         "vlm_model": "user-vlm",
         "image_t2i_model": "user-t2i",
         "image_it2i_model": "user-i2i",
         "video_first_frame_model": "user-first",
-        "video_generation_mode": "first_frame",
+        "video_generation_mode": "start_end_frame",
         "video_dispatch_mode": "manual",
-        "enable_concurrency": True,
+        "enable_concurrency": False,
     }
 
 
-def test_non_admin_start_uses_global_generation_config(client, monkeypatch):
+def test_non_admin_start_keeps_editable_generation_and_uses_global_models(client, monkeypatch):
     _set_global_generation(monkeypatch)
 
     response = client.post("/api/project/start", headers=_headers("alice"), json=_start_body())
@@ -60,18 +61,21 @@ def test_non_admin_start_uses_global_generation_config(client, monkeypatch):
     assert response.status_code == 200, response.text
     state = workflow_engine.get_state(response.json()["session_id"])
     assert state is not None
+    # 普通成员明确提交的五项可编辑设置保留
+    assert state.meta["style"] == "comic-book"
+    assert state.meta["video_ratio"] == "3:2"
+    assert state.meta["video_resolution"] == "480P"
+    assert state.meta["video_generation_mode"] == "start_end_frame"
+    assert state.meta["enable_concurrency"] is False
+    # 模型、时长、FPS、调度、资源池强制使用管理员全局值
     assert state.meta["llm_model"] == "global-llm"
     assert state.meta["vlm_model"] == "global-vlm"
     assert state.meta["image_t2i_model"] == "global-t2i"
     assert state.meta["image_it2i_model"] == "global-i2i"
-    assert state.meta["style"] == "anime"
-    assert state.meta["video_ratio"] == "1:1"
-    assert state.meta["video_resolution"] == "1080P"
     assert state.meta["video_duration"] == 7
     assert state.meta["video_fps"] == 24
     assert state.meta["video_dispatch_mode"] == "auto"
     assert state.meta["video_profile_id"] == "pool-a"
-    assert state.meta["enable_concurrency"] is False
     # auto 不落具体视频模型
     assert not state.meta.get("video_model")
 
@@ -86,7 +90,10 @@ def test_admin_start_keeps_request_generation_config(client, monkeypatch):
     assert state is not None
     assert state.meta["llm_model"] == "user-llm"
     assert state.meta["image_t2i_model"] == "user-t2i"
-    assert state.meta["video_ratio"] == "9:16"
+    assert state.meta["style"] == "comic-book"
+    assert state.meta["video_ratio"] == "3:2"
+    assert state.meta["video_resolution"] == "480P"
+    assert state.meta["video_generation_mode"] == "start_end_frame"
     assert state.meta["video_dispatch_mode"] == "manual"
     assert state.meta["video_first_frame_model"] == "user-first"
 
@@ -171,6 +178,7 @@ def test_non_admin_pipeline_uses_global_generation_config(client, monkeypatch):
             "llm_model": "user-llm",
             "image_model": "user-image",
             "video_ratio": "9:16",
+            "video_resolution": "480P",
             "video_dispatch_mode": "manual",
             "video_mode": "image_concat",
         },
@@ -179,6 +187,17 @@ def test_non_admin_pipeline_uses_global_generation_config(client, monkeypatch):
     assert response.status_code == 200, response.text
     assert captured["llm_model"] == "global-llm"
     assert captured["image_model"] == "global-t2i"
-    assert captured["video_ratio"] == "1:1"
+    # 普通成员可改画幅/分辨率；模型与调度仍使用全局值
+    assert captured["video_ratio"] == "9:16"
+    assert captured["video_resolution"] == "480P"
     assert captured["video_dispatch_mode"] == "auto"
     assert captured["duration"] == 7
+
+
+def test_pika_resolution_buckets_cover_native_resolutions_and_ratios():
+    # 适配 Pika-H3-Flex：480P/768P 与 11 种画幅的尺寸取自打包分辨率桶。
+    assert video_size("16:9", "480P") == "832x480"
+    assert video_size("16:9", "768P") == "1344x768"
+    assert video_size("3:2", "768P") == "1152x768"
+    assert video_size("21:9", "768P") == "1536x672"
+    assert video_size("9:21", "768P") == "672x1536"

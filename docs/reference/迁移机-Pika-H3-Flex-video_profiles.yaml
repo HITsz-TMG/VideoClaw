@@ -1,0 +1,158 @@
+# 迁移机 Pika-H3-Flex 资源池配置（整理版）
+#
+# 适配 Pika-H3-Flex README：
+#   - 原生输出分辨率 480p / 768p
+#   - 11 种画幅：21:9, 16:9, 3:2, 4:3, 5:4, 1:1, 4:5, 3:4, 2:3, 9:16, 9:21
+#   - 请求时长 5–15 秒
+#
+# 资源池契约的 short_edge 已支持两种写法：
+#   - 单个整数（兼容旧配置）
+#   - 按 resolution 映射：480P→480、768P→768
+# 本文件使用映射写法，自动调度会按选中的 resolution 取对应短边。
+#
+# 本文件相对迁移机原配置的改动：
+#   1. revision 1 → 2，便于资源池重载识别。
+#   2. 三个契约的 resolutions 增加 480P。
+#   3. 三个契约的 ratios 补齐 11 种。
+#   4. 三个契约的 duration.min 4 → 5。
+#   5. short_edge 改为按分辨率映射，保证 480P/768P 都使用正确短边。
+
+video_dispatch:
+  default_mode: auto
+  default_profiles: {}
+  queue_timeout_seconds: 3600
+  max_queued_jobs: 1000
+  max_running_jobs: 8
+
+video_profiles:
+- id: pika-h3-flex-pool
+  name: Pika-H3-Flex 池 · SGLang 三实例
+  revision: 2
+  model_family: Pika-H3-Flex
+  artifact_revision: pika-h3-flex-sgalng-dev-1127
+  prompt_contract_revision: pika-h3-flex-sgalng-dev-1127
+  sampling_contract_revision: pika-h3-flex-sgalng-dev-1127
+  instances:
+  - pika-sglang-01
+  - pika-sglang-02
+  - pika-sglang-03
+  contracts:
+    first_frame:
+      task: fl2va
+      resolutions:
+      - 480P
+      - 768P
+      # 单值契约：自动调度下会归一为此值；480P 的严格短边需扩展契约或走手动模型。
+      short_edge:
+        480P: 480
+        768P: 768
+      ratios:
+      - '21:9'
+      - '16:9'
+      - '3:2'
+      - '4:3'
+      - '5:4'
+      - '1:1'
+      - '4:5'
+      - '3:4'
+      - '2:3'
+      - '9:16'
+      - '9:21'
+      duration:
+        min: 5
+        max: 15
+      fps:
+      - 24
+    start_end_frame:
+      task: fl2va
+      resolutions:
+      - 480P
+      - 768P
+      short_edge:
+        480P: 480
+        768P: 768
+      ratios:
+      - '21:9'
+      - '16:9'
+      - '3:2'
+      - '4:3'
+      - '5:4'
+      - '1:1'
+      - '4:5'
+      - '3:4'
+      - '2:3'
+      - '9:16'
+      - '9:21'
+      duration:
+        min: 5
+        max: 15
+      fps:
+      - 24
+    reference:
+      task: ref2va
+      resolutions:
+      - 480P
+      - 768P
+      short_edge:
+        480P: 480
+        768P: 768
+      ratios:
+      - '21:9'
+      - '16:9'
+      - '3:2'
+      - '4:3'
+      - '5:4'
+      - '1:1'
+      - '4:5'
+      - '3:4'
+      - '2:3'
+      - '9:16'
+      - '9:21'
+      duration:
+        min: 5
+        max: 15
+      fps:
+      - 24
+  enabled: true
+  max_concurrency_per_execution: 8
+
+video_instances:
+- instance_id: pika-sglang-01
+  model_id: pika-h3-flex-30050
+  resource_key: pika-h3-flex-sgalng-dev-1127-01
+  access_mode: exclusive
+  enabled: true
+  driver: sglang_async
+  probe:
+    kind: sglang_diffusion
+    jobs_url: http://53.192.56.195:30050/v1/videos
+    metrics_url: http://53.192.56.195:30050/metrics
+    labels:
+      role: monolithic
+      replica: '30050'
+- instance_id: pika-sglang-02
+  model_id: pika-h3-flex-30051
+  resource_key: pika-h3-flex-sgalng-dev-1127-02
+  access_mode: exclusive
+  enabled: true
+  driver: sglang_async
+  probe:
+    kind: sglang_diffusion
+    jobs_url: http://53.192.56.195:30051/v1/videos
+    metrics_url: http://53.192.56.195:30051/metrics
+    labels:
+      role: monolithic
+      replica: '30051'
+- instance_id: pika-sglang-03
+  model_id: pika-h3-flex-30052
+  resource_key: pika-h3-flex-sgalng-dev-1127-03
+  access_mode: exclusive
+  enabled: true
+  driver: sglang_async
+  probe:
+    kind: sglang_diffusion
+    jobs_url: http://53.192.29.2:30052/v1/videos
+    metrics_url: http://53.192.29.2:30052/metrics
+    labels:
+      role: monolithic
+      replica: '30052'

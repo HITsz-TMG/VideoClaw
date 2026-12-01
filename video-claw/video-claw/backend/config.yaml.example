@@ -96,7 +96,7 @@ models:
 generation:
   style: realistic
   video_ratio: '16:9'
-  video_resolution: 720P
+  video_resolution: 768P
   video_generation_mode: reference
   # 可选：时长/帧率留空表示跟随分镜或服务端默认
   video_duration:
@@ -186,7 +186,8 @@ custom_models:
     concurrency: 1
     # MiniMax-H3 两个部署形态均要求 768 短边（sglang target.short_edge=768 / vllm-omni short_edge=768）。
     # 声明 short_edge 后适配层按 768 下发，即使会话仍选 720P 也不会被服务端 400 拒绝；
-    # duration 4-15s、fps 24 与 resolutions（驱动生成配置面板的可选项）同理。
+    # duration 5-15s、fps 24 与 resolutions（驱动生成配置面板的可选项）同理；
+    # 480P/768P 与 11 种画幅适配 Pika-H3-Flex 原生输出。
     #
     # 采样调度参数（可选；不声明则不下发，行为与旧版一致）。取值需按加载的权重对齐手册：
     #   num_inference_steps：标准调度 50；Turbo 4step→5、Turbo 8step→9；FastH3→4
@@ -197,8 +198,9 @@ custom_models:
     # sglang 为 JSON 顶层三字段。也可以在设置页“自定义模型 → 高级能力参数”里填写。
     capabilities:
       short_edge: 768
-      resolutions: ['768P']
-      duration: { min: 4, max: 15 }
+      resolutions: ['480P', '768P']
+      ratios: ['21:9', '16:9', '3:2', '4:3', '5:4', '1:1', '4:5', '3:4', '2:3', '9:16', '9:21']
+      duration: { min: 5, max: 15 }
       fps: [24]
       # num_inference_steps: 50
       # flow_shift: 12
@@ -228,8 +230,9 @@ custom_models:
     concurrency: 1
     capabilities:
       short_edge: 768
-      resolutions: ['768P']
-      duration: { min: 4, max: 15 }
+      resolutions: ['480P', '768P']
+      ratios: ['21:9', '16:9', '3:2', '4:3', '5:4', '1:1', '4:5', '3:4', '2:3', '9:16', '9:21']
+      duration: { min: 5, max: 15 }
       fps: [24]
       # 若该 vllm-omni 实例以 --task-type ref2va 启动，请声明：
       # tasks: ['ref2va']

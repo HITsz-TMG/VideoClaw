@@ -1,6 +1,6 @@
 """视频有效时长的单点解析（Q2）。
 
-优先级：会话覆盖 > 分镜时长 > 默认 8；有效区间取 **H3 协议硬区间 4~15**
+优先级：会话覆盖 > 分镜时长 > 默认 8；有效区间取 **H3 协议硬区间 5~15**
 与所选模型 `capabilities.duration{min,max}` 的**交集**（模型只能收窄，不能放宽）。
 H3 改写与视频生成必须消费同一结果，不得各自夹取。
 
@@ -12,9 +12,9 @@ from __future__ import annotations
 from typing import Any, List, Tuple
 
 DEFAULT_DURATION = 8
-# H3 协议硬区间（vLLM/SGLang cookbook：4–15s），不是 fallback；模型只能在这个区间
+# H3 协议硬区间（Pika-H3-Flex：5–15s），不是 fallback；模型只能在这个区间
 # 内进一步收窄
-H3_DURATION_RANGE = (4, 15)
+H3_DURATION_RANGE = (5, 15)
 
 
 def _positive_int(value: Any) -> int:
@@ -26,7 +26,7 @@ def _positive_int(value: Any) -> int:
 
 
 def duration_range(model: str, contract: Any = None) -> Tuple[int, int]:
-    """H3 4~15 与所选模型声明能力的**交集**。
+    """H3 5~15 与所选模型声明能力的**交集**。
 
     - 模型未声明/名称为空 → 直接用 H3 区间（空名称不进入模糊匹配）；
     - 声明越界则收窄；交集为空 → 报错（不能生成违反 H3 协议的时长）。

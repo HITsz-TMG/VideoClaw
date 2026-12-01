@@ -594,7 +594,7 @@ export default function SandboxPage() {
   const [videoProfileId, setVideoProfileId] = useState('');
   const [videoPools, setVideoPools] = useState<VideoProfile[]>([]);
   const [videoRatio, setVideoRatio] = useState('16:9');
-  const [videoResolution, setVideoResolution] = useState('720P');
+  const [videoResolution, setVideoResolution] = useState('768P');
   const [videoDuration, setVideoDuration] = useState(5);
   // 媒体参考输入：音频参考（URL/上传件路径）与参考视频路径列表
   const [audioRefUrl, setAudioRefUrl] = useState('');
@@ -696,7 +696,7 @@ export default function SandboxPage() {
     setPrompt(record.input.prompt || '');
     setImageUrl(record.input.reference_image || record.input.images?.[0] || '');
     setVideoRatio(record.input.ratio || '16:9');
-    setVideoResolution(record.input.resolution || '720P');
+    setVideoResolution(record.input.resolution || '768P');
     setVideoDuration(Number(record.input.duration) || 5);
     setAudioRefUrl(record.input.audio_url || '');
     setVideoRefPaths(record.input.reference_videos || []);
@@ -755,7 +755,7 @@ export default function SandboxPage() {
       setPrompt(task.input?.prompt || '');
       setImageUrl(task.input?.reference_image || task.input?.images?.[0] || '');
       setVideoRatio(String(task.input?.ratio || '16:9'));
-      setVideoResolution(String(task.input?.resolution || '720P'));
+      setVideoResolution(String(task.input?.resolution || '768P'));
       setVideoDuration(Number(task.input?.duration) || 5);
       setAudioRefUrl(task.input?.audio_url || '');
       setVideoRefPaths(task.input?.reference_videos || []);

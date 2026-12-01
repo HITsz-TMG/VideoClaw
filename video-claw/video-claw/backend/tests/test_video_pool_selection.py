@@ -186,3 +186,42 @@ def test_fallback_is_not_sticky_for_next_execution():
     second = _choose()
     assert second.profile_id == "default-pool"
     assert second.source == "admin_default"
+
+
+def _short_edge_map_contract():
+    return {
+        "task": "fl2va",
+        "ratios": ["16:9", "9:16"],
+        "resolutions": ["480P", "768P"],
+        "short_edge": {"480P": 480, "768P": 768},
+        "fps": [24],
+        "duration": {"min": 5, "max": 15},
+    }
+
+
+def test_short_edge_mapping_follows_selected_resolution():
+    normalized, issues = resolve_contract_parameters(
+        "first_frame",
+        _short_edge_map_contract(),
+        {"ratio": "16:9", "resolution": "480P", "duration": 5},
+    )
+    assert issues == []
+    assert normalized["short_edge"] == 480
+
+    normalized, issues = resolve_contract_parameters(
+        "first_frame",
+        _short_edge_map_contract(),
+        {"ratio": "16:9", "resolution": "768P", "duration": 5},
+    )
+    assert issues == []
+    assert normalized["short_edge"] == 768
+
+
+def test_short_edge_mapping_rejects_explicit_mismatch():
+    normalized, issues = resolve_contract_parameters(
+        "first_frame",
+        _short_edge_map_contract(),
+        {"ratio": "16:9", "resolution": "480P", "short_edge": 768, "duration": 5},
+    )
+    assert "short_edge" not in normalized
+    assert any(item["code"] == "short_edge_incompatible" for item in issues)

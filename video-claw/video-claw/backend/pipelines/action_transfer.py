@@ -39,7 +39,7 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
         output_path=final_video_path,
         image_path=None,
         duration=int(params.get("duration") or 5),
-        video_ratio=params.get("video_ratio") or "9:16",
+        video_ratio=params.get("video_ratio") or "16:9",
         first_clip_path=video_path,
         reference_image_path=image_path,
         negative_prompt=params.get("negative_prompt"),

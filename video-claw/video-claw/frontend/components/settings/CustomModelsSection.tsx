@@ -588,7 +588,7 @@ export function CustomModelsSection({
                   </label>
                   <label className="flex flex-col">
                     <FieldLabel text="duration.min 时长下限" />
-                    <input className={inputClass} type="number" min={1} placeholder="4" value={capValue(entry, 'duration', 'min')} disabled={envOnly} onChange={e => updateCapability(index, 'duration.min', e.target.value)} />
+                    <input className={inputClass} type="number" min={1} placeholder="5" value={capValue(entry, 'duration', 'min')} disabled={envOnly} onChange={e => updateCapability(index, 'duration.min', e.target.value)} />
                   </label>
                   <label className="flex flex-col">
                     <FieldLabel text="duration.max 时长上限" />

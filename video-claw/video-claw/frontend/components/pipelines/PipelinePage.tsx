@@ -729,8 +729,8 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
   const [videoProfileId, setVideoProfileId] = useState('');
   const [videoPools, setVideoPools] = useState<VideoProfile[]>([]);
   const [dispatchPhase, setDispatchPhase] = useState('');
-  const [ratio, setRatio] = useState('9:16');
-  const [videoResolution, setVideoResolution] = useState('720P');
+  const [ratio, setRatio] = useState('16:9');
+  const [videoResolution, setVideoResolution] = useState('768P');
   const [duration, setDuration] = useState(5);
   const [ttsVoice, setTtsVoice] = useState('zh-CN-YunjianNeural');
   const [ttsSpeed, setTtsSpeed] = useState(1);
@@ -1346,18 +1346,16 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
             )}
 
             <div className="mt-4 pt-4 border-t border-gray-100 flex flex-wrap items-center gap-2">
-              {isAdmin && (
-                <button
-                  onClick={() => setShowSettings(!showSettings)}
-                  className={clsx(
-                    'flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors',
-                    showSettings ? 'bg-blue-50 text-blue-600' : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'
-                  )}
-                >
-                  <Settings2 className="w-3.5 h-3.5" />
-                  生成配置
-                </button>
-              )}
+              <button
+                onClick={() => setShowSettings(!showSettings)}
+                className={clsx(
+                  'flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors',
+                  showSettings ? 'bg-blue-50 text-blue-600' : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'
+                )}
+              >
+                <Settings2 className="w-3.5 h-3.5" />
+                生成配置
+              </button>
               {pipeline === 'standard' && (
                 <>
                   <label className="flex items-center gap-2 h-9 rounded-lg border border-gray-200 bg-white px-3 text-xs font-medium text-gray-600">
@@ -1409,16 +1407,16 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
               </button>
             </div>
 
-            {isAdmin && showSettings && (
+            {showSettings && (
               <div className="mt-4 p-4 bg-gray-50 rounded-xl space-y-3">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {(pipeline === 'digital_human' || pipeline === 'standard') && (
+                  {isAdmin && (pipeline === 'digital_human' || pipeline === 'standard') && (
                     <SelectField label="LLM 模型" value={llmModel} onChange={setLlmModel} groups={llmModelGroups} />
                   )}
-                  {pipeline !== 'action_transfer' && (
+                  {isAdmin && pipeline !== 'action_transfer' && (
                     <SelectField label="图片模型" value={imageModel} onChange={setImageModel} groups={imageModelGroups} />
                   )}
-                  {pipeline === 'standard' && (
+                  {isAdmin && pipeline === 'standard' && (
                     <label className="flex flex-col gap-1.5">
                       <span className="text-xs font-medium text-gray-500">视频调度</span>
                       <div className="flex gap-1">
@@ -1427,7 +1425,7 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
                       </div>
                     </label>
                   )}
-                  {pipeline === 'standard' && videoDispatchMode === 'auto' && (
+                  {isAdmin && pipeline === 'standard' && videoDispatchMode === 'auto' && (
                     <label className="flex flex-col gap-1.5">
                       <span className="text-xs font-medium text-gray-500">资源池</span>
                       <select value={videoProfileId} onChange={e => setVideoProfileId(e.target.value)} className="h-10 rounded-lg border border-gray-200 bg-white px-3 text-sm text-gray-700 outline-none">
@@ -1441,7 +1439,7 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
                       )}
                     </label>
                   )}
-                  {(pipeline !== 'standard' || videoDispatchMode === 'manual') && (pipeline !== 'standard' || standardVideoMode === 'dynamic_video' || templateVideoEnabled) && (
+                  {isAdmin && (pipeline !== 'standard' || videoDispatchMode === 'manual') && (pipeline !== 'standard' || standardVideoMode === 'dynamic_video' || templateVideoEnabled) && (
                     <SelectField label="视频模型" value={videoModel} onChange={setVideoModel} groups={videoModelGroups} />
                   )}
                   <label className="flex flex-col gap-1.5">
@@ -1456,16 +1454,21 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
                       {VIDEO_RESOLUTIONS.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
                     </select>
                   </label>
-                  {(pipeline === 'action_transfer' || (pipeline === 'standard' && (standardVideoMode === 'dynamic_video' || templateVideoEnabled))) && (
-                    <NumberField label="视频时长" value={duration} onChange={setDuration} min={1} max={10} />
+                  {isAdmin && (pipeline === 'action_transfer' || (pipeline === 'standard' && (standardVideoMode === 'dynamic_video' || templateVideoEnabled))) && (
+                    <NumberField label="视频时长" value={duration} onChange={setDuration} min={5} max={15} />
                   )}
-                  {pipeline !== 'action_transfer' && (
+                  {isAdmin && pipeline !== 'action_transfer' && (
                     <>
                       <SelectField label="TTS 声音" value={ttsVoice} onChange={setTtsVoice} groups={TTS_VOICE_GROUPS} />
                       <NumberField label="TTS 速度" value={ttsSpeed} onChange={setTtsSpeed} min={0.5} max={2} />
                     </>
                   )}
                 </div>
+                {!isAdmin && (
+                  <p className="text-[10px] text-gray-400">
+                    模型、时长与调度由管理员统一配置；普通成员可调整画幅、分辨率与风格。
+                  </p>
+                )}
                 <label className="flex flex-col gap-1.5">
                   <span className="text-xs font-medium text-gray-500">{pipeline === 'standard' ? '风格控制' : '负向提示词'}</span>
                   <textarea

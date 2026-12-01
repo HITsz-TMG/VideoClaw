@@ -374,7 +374,7 @@ function ModelSelector({
       ? VIDEO_RESOLUTIONS.filter(r => videoCaps.resolutions!.includes(r.id))
       : VIDEO_RESOLUTIONS;
   const fpsOptions = capsLoading ? [] : videoCaps?.fps?.length ? videoCaps.fps : [];
-  const durationMin = capsLoading ? 1 : Math.max(1, Math.min(videoCaps?.duration?.min ?? 2, videoCaps?.duration?.max ?? 15));
+  const durationMin = capsLoading ? 5 : Math.max(5, Math.min(videoCaps?.duration?.min ?? 5, videoCaps?.duration?.max ?? 15));
   const durationMax = capsLoading ? 0 : Math.max(durationMin, Math.min(videoCaps?.duration?.max ?? 15, durationMin + 19));
   const durationOptions: number[] = [];
   for (let v = durationMin; v <= durationMax; v++) durationOptions.push(v);

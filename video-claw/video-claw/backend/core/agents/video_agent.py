@@ -127,7 +127,7 @@ class VideoDirectorAgent(AgentInterface):
                       duration: int = 10, sound: str = "",
                       shot_type: str = "multi",
                       video_ratio: str = "16:9",
-                      video_resolution: str = "720P",
+                      video_resolution: str = "768P",
                       video_generation_mode: str = "first_frame",
                       last_image_path: Optional[str] = None,
                       reference_image_paths: Optional[List[str]] = None,
@@ -677,7 +677,7 @@ class VideoDirectorAgent(AgentInterface):
             video_generation_mode = "first_frame"
         enable_concurrency = bool(input_data.get("enable_concurrency", True))
         video_ratio = input_data.get("video_ratio", "16:9")
-        video_resolution = input_data.get("video_resolution", "720P")
+        video_resolution = input_data.get("video_resolution", "768P")
         video_duration = self._optional_int(input_data.get("video_duration"))
         video_fps = self._optional_int(input_data.get("video_fps"))
         video_short_edge = self._optional_int(input_data.get("video_short_edge"))
@@ -1014,7 +1014,7 @@ class VideoDirectorAgent(AgentInterface):
         concurrency = get_max_concurrency(video_model, enable_concurrency)
         
         video_ratio = input_data.get("video_ratio", "16:9")
-        video_resolution = input_data.get("video_resolution", "720P")
+        video_resolution = input_data.get("video_resolution", "768P")
         video_duration = self._optional_int(input_data.get("video_duration"))
         video_fps = self._optional_int(input_data.get("video_fps"))
         video_short_edge = self._optional_int(input_data.get("video_short_edge"))

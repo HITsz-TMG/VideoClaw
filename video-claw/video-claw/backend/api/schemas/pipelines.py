@@ -16,9 +16,9 @@ class StandardPipelineRequest(BaseModel):
     video_dispatch_mode: Literal["auto", "manual"] = "manual"
     video_profile_id: Optional[str] = None
     video_mode: str = Field("image_concat", description="image_concat or dynamic_video")
-    video_ratio: str = "9:16"
+    video_ratio: str = "16:9"
     image_resolution: str = "1080P"
-    video_resolution: Optional[str] = None
+    video_resolution: Optional[str] = "768P"
     style_control: Optional[str] = None
     generate_audio: bool = True
     generate_videos: bool = False
@@ -43,8 +43,8 @@ class ActionTransferPipelineRequest(BaseModel):
     video_dispatch_mode: Literal["auto", "manual"] = "manual"
     video_profile_id: Optional[str] = None
     duration: int = 5
-    video_ratio: str = "9:16"
-    video_resolution: Optional[str] = None
+    video_ratio: str = "16:9"
+    video_resolution: Optional[str] = "768P"
     resolution: Optional[str] = None
     negative_prompt: Optional[str] = None
     watermark: Optional[bool] = None
@@ -64,8 +64,8 @@ class DigitalHumanPipelineRequest(BaseModel):
     video_dispatch_mode: Literal["auto", "manual"] = "manual"
     video_profile_id: Optional[str] = None
     duration: int = 5
-    video_ratio: str = "9:16"
-    video_resolution: Optional[str] = None
+    video_ratio: str = "16:9"
+    video_resolution: Optional[str] = "768P"
     resolution: Optional[str] = None
     tts_voice: str = "zh-CN-YunjianNeural"
     tts_speed: float = 1.0

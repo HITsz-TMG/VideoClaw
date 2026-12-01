@@ -203,7 +203,7 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
         title = title.strip().splitlines()[0]
 
     style_control = (params.get("style_control") or params.get("negative_prompt") or DEFAULT_STYLE_CONTROL).strip()
-    video_ratio = params.get("video_ratio") or "9:16"
+    video_ratio = params.get("video_ratio") or "16:9"
     image_model = params.get("image_model") or params.get("image_workflow")
     if not image_model:
         raise ValueError("standard pipeline requires image_model")
@@ -231,7 +231,7 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
     video_mode = params.get("video_mode") or "image_concat"
     dynamic_video = video_mode == "dynamic_video" or bool(params.get("generate_videos", False))
     video_model = params.get("video_model")
-    video_resolution = params.get("video_resolution") or params.get("resolution") or "720P"
+    video_resolution = params.get("video_resolution") or params.get("resolution") or "768P"
     video_dispatch_mode = str(params.get("video_dispatch_mode") or "manual").lower()
     if (dynamic_video or template_video_mode) and video_dispatch_mode == "manual" and not video_model:
         raise ValueError("standard pipeline manual video generation requires video_model")

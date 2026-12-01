@@ -109,7 +109,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "generation": {
         "style": "realistic",
         "video_ratio": "16:9",
-        "video_resolution": "720P",
+        "video_resolution": "768P",
         "video_generation_mode": "reference",
     },
     # 角色/场景图与参考图的 VLM 质量评分：默认关闭，避免额外评估与评分驱动重试。

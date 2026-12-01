@@ -53,13 +53,13 @@ def test_invalid_capability_range_fails_loudly(monkeypatch):
 
 
 def test_range_is_intersection_with_h3(monkeypatch):
-    """H3 4~15 是硬区间，模型能力只能收窄，不能放宽。"""
+    """H3 5~15 是硬区间，模型能力只能收窄，不能放宽。"""
     _patch_range(monkeypatch, 2, 10)
-    assert duration_range("wan") == (4, 10)
+    assert duration_range("wan") == (5, 10)
     _patch_range(monkeypatch, 3, 15)
-    assert duration_range("kling") == (4, 15)
+    assert duration_range("kling") == (5, 15)
     _patch_range(monkeypatch, 2, 15)
-    assert duration_range("wan") == (4, 15)
+    assert duration_range("wan") == (5, 15)
 
 
 def test_empty_model_name_uses_h3_range_without_lookup(monkeypatch):
@@ -67,12 +67,12 @@ def test_empty_model_name_uses_h3_range_without_lookup(monkeypatch):
         raise AssertionError("空模型名不应进入配置模糊匹配")
 
     monkeypatch.setattr(config_model, "get_model_config", boom)
-    assert duration_range("") == (4, 15)
+    assert duration_range("") == (5, 15)
 
 
 def test_non_dict_capabilities_falls_back_to_h3_range(monkeypatch):
     monkeypatch.setattr(config_model, "get_model_config", lambda model: {"capabilities": "oops"})
-    assert duration_range("m1") == (4, 15)
+    assert duration_range("m1") == (5, 15)
 
 
 def test_disjoint_capability_range_fails_loudly(monkeypatch):
@@ -81,19 +81,19 @@ def test_disjoint_capability_range_fails_loudly(monkeypatch):
         duration_range("m1")
 
 
-def test_request_below_h3_lower_bound_is_raised_to_four(monkeypatch):
+def test_request_below_h3_lower_bound_is_raised_to_five(monkeypatch):
     _patch_range(monkeypatch, 2, 10)
     value, adjustments = resolve_effective_duration(2, None, model="wan")
-    assert value == 4
-    assert adjustments and "4" in adjustments[0]
+    assert value == 5
+    assert adjustments and "5" in adjustments[0]
 
 
-def test_non_h3_model_below_four_is_raised_with_h3_reason(monkeypatch):
-    """产品口径：H3 4~15 是全流水线前置，非 H3 模型的 2~3s 在本流水线不可用。"""
+def test_non_h3_model_below_five_is_raised_with_h3_reason(monkeypatch):
+    """产品口径：H3 5~15 是全流水线前置，非 H3 模型的 2~4s 在本流水线不可用。"""
     _patch_range(monkeypatch, 2, 15)
     value, adjustments = resolve_effective_duration(2, None, model="wan2.6-i2v-flash")
-    assert value == 4
-    assert adjustments and "H3 4~15" in adjustments[0]
+    assert value == 5
+    assert adjustments and "H3 5~15" in adjustments[0]
     # 区间内不受影响
     assert resolve_effective_duration(12, None, model="wan2.6-i2v-flash") == (12, [])
 
@@ -137,7 +137,7 @@ def test_profile_contract_duration_overrides_model_chain(monkeypatch):
     contract = {"duration": {"min": 4, "max": 6}}
     assert resolve_effective_duration(12, None, model="m1", contract=contract) == (
         6,
-        ["时长 12s（分镜时长）按 H3 4~15s 与模型能力（有效区间 4~6s）夹取为 6s"],
+        ["时长 12s（分镜时长）按 H3 5~15s 与模型能力（有效区间 5~6s）夹取为 6s"],
     )
     segments = PromptRewriteAgent._collect_segments(
         STORYBOARD, model="m1", session_override=12, contract=contract

@@ -736,8 +736,10 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
     effective_mode = req.video_generation_mode or getattr(settings, "VIDEO_GENERATION_MODE", "first_frame") or "first_frame"
     effective_values = {**values, "video_generation_mode": effective_mode}
     if not user.is_admin:
-        # 非管理员统一使用管理员保存的全局生成配置；请求值只作为被忽略的输入。
-        effective_values = apply_generation_defaults_for_non_admin(effective_values)
+        # 普通成员可改五项生成设置；模型/时长/调度等仍强制使用管理员全局值。
+        effective_values = apply_generation_defaults_for_non_admin(
+            effective_values, explicit_fields=req.model_fields_set
+        )
         effective_mode = str(effective_values.get("video_generation_mode") or "first_frame")
 
     from core.video_dispatch_errors import ACTION_EDIT_PARAMETERS, PARAMETER_INVALID, VideoDispatchDetail
@@ -769,8 +771,8 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
         "user_textbox_input": req.idea,
         "script_source": script_source,
         "style": effective_values.get("style") or getattr(settings, "STYLE", None) or "realistic",
-        "video_ratio": effective_values.get("video_ratio") or "9:16",
-        "video_resolution": effective_values.get("video_resolution") or "720P",
+        "video_ratio": effective_values.get("video_ratio") or "16:9",
+        "video_resolution": effective_values.get("video_resolution") or "768P",
         "video_duration": effective_values.get("video_duration"),
         "video_fps": effective_values.get("video_fps"),
         "video_short_edge": req.video_short_edge,

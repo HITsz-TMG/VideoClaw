@@ -110,8 +110,8 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
   const [selectedProfileId, setSelectedProfileId] = useState('');
   const [poolPayload, setPoolPayload] = useState<VideoProfilesPayload | null>(null);
   const [poolError, setPoolError] = useState('');
-  const [selectedRatio, setSelectedRatio] = useState('');
-  const [selectedResolution, setSelectedResolution] = useState('720P');
+  const [selectedRatio, setSelectedRatio] = useState('16:9');
+  const [selectedResolution, setSelectedResolution] = useState('768P');
   const [selectedDuration, setSelectedDuration] = useState('');
   const [selectedFps, setSelectedFps] = useState('');
   const [configLoading, setConfigLoading] = useState(true);
@@ -231,7 +231,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
         setSelectedProfileId(String(generation.video_profile_id || ''));
         setEnableConcurrency(generation.enable_concurrency !== false);
         setSelectedRatio(generation.video_ratio || '16:9');
-        setSelectedResolution(generation.video_resolution || '720P');
+        setSelectedResolution(generation.video_resolution || '768P');
         setSelectedDuration(generation.video_duration ? String(generation.video_duration) : '');
         setSelectedFps(generation.video_fps ? String(generation.video_fps) : '');
       } catch (e: unknown) {
@@ -524,20 +524,18 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                 )}
               </div>
 
-              {isAdmin && (
-                <button
-                  onClick={() => setShowSettings(!showSettings)}
-                  className={clsx(
-                    'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors',
-                    showSettings
-                      ? 'bg-blue-50 text-blue-600'
-                      : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'
-                  )}
-                >
-                  <Settings2 className="w-3.5 h-3.5" />
-                  生成配置
-                </button>
-              )}
+              <button
+                onClick={() => setShowSettings(!showSettings)}
+                className={clsx(
+                  'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors',
+                  showSettings
+                    ? 'bg-blue-50 text-blue-600'
+                    : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'
+                )}
+              >
+                <Settings2 className="w-3.5 h-3.5" />
+                生成配置
+              </button>
             </div>
             <div className="flex items-center gap-2">
               {/* 隐藏的文件输入框 */}
@@ -620,8 +618,8 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
             </div>
           )}
 
-          {/* 模型设置折叠面板（仅管理员可见） */}
-          {isAdmin && showSettings && (
+          {/* 生成配置面板：普通成员仅保留风格/分辨率/画幅/生成方式/并发 */}
+          {showSettings && (
             <div className="mt-4 p-4 bg-gray-50 rounded-xl space-y-4 text-xs max-h-[60vh] overflow-y-auto overscroll-contain pr-3">
               <div className="grid grid-cols-1 gap-3">
                 <label className="flex flex-col gap-1">
@@ -673,12 +671,22 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                                    r.ratio === '1:1' ? '24px' :
                                    r.ratio === '4:3' ? '28px' :
                                    r.ratio === '3:4' ? '20px' :
+                                   r.ratio === '3:2' ? '30px' :
+                                   r.ratio === '2:3' ? '20px' :
+                                   r.ratio === '5:4' ? '28px' :
+                                   r.ratio === '4:5' ? '22px' :
+                                   r.ratio === '9:21' ? '15px' :
                                    '36px',
                             height: r.ratio === '16:9' ? '18px' :
                                    r.ratio === '9:16' ? '32px' :
                                    r.ratio === '1:1' ? '24px' :
                                    r.ratio === '4:3' ? '21px' :
                                    r.ratio === '3:4' ? '28px' :
+                                   r.ratio === '3:2' ? '20px' :
+                                   r.ratio === '2:3' ? '30px' :
+                                   r.ratio === '5:4' ? '22px' :
+                                   r.ratio === '4:5' ? '28px' :
+                                   r.ratio === '9:21' ? '35px' :
                                    '15px',
                           }}
                         />
@@ -689,6 +697,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                 </label>
               </div>
 
+              {isAdmin && (
               <div className="space-y-3 border-t border-gray-200/70 pt-4">
                 <div className="flex items-center justify-between">
                   <span className="text-gray-500 font-semibold">视频调度</span>
@@ -729,13 +738,18 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                   </div>
                 ) : null}
               </div>
+              )}
 
               <div className="space-y-3 border-t border-gray-200/70 pt-4">
                 <div className="flex items-center justify-between">
-                  <span className="text-gray-500 font-semibold">模型配置</span>
-                  <span className="text-[10px] text-gray-400">用于主流程各阶段调用</span>
+                  <span className="text-gray-500 font-semibold">{isAdmin ? '模型配置' : '生成设置'}</span>
+                  <span className="text-[10px] text-gray-400">
+                    {isAdmin ? '用于主流程各阶段调用' : '模型由管理员统一配置'}
+                  </span>
                 </div>
                 <div className="grid grid-cols-2 gap-3">
+                {isAdmin && (
+                  <>
                 <label className="flex flex-col gap-1">
                   <span className="text-gray-500 font-medium">LLM 模型</span>
                   <ProviderSelect
@@ -773,6 +787,8 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                   />
                   <ReferenceLimitHint modelId={selectedI2I} />
                 </label>
+                  </>
+                )}
                 <label className="flex flex-col gap-1 col-span-2">
                   <span className="text-gray-500 font-medium">视频生成方式</span>
                   <select
@@ -798,6 +814,8 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                     <span className="text-[10px] text-amber-600">参考图阶段已禁用，仅支持参考图生视频。</span>
                   )}
                 </label>
+                {isAdmin && (
+                  <>
                 {dispatchMode === 'manual' ? (
                   <label className="flex flex-col gap-1 col-span-2">
                     <span className="text-gray-500 font-medium">{selectedVideoModeLabel}模型</span>
@@ -813,6 +831,8 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                     自动调度无需选择具体视频模型；需要临时指定时切到“手动指定模型”。
                   </p>
                 )}
+                  </>
+                )}
                 <label className="flex items-center gap-2 text-sm cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -822,9 +842,15 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                   />
                   <span className="text-gray-600">并发生成</span>
                 </label>
+                {!isAdmin && (
+                  <p className="col-span-2 text-[10px] text-gray-400">
+                    模型、时长与调度由管理员统一配置；普通成员可调整以上生成设置。
+                  </p>
+                )}
                 </div>
               </div>
 
+              {isAdmin && (
               <div className="space-y-2 border-t border-gray-200/70 pt-4">
                 <button
                   type="button"
@@ -841,6 +867,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                 {globalMessage && <p className="text-[10px] text-green-600">{globalMessage}</p>}
                 {globalError && <p className="text-[10px] text-red-500">{globalError}</p>}
               </div>
+              )}
             </div>
           )}
         </div>

@@ -354,3 +354,27 @@ def test_effective_views_follow_enabled_and_placeholders():
     raw["video_profiles"][0]["enabled"] = False
     data = normalize_pool_config(raw)
     assert effective_pool_view(data)[0]["effective_enabled"] is False
+
+
+def test_contract_short_edge_accepts_resolution_mapping():
+    raw = _raw_config()
+    contract = raw["video_profiles"][0]["contracts"]["first_frame"]
+    contract["resolutions"] = ["480P", "768P"]
+    contract["short_edge"] = {"480P": 480, "768P": 768}
+
+    data = normalize_pool_config(raw)
+
+    assert data["video_profiles"][0]["contracts"]["first_frame"]["short_edge"] == {
+        "480P": 480,
+        "768P": 768,
+    }
+
+
+def test_contract_short_edge_mapping_rejects_undeclared_resolution():
+    raw = _raw_config()
+    contract = raw["video_profiles"][0]["contracts"]["first_frame"]
+    contract["resolutions"] = ["768P"]
+    contract["short_edge"] = {"480P": 480, "768P": 768}
+
+    with pytest.raises(VideoPoolConfigError, match="未声明"):
+        normalize_pool_config(raw)

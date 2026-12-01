@@ -720,14 +720,22 @@ def _normalize_contracts(value: Any, where: str) -> dict[str, dict[str, Any]]:
         high = _parse_int(duration.get("max"), f"{where}.contracts.{mode_key}.duration.max", minimum=1)
         if low > high:
             raise VideoPoolConfigError(f"{where}.contracts.{mode_key}.duration 区间非法")
+        resolutions = _normalize_str_list(
+            contract.get("resolutions"), f"{where}.contracts.{mode_key}.resolutions"
+        )
+        short_edge = _parse_short_edge(
+            contract.get("short_edge"), f"{where}.contracts.{mode_key}.short_edge"
+        )
+        if isinstance(short_edge, dict):
+            unknown = sorted(set(short_edge) - {item.upper() for item in resolutions})
+            if unknown:
+                raise VideoPoolConfigError(
+                    f"{where}.contracts.{mode_key}.short_edge 含未声明的分辨率：{', '.join(unknown)}"
+                )
         result[mode_key] = {
             "task": task,
-            "resolutions": _normalize_str_list(
-                contract.get("resolutions"), f"{where}.contracts.{mode_key}.resolutions"
-            ),
-            "short_edge": _parse_int(
-                contract.get("short_edge"), f"{where}.contracts.{mode_key}.short_edge", minimum=1
-            ),
+            "resolutions": resolutions,
+            "short_edge": short_edge,
             "ratios": _normalize_str_list(
                 contract.get("ratios"), f"{where}.contracts.{mode_key}.ratios"
             ),
@@ -807,6 +815,23 @@ def _parse_int(
     if maximum is not None and parsed > maximum:
         raise VideoPoolConfigError(f"{where} 不能大于 {maximum}")
     return parsed
+
+
+def _parse_short_edge(value: Any, where: str) -> int | dict[str, int]:
+    """short_edge 支持整数（兼容旧契约）或按 resolution 映射的整数表。"""
+    if isinstance(value, dict):
+        if not value:
+            raise VideoPoolConfigError(f"{where} 映射不能为空")
+        result: dict[str, int] = {}
+        for raw_key, raw_value in value.items():
+            key = str(raw_key).strip().upper()
+            if not key:
+                raise VideoPoolConfigError(f"{where} 含空分辨率键")
+            if key in result:
+                raise VideoPoolConfigError(f"{where} 分辨率键重复：{key}")
+            result[key] = _parse_int(raw_value, f"{where}.{key}", minimum=1)
+        return result
+    return _parse_int(value, where, minimum=1)
 
 
 def _parse_bool(value: Any, where: str) -> bool:

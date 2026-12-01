@@ -639,7 +639,7 @@ function ClipRow({
 }
 
 /* ─── 主组件 ─── */
-export default function VideoStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, referenceArtifact, hasPendingItems, hasNextStageStarted, scriptArtifact, flaggedItems, onNavigateStage, artifacts, videoGenerationMode }: StageViewProps) {
+export default function VideoStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, referenceArtifact, hasPendingItems, hasNextStageStarted, scriptArtifact, flaggedItems, onNavigateStage, artifacts, videoGenerationMode, stagesReady = true }: StageViewProps) {
   const artifact = (state.artifact ?? {}) as VideoStageArtifact;
   // 提取剧集标题映射
   const episodeTitleMap = React.useMemo(() => {
@@ -853,6 +853,7 @@ export default function VideoStage({ state, sessionId, onConfirm, onIntervene, o
 
   // 切换编辑模式
   const handleToggleEdit = (clipId: string) => {
+    if (!stagesReady) return;
     setEditingIds(prev => {
       const next = new Set(prev);
       if (next.has(clipId)) {
@@ -875,6 +876,7 @@ export default function VideoStage({ state, sessionId, onConfirm, onIntervene, o
   };
 
   const handleRegenerate = (clipId: string) => {
+    if (!stagesReady) return;
     const clip = clips.find(c => c.id === clipId);
     regenerationStartCounts.current[clipId] = clip?.versions?.length ?? 0;
     setRegeneratingIds(prev => new Set(prev).add(clipId));
@@ -882,11 +884,12 @@ export default function VideoStage({ state, sessionId, onConfirm, onIntervene, o
   };
 
   const handleSelectVersion = async (clipId: string, path: string) => {
+    if (!stagesReady) return;
     const clip = clips.find(c => c.id === clipId);
     const currentSelected = clip ? getSelected(clip) : '';
     const nextSelected = currentSelected === path ? '' : path;
     setSelectedVersions(prev => ({ ...prev, [clipId]: nextSelected }));
-    // 同步更新 artifact 以便确认时能传递正确的选中片段给阶段6
+    // 同步更新 artifact 以便确认时能传递正确的选中片段给后期剪辑阶段
     if (onUpdateArtifact && artifact.clips) {
       const updatedClips = artifact.clips.map((c: ClipItem) =>
         c.id === clipId ? { ...c, selected: nextSelected } : c
@@ -995,8 +998,8 @@ export default function VideoStage({ state, sessionId, onConfirm, onIntervene, o
                               isStageRunning={state.status === 'running'}
                               isRegenerating={regeneratingIds.has(clip.id)}
                               isEditing={editingIds.has(clip.id)}
-                              canEdit={canEdit}
-                              disabled={!hasRef}
+                              canEdit={canEdit && stagesReady}
+                              disabled={!hasRef || !stagesReady}
                               isSaving={savingIds.has(clip.id)}
                               allowMissingGenerate={state.status !== 'pending'}
                             />
@@ -1029,6 +1032,12 @@ export default function VideoStage({ state, sessionId, onConfirm, onIntervene, o
         hasPendingItems={hasPendingItems}
         hasNextStageStarted={hasNextStageStarted}
         isRunning={isRunning}
+        confirmDisabled={!stagesReady}
+        confirmDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
+        executeDisabled={!stagesReady}
+        executeDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
+        regenerateDisabled={!stagesReady}
+        regenerateDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
       />
     </div>
   );

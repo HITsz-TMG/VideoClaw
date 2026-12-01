@@ -11,6 +11,7 @@ import pytest
 from fastapi import HTTPException
 
 from api.routers.workflow import _preflight_stage_models
+from api.dependencies import workflow_engine
 
 MODEL_ID = "h3-test-video"
 VIDEO_FIELD = {
@@ -176,7 +177,20 @@ def _start_session(client) -> str:
         },
     )
     assert response.status_code == 200, response.text
-    return response.json()["session_id"]
+    session_id = response.json()["session_id"]
+
+    def seed(state):
+        state.artifacts["storyboard"] = {
+            "episodes": [{"episode_number": 1, "segments": [{"segment_id": "seg_1"}]}]
+        }
+        state.artifacts["reference_generation"] = {
+            "scenes": [{"id": "seg_1", "selected": "https://example.invalid/seg_1.png", "versions": []}]
+        }
+        state.status["storyboard"] = "completed"
+        state.status["reference_generation"] = "completed"
+
+    workflow_engine._mutate(session_id, seed)
+    return session_id
 
 
 def test_execute_returns_409_and_skips_inference(client, monkeypatch):

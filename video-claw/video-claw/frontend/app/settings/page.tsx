@@ -11,6 +11,7 @@ import {
   type EnvOverrides,
 } from '@/components/settings/CustomModelsSection';
 import VideoPoolSection from '@/components/settings/VideoPoolSection';
+import { resetEnabledStagesCache } from '@/components/TopBar';
 import {
   VIDEO_RATIOS,
   VIDEO_RESOLUTIONS,
@@ -86,13 +87,21 @@ const GROUPS: Array<{ title: string; description: string; fields: Field[] }> = [
   {
     title: '提示词改写',
     description:
-      '主流程「提示词改写」阶段（原生实现：知识资产内嵌，本地 LLM 调用）。默认开启，在参考图与视频生成之间生效；显式 enable=false 时主流程保持基础六阶段，该阶段不出现在流程与导航中。grounding_enable 独立控制 VLM 参考图看图（关闭后退化为纯文本输入，模式不变；未配置可用 VLM 或看图失败时同样条目级降级，阶段完成日志汇总降级数）。',
+      '主流程「提示词改写」阶段（原生实现：知识资产内嵌，本地 LLM 调用）。默认开启，位于参考图与视频生成之间；显式 enable=false 时该阶段不出现在流程与导航中。grounding_enable 独立控制 VLM 参考图看图（关闭后退化为纯文本输入，模式不变；未配置可用 VLM 或看图失败时同样条目级降级，阶段完成日志汇总降级数）。',
     fields: [
       { path: 'h3_rewrite.enable', label: 'enable 启用提示词改写阶段', type: 'boolean' },
       { path: 'h3_rewrite.grounding_enable', label: 'grounding_enable VLM 参考图看图（独立开关）', type: 'boolean' },
       { path: 'h3_rewrite.llm_model', label: 'llm_model 改写用模型（留空回退会话 llm）', type: 'text' },
       { path: 'h3_rewrite.vlm_model', label: 'vlm_model 看图用 VLM 模型（留空回退会话 vlm）', type: 'text' },
       { path: 'h3_rewrite.temperature', label: 'temperature 采样温度（当前未生效，预留）', type: 'text' },
+    ],
+  },
+  {
+    title: '参考图生成',
+    description:
+      '控制主流程「参考图生成」阶段。默认开启；禁用后该阶段不注入流程，仅支持参考图生视频模式（reference），所有非 reference 会话（包括存量会话）会被阻断。禁用是全局操作，请确认影响后保存。',
+    fields: [
+      { path: 'reference_generation.enable', label: 'enable 启用参考图生成阶段', type: 'boolean' },
     ],
   },
 ];
@@ -171,6 +180,7 @@ export default function SettingsPage() {
   const [envOverrides, setEnvOverrides] = useState<EnvOverrides>(EMPTY_ENV_OVERRIDES);
   // 已保存配置基线：用于提示“当前编辑值未保存”（工作流实际使用已保存值）
   const [savedConfig, setSavedConfig] = useState<ConfigTree>({});
+  const [confirmDisableReference, setConfirmDisableReference] = useState(false);
   const { isAdmin } = useIdentity();
 
   useEffect(() => {
@@ -329,7 +339,8 @@ export default function SettingsPage() {
       setEnvOverrides(data.env_overrides || EMPTY_ENV_OVERRIDES);
       setSavedConfig(data.config || {});
       refreshModelSelects();
-      setMessage('配置已保存');
+      resetEnabledStagesCache();
+      setMessage('配置已保存；阶段开关已热更新，请整页刷新页面以清理前端阶段缓存。');
     } catch (e: unknown) {
       setError((e as Error | null)?.message || '保存配置失败');
     } finally {
@@ -416,7 +427,14 @@ export default function SettingsPage() {
                           <select
                             value={String(Boolean(value))}
                             disabled={overridden}
-                            onChange={event => updateField(field, event.target.value === 'true')}
+                            onChange={event => {
+                              const next = event.target.value === 'true';
+                              if (field.path === 'reference_generation.enable' && !next && Boolean(value)) {
+                                setConfirmDisableReference(true);
+                                return;
+                              }
+                              updateField(field, next);
+                            }}
                             className={`h-10 rounded-lg border border-gray-200 px-3 text-sm text-gray-700 outline-none focus:border-blue-300 ${overridden ? 'bg-gray-100 text-gray-400' : 'bg-white'}`}
                           >
                             <option value="true">true</option>
@@ -479,7 +497,33 @@ export default function SettingsPage() {
               </section>
             ))}
 
-            <CustomProvidersSection config={config} savedConfig={savedConfig} setConfig={setConfig} envOverrides={envOverrides} />
+        {confirmDisableReference && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4">
+            <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl">
+              <h3 className="text-sm font-semibold text-gray-800">确认禁用参考图生成阶段？</h3>
+              <p className="mt-2 text-xs leading-relaxed text-gray-500">
+                禁用后，所有非 reference 会话（包括已有完整参考图的存量会话）将被阻断；在途执行不会自动停止。保存后请整页刷新前端。
+              </p>
+              <div className="mt-4 flex justify-end gap-2">
+                <button type="button" className="rounded-lg border border-gray-200 px-3 py-1.5 text-xs text-gray-600" onClick={() => setConfirmDisableReference(false)}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-600"
+                  onClick={() => {
+                    setConfig(current => setValue(current, 'reference_generation.enable', false));
+                    setConfirmDisableReference(false);
+                  }}
+                >
+                  确认禁用
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <CustomProvidersSection config={config} savedConfig={savedConfig} setConfig={setConfig} envOverrides={envOverrides} />
             <CustomModelsSection config={config} savedConfig={savedConfig} setConfig={setConfig} envOverrides={envOverrides} />
             <VideoPoolSection isAdmin={isAdmin} />
 

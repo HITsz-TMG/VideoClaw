@@ -334,11 +334,11 @@ MovieAssistant 是一个 AI 视频生成系统，提供 REST API 供外部调用
 
 ### 10. 获取阶段列表
 
-获取当前启用的阶段列表。`prompt_rewrite`（提示词改写）阶段仅在 `h3_rewrite.enable=true`（config.yaml 或 `.env` 的 `VC_H3_REWRITE__ENABLE`）时出现于 `reference_generation` 与 `video_generation` 之间；默认禁用时返回基础六阶段。
+获取当前启用的阶段列表。`reference_generation`（参考图生成）仅在 `reference_generation.enable=true`（config.yaml 或 `.env` 的 `VC_REFERENCE_GENERATION__ENABLE`）时出现；`prompt_rewrite`（提示词改写）仅在 `h3_rewrite.enable=true`（`VC_H3_REWRITE__ENABLE`）时出现。前端与 Agent 必须按本接口返回的顺序执行，不得假定固定阶段数量或序号。
 
 **接口**: `GET /api/stages`
 
-**响应示例**（启用提示词改写时）:
+**响应示例**（两个可选阶段均启用时）:
 ```json
 {
   "stages": [
@@ -350,7 +350,8 @@ MovieAssistant 是一个 AI 视频生成系统，提供 REST API 供外部调用
     {"id": "video_generation", "name": "视频生成", "order": 6},
     {"id": "post_production", "name": "后期剪辑", "order": 7}
   ],
-  "prompt_rewrite_enabled": true
+  "prompt_rewrite_enabled": true,
+  "reference_generation_enabled": true
 }
 ```
 

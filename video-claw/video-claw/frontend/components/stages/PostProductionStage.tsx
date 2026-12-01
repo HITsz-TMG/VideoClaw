@@ -30,7 +30,7 @@ interface ClipStatItem {
   duration?: number | string;
 }
 
-export default function PostProductionStage({ state, onConfirm, onIntervene, onExecute, onRegenerateStage, isRunning, hasPendingItems, hasNextStageStarted, artifacts, scriptArtifact }: StageViewProps) {
+export default function PostProductionStage({ state, onConfirm, onIntervene, onExecute, onRegenerateStage, isRunning, hasPendingItems, hasNextStageStarted, artifacts, scriptArtifact, stagesReady = true }: StageViewProps) {
   // 提取最终视频列表
   const artifact = state.artifact as PostProductionArtifact | undefined;
   const finalVideos: FinalVideoItem[] = artifact?.final_videos || [];
@@ -138,7 +138,7 @@ export default function PostProductionStage({ state, onConfirm, onIntervene, onE
                   <div className="flex items-center justify-between gap-3">
                     <button
                       onClick={() => onIntervene({ regenerate_episodes: [epNum] })}
-                      disabled={isRunning}
+                      disabled={isRunning || !stagesReady}
                       className="flex items-center gap-2 px-4 py-2 bg-cyan-50 border border-cyan-200 text-cyan-700 rounded-lg text-xs font-medium hover:bg-cyan-100 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
@@ -181,6 +181,12 @@ export default function PostProductionStage({ state, onConfirm, onIntervene, onE
         hasPendingItems={hasPendingItems}
         hasNextStageStarted={hasNextStageStarted}
         isRunning={isRunning}
+        confirmDisabled={!stagesReady}
+        confirmDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
+        executeDisabled={!stagesReady}
+        executeDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
+        regenerateDisabled={!stagesReady}
+        regenerateDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
       />
     </div>
   );

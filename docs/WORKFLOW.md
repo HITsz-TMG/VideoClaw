@@ -1,8 +1,8 @@
 # VideoClaw 工作流详解：从灵感到成片
 
-> 最近更新：2026-11-04（同步 DB-only、grounding 缓存、评估并行与观测口径）。
+> 最近更新：2026-12-01（同步参考图阶段可选化、动态阶段集合与工作流默认 reference）。
 
-> 本文档详细描述主流程的完整链路：输入 → 剧本 → 角色/场景设计 → 分镜 → 参考图 →〔可选：提示词改写〕→ 视频片段 → 成片，以及每一阶段的处理流程、产物结构、用户介入点与失败兜底机制。
+> 本文档详细描述主流程的完整链路：输入 → 剧本 → 角色/场景设计 → 分镜 →〔可选：参考图〕→〔可选：提示词改写〕→ 视频片段 → 成片，以及每一阶段的处理流程、产物结构、用户介入点与失败兜底机制。
 >
 > 相关文档：`SKILL.md`（Agent 协作规则）、`references/workflow/*.md`（各阶段 API 操作手册）。
 
@@ -18,19 +18,20 @@
 
 ```mermaid
 flowchart LR
-    A[灵感 / 文档] --> S1[1 剧本生成]
-    S1 -->|characters / settings / episodes| S2[2 角色·场景设计]
-    S2 -->|角色图 / 场景图| S4[4 参考图生成]
-    S1 --> S3[3 分镜设计]
+    A[灵感 / 文档] --> S1[剧本生成]
+    S1 -->|characters / settings / episodes| S2[角色·场景设计]
+    S2 -->|角色图 / 场景图| S4[参考图生成（可选）]
+    S1 --> S3[分镜设计]
     S3 -->|segments / shots| S4
-    S3 -->|segments 同步为 clips| S5[5 视频生成]
+    S3 -->|segments 同步为 clips| S5[视频生成]
     S4 -->|selected 首帧图| S5
-    S5 -->|selected 视频片段| S6[6 后期剪辑]
+    S5 -->|selected 视频片段| S6[后期剪辑]
     S6 --> OUT[成片 mp4 / 每集一个]
 ```
 
 - **分镜阶段的产物会自动"投影"为参考图阶段的 `scenes`（参考图条目）与视频阶段的 `clips`（视频片段条目）**——修改分镜后，下游条目同步更新，已完成的内容保留。
-- 图中节点编号 1–6 为**必选阶段**；启用 `h3_rewrite.enable` 后，会在「参考图生成」与「视频生成」之间插入可选的 `prompt_rewrite`（提示词改写）阶段，其后阶段序号与停点编号相应顺延（操作手册：`references/workflow/create_prompt_rewrite.md`）。
+- 阶段集合由配置决定：参考图阶段仅在 `reference_generation.enable=true` 时出现；提示词改写阶段仅在 `h3_rewrite.enable=true` 时出现。前端与 Agent MUST 以 `GET /api/stages` 返回的顺序为准，不得假定固定阶段数量或序号。
+- 参考图阶段禁用时仅支持参考图生视频模式（reference）；首帧/首尾帧模式会在创建、模式切换或视频执行时被后端拒绝。
 - 每一阶段的产物（artifact）都保存为结构化 JSON（含每个条目的版本列表与当前选中项），既驱动下一阶段，也用于前端展示与用户介入。
 
 ### 1.3 关键概念
@@ -75,7 +76,7 @@ flowchart LR
 
 ---
 
-## 2. 阶段 0：创建项目（输入）
+## 2. 创建项目（输入）
 
 **接口**：`POST /api/project/start`
 
@@ -95,7 +96,7 @@ flowchart LR
   "video_first_frame_model": "wan2.7-i2v",
   "video_start_end_model": "wan2.7-i2v",
   "video_reference_model": "wan2.7-r2v",
-  "video_generation_mode": "first_frame",
+  "video_generation_mode": "reference",
   "enable_concurrency": true,
   "web_search": false
 }
@@ -112,7 +113,7 @@ flowchart LR
 
 ---
 
-## 3. 阶段 1：剧本生成（script_generation）
+## 3. 剧本生成（script_generation）
 
 **执行**：`ScriptWriterAgent` ｜ **模型**：`llm_model`（+ 可选 `web_search`）
 
@@ -152,7 +153,7 @@ flowchart LR
 
 ---
 
-## 4. 阶段 2：角色/场景设计（character_design）
+## 4. 角色/场景设计（character_design）
 
 **执行**：`CharacterDesignerAgent` ｜ **模型**：`image_t2i_model` 生成，`vlm_model` 评估，`llm_model` 供 doctor 重写提示词
 
@@ -182,7 +183,7 @@ flowchart LR
 
 ---
 
-## 5. 阶段 3：分镜设计（storyboard）
+## 5. 分镜设计（storyboard）
 
 **执行**：`StoryboardAgent` ｜ **模型**：`llm_model`
 
@@ -191,7 +192,7 @@ flowchart LR
 1. 按集将剧本拆为若干**片段（segment）**，每段包含若干**镜头（shot）**：给出 `plot`（剧情）、`visual_prompt`（画面提示词）、时长等；
 2. 流式逐场上报（`scene_shots_complete`），前端实时渲染；
 3. **跨阶段同步（关键）**：分镜完成后，每个 segment 自动同步为
-   - 第 4 阶段的 `scenes` 条目（参考图待生成，字段含 `description=visual_prompt`）；
+   - 参考图阶段的 `scenes` 条目（参考图待生成，字段含 `description=visual_prompt`）；
    - 视频阶段（`video_generation`）的 `clips` 条目（视频待生成，字段含 `description=plot 汇总`、`duration`、`episode`）；
 4. 阶段进入 `waiting`。
 
@@ -211,13 +212,16 @@ flowchart LR
 
 ---
 
-## 6. 阶段 4：参考图生成（reference_generation）
+## 6. 参考图生成（reference_generation，可选阶段）
+
+> 仅当 `reference_generation.enable=true`（config.yaml 或 `.env` 的 `VC_REFERENCE_GENERATION__ENABLE`）时存在；
+> 禁用后该阶段不注入流程，且仅支持 reference 模式。启用时仍保留 reference 模式下“不生成分镜图”的跳过语义。
 
 **执行**：`ReferenceGeneratorAgent` ｜ **模型**：有参考图时用 `image_it2i_model`，否则 `image_t2i_model`；`vlm_model` 评估；`llm_model` 生成首帧提示词
 
 处理流程：
 
-1. **模型可用性预检**（同第 2 阶段，覆盖 t2i 与 i2i 两个字段）；
+1. **模型可用性预检**（同角色/场景设计阶段，覆盖 t2i 与 i2i 两个字段）；
 2. 从分镜 segments 构建任务，为每个片段收集参考图（该段涉及的角色图/场景图，`selected` 版本）；
 3. 由 LLM 为每个片段生成首帧画面提示词（失败时回退用剧情文本）；
 4. 生成参考图（多版本，默认最多 3 版）：VLM 评估打分/硬性失败项 → 不合格带反馈重试 → 仍不合格时 VLM 在多版本中选最佳（低分但有候选图时保留供人工确认）；
@@ -229,7 +233,7 @@ flowchart LR
 
 - 逐条目**上传自有参考图**（`upload_image`，`item_type=scenes`）——不依赖模型生成；
 - 选择版本、编辑描述、单片段重生成（`/intervene` → `regenerate_scenes`）；
-- 模型不可用兜底弹窗（同第 2 阶段）；
+- 模型不可用兜底弹窗（同角色/场景设计阶段）；
 - 确认后，`selected` 参考图即作为**视频阶段（`video_generation`）的首帧输入**。
 
 **参考图生视频模式（`video_generation_mode=reference`）下本阶段跳过**：
@@ -307,13 +311,13 @@ flowchart LR
 
 | 模式 | 能力标签 | 输入 → 输出 |
 | --- | --- | --- |
-| 首帧生视频 `first_frame` | `first_frame_i2v` | 第 4 阶段 `selected` 图作为首帧 → 动态视频 |
+| 首帧生视频 `first_frame` | `first_frame_i2v` | 参考图阶段 `selected` 图作为首帧 → 动态视频 |
 | 首尾帧生视频 `start_end_frame` | `start_end_frame_i2v` | 首帧/尾帧两张图 → 中间过渡视频 |
 | 参考图生视频 `reference` | `reference_to_video` | 多张参考图（角色/场景）→ 角色一致、含数字人口播等高级能力（支持原生音频/多镜头） |
 
 处理流程：
 
-1. 读取本阶段 `clips` 条目（描述/时长/所属集）与第 4 阶段 `selected_images`（自动注入）；
+1. 读取本阶段 `clips` 条目（描述/时长/所属集）与参考图阶段的 `selected_images`（自动注入）；
 2. 为每个片段组装提示词：风格控制 + 人物列表（角色描述）+ 分镜段落（剧情/动作），并附加"不要生成字幕或水印"；
 3. auto 模式按资源池/实例槽位批量入队，由单进程 `DispatchRuntime` 统一派发；manual 模式仍按模型 `concurrency` 调用。视频落盘到 job 独立版本路径 `<segment_id>[_vN].mp4`；
 4. 每个条目追加版本并设 `selected`；阶段进入 `waiting`。
@@ -386,7 +390,7 @@ pending → running → waiting →（用户确认 /continue）→ completed →
                  ↘ error / stopped（可恢复：保留已完成内容，支持重试或继续）
 ```
 
-- 阶段状态由产物完整性**自动重算**：例如第 4 阶段所有 `scenes` 都有 `selected` 即 `completed`；
+- 阶段状态由产物完整性**自动重算**：例如参考图阶段所有 `scenes` 都有 `selected` 即 `completed`；
 - 前端与 Agent 均可通过 `GET /api/project/{sid}/status` 恢复现场（后端重启/断线重连后可用）。
 - **陈旧 `running` 的归一**：会话持久化记录执行归属凭据（`boot_id`，进程启动标识）。服务重启后在两个装载入口
   （启动批量、首次访问懒加载）对“归属与当前进程不符（含旧会话缺字段）”的 `running` 归一为 `stopped`（可重做的
@@ -400,7 +404,7 @@ pending → running → waiting →（用户确认 /continue）→ completed →
 | --- | --- | --- |
 | 文本修改 | `PATCH /api/project/{sid}/artifact/{stage}` | 剧本/分镜/角色描述/片段描述等 |
 | 选择/勾选 | `PATCH /api/project/{sid}/artifact/{stage}`（提交 `selected` 映射/条目状态） | 版本选中、片段取舍 |
-| 上传自定义素材 | `POST .../artifact/{stage}/upload_image` | 第 2 阶段角色/场景图、第 4 阶段参考图 |
+| 上传自定义素材 | `POST .../artifact/{stage}/upload_image` | 角色/场景设计阶段的角色/场景图、参考图阶段的参考图 |
 | 部分重做 | `POST /api/project/{sid}/intervene` | 指定条目重生成、单集重拼等（`modifications` 按阶段定义） |
 
 阶段执行期间的写入可见性（openspec: `running-stage-read-model`）：

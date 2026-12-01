@@ -70,7 +70,7 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 // 未启用判定的权威源：/api/stages 的 prompt_rewrite_enabled。
-// 不得拿本地 stageOrder 判定：冷启动瞬间它是默认六阶段，会在启用态误报「未启用」。
+// 不得拿本地 stageOrder 判定：冷启动瞬间它是默认阶段集合，会在启用态误报「未启用」。
 // 加载中与请求失败均归为「未知」：不提示未启用（宁可不说，不可说错）。
 let rewriteEnabledCache: boolean | null = null;
 
@@ -117,6 +117,7 @@ export default function PromptRewriteStage({
   onUpdateArtifact,
   showConfirm,
   isRunning,
+  stagesReady = true,
 }: StageViewProps) {
   const artifact = (state.artifact || {}) as PromptRewriteArtifact;
   const items: RewriteItem[] = useMemo(
@@ -245,14 +246,17 @@ export default function PromptRewriteStage({
   };
 
   const saveEdit = (item: RewriteItem) => {
+    if (!stagesReady) return;
     onUpdateArtifact?.({ items: [{ id: item.id, rewritten_prompt: draftOf(item) }] });
   };
 
   const regenerateItem = (item: RewriteItem) => {
+    if (!stagesReady) return;
     onIntervene({ regenerate_items: [item.id] });
   };
 
   const reviseItem = (item: RewriteItem) => {
+    if (!stagesReady) return;
     const instruction = (instructions[item.id] || '').trim();
     if (!instruction) return;
     onIntervene({ revise_items: [{ id: item.id, instruction }] });
@@ -291,10 +295,14 @@ export default function PromptRewriteStage({
           stageId="prompt_rewrite"
           hasPendingItems={quality.hasMissingItems || quality.hasIncompleteItems || quality.hasFailedItems}
           showConfirm={showConfirm}
-          confirmDisabled={!quality.canContinue}
-          confirmDisabledReason={confirmDisabledReason}
+          confirmDisabled={!stagesReady || !quality.canContinue}
+          confirmDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : confirmDisabledReason}
           confirmLabel="确认改写结果并继续"
           isRunning={isRunning}
+          executeDisabled={!stagesReady}
+          executeDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
+          regenerateDisabled={!stagesReady}
+          regenerateDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
         />
       </div>
     );
@@ -385,7 +393,7 @@ export default function PromptRewriteStage({
             {/* 改写结果（可编辑） */}
             <textarea
               value={draftOf(item)}
-              disabled={isRunning || item.status === 'pending'}
+              disabled={!stagesReady || isRunning || item.status === 'pending'}
               onChange={event => setDrafts(prev => ({ ...prev, [item.id]: event.target.value }))}
               rows={Math.min(10, Math.max(3, Math.ceil(draftOf(item).length / 80)))}
               placeholder={draftOf(item) ? '改写后的提示词' : '改写中的提示词（完成后展示）'}
@@ -402,7 +410,7 @@ export default function PromptRewriteStage({
               {isDirty(item) && (
                 <button
                   onClick={() => saveEdit(item)}
-                  disabled={isRunning}
+                  disabled={!stagesReady || isRunning}
                   className="inline-flex items-center gap-1 px-3 py-1.5 bg-blue-500 text-white rounded-lg text-xs font-medium hover:bg-blue-600 transition-colors disabled:opacity-50"
                 >
                   <Save className="w-3 h-3" />
@@ -411,7 +419,7 @@ export default function PromptRewriteStage({
               )}
               <button
                 onClick={() => regenerateItem(item)}
-                disabled={isRunning}
+                disabled={!stagesReady || isRunning}
                 className="inline-flex items-center gap-1 px-3 py-1.5 bg-gray-50 border border-gray-200 text-gray-600 rounded-lg text-xs font-medium hover:bg-gray-100 transition-colors disabled:opacity-50"
               >
                 <RefreshCw className="w-3 h-3" />
@@ -420,7 +428,7 @@ export default function PromptRewriteStage({
               <div className="flex items-center gap-1.5 ml-auto min-w-0">
                 <input
                   value={instructions[item.id] || ''}
-                  disabled={isRunning || item.status !== 'done'}
+                  disabled={!stagesReady || isRunning || item.status !== 'done'}
                   onChange={event => setInstructions(prev => ({ ...prev, [item.id]: event.target.value }))}
                   onKeyDown={event => { if (event.key === 'Enter') reviseItem(item); }}
                   placeholder="按修改意见修订（如：改成雨天）"
@@ -428,7 +436,7 @@ export default function PromptRewriteStage({
                 />
                 <button
                   onClick={() => reviseItem(item)}
-                  disabled={isRunning || item.status !== 'done' || !(instructions[item.id] || '').trim()}
+                  disabled={!stagesReady || isRunning || item.status !== 'done' || !(instructions[item.id] || '').trim()}
                   className="inline-flex items-center gap-1 px-3 py-1.5 bg-purple-50 border border-purple-200 text-purple-700 rounded-lg text-xs font-medium hover:bg-purple-100 transition-colors disabled:opacity-50"
                 >
                   <Wand2 className="w-3 h-3" />
@@ -458,10 +466,14 @@ export default function PromptRewriteStage({
         stageId="prompt_rewrite"
         hasPendingItems={quality.hasMissingItems || quality.hasIncompleteItems || quality.hasFailedItems}
         showConfirm={showConfirm}
-        confirmDisabled={!quality.canContinue}
-        confirmDisabledReason={confirmDisabledReason}
+        confirmDisabled={!stagesReady || !quality.canContinue}
+        confirmDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : confirmDisabledReason}
         confirmLabel="确认改写结果并继续"
         isRunning={isRunning}
+        executeDisabled={!stagesReady}
+        executeDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
+        regenerateDisabled={!stagesReady}
+        regenerateDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
       />
 
       {showFailedConfirm && (

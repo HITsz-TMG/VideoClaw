@@ -1,5 +1,9 @@
 # 生成参考图
 
+> 本阶段为可选阶段：仅当 `reference_generation.enable=true`（config.yaml 或 `.env` 的
+> `VC_REFERENCE_GENERATION__ENABLE`）时出现在主流程中；默认开启。禁用后不调用本阶段，且所有非
+> reference 模式会话会被后端阻断。
+
 执行参考图生成阶段（`reference_generation`）：为每个分镜生成参考图。
 
 ## 请求
@@ -53,7 +57,7 @@ curl -X POST "http://localhost:8000/api/project/{session_id}/execute/reference_g
 
 收到此事件后，必须立即下载图片并发送给用户。
 
-## 停点5：参考图生成（`reference_generation`）完成，等待用户确认后继续下一阶段
+## 停点：参考图生成（`reference_generation`）完成，等待用户确认后继续下一阶段
 
 **必须向用户发送消息**，展示每个分镜的参考图：
 
@@ -103,5 +107,5 @@ curl -X POST "http://localhost:8000/api/project/{session_id}/artifact/reference_
   -F "file=@/path/to/local/image.png"
 ```
 
-3. 上传后条目 `selected` 指向该图片、阶段状态自动重算（全部 `selected` 即 `completed`），可确认进入视频生成阶段；该图会作为第 5 阶段生成的首帧输入；
+3. 上传后条目 `selected` 指向该图片、阶段状态自动重算（全部 `selected` 即 `completed`），可确认进入视频生成阶段；该图会作为视频生成阶段（首帧模式）的首帧输入；
 4. 也可在 WebUI 弹窗中点「更换模型」后重试。

@@ -25,7 +25,7 @@ from api.services.project_helpers import (
     make_progress_channel,
     stream_workflow_task,
 )
-from config import settings
+from config import Config, settings
 from core.artifact_publisher import PublicationError
 from core.identity import CurrentUser, get_current_user
 from core.media_refs import MediaInputError, MediaNotFound, canonicalize_media_payload, canonicalize_media_value
@@ -37,9 +37,12 @@ from core.script_errors import (
     InternalMetaWriteError,
     PromptRewriteFailedItemsError,
     PromptRewriteIncompleteError,
+    ReferenceInputNotReadyError,
+    ReferenceStageModeConflictError,
     ScriptActionNotSupportedError,
     ScriptFieldNotWritableError,
     ScriptLockedError,
+    StageDisabledError,
     StoryboardIncompleteError,
 )
 from db.repositories.commits import CommitConflict
@@ -78,6 +81,21 @@ async def _engine_call(fn, *args, **kwargs):
         raise HTTPException(
             400,
             detail={"code": exc.code, "message": str(exc), "fields": exc.fields},
+        ) from exc
+    except StageDisabledError as exc:
+        raise HTTPException(
+            400,
+            detail={"code": exc.code, "message": str(exc), "stage": exc.stage},
+        ) from exc
+    except ReferenceStageModeConflictError as exc:
+        raise HTTPException(
+            400,
+            detail={"code": exc.code, "message": str(exc), "mode": exc.mode},
+        ) from exc
+    except ReferenceInputNotReadyError as exc:
+        raise HTTPException(
+            409,
+            detail={"code": exc.code, "message": str(exc), "assessment": exc.assessment},
         ) from exc
 
 
@@ -439,7 +457,7 @@ def _require_model_fields(values: dict) -> None:
 
 
 # 需要图像模型可用性预检的阶段（模型字段，按阶段）。
-# 第 5 阶段（video_generation）的字段随 video_generation_mode 变化，在 _preflight_stage_models 内
+# 视频生成阶段（video_generation）的字段随 video_generation_mode 变化，在 _preflight_stage_models 内
 # 复用 _active_video_model_field / _active_video_model 解析，不在此重复列一份映射。
 PREFLIGHT_STAGE_MODEL_FIELDS = {
     "character_design": ("image_t2i_model",),
@@ -567,6 +585,80 @@ def _preflight_stage_models(stage: str, values: dict) -> None:
             _preflight_video_task_capability(stage, field, model, values)
 
 
+def _validate_video_parameter_values(values: dict) -> None:
+    for field in ("video_duration", "video_fps", "video_short_edge"):
+        raw = values.get(field)
+        if raw is None or raw == "":
+            continue
+        try:
+            if isinstance(raw, bool):
+                raise ValueError
+            if isinstance(raw, float) and not raw.is_integer():
+                raise ValueError
+            int(str(raw).strip())
+        except (TypeError, ValueError):
+            raise HTTPException(
+                400,
+                detail={"code": "parameter_invalid", "field": field, "message": f"{field} 必须为整数"},
+            )
+
+
+def _authoritative_session_mode(state) -> str:
+    """执行/干预的模式只认会话 meta；请求体不得覆盖。"""
+    meta = getattr(state, "meta", None) or {}
+    return str(meta.get("video_generation_mode") or getattr(settings, "VIDEO_GENERATION_MODE", None) or "first_frame")
+
+
+def _preflight_reference_mode_dependency(
+    stage: str,
+    values: dict,
+    *,
+    state=None,
+) -> None:
+    """参数错误 → 阶段禁用 → 参考图未就绪 → 模型/资源池。"""
+    _validate_video_parameter_values(values)
+
+    # 模式耦合只作用于创建项目与视频执行；执行/干预的 values 已由路由层用会话 meta 覆盖。
+    if stage not in ("project_start", "video_generation"):
+        return
+
+    mode = str(values.get("video_generation_mode") or settings.VIDEO_GENERATION_MODE or "first_frame")
+    if not Config.REFERENCE_GENERATION_ENABLED:
+        if mode != "reference":
+            raise HTTPException(
+                409 if stage == "video_generation" else 400,
+                detail={
+                    "code": "reference_stage_disabled",
+                    "stage": stage,
+                    "mode": mode,
+                    "message": str(ReferenceStageModeConflictError(mode)),
+                },
+            )
+        return
+
+    if stage == "video_generation" and mode != "reference" and state is not None:
+        from core.reference_stage import assess_reference_stage
+
+        assessment = assess_reference_stage(
+            artifacts=state.artifacts,
+            meta=state.meta,
+            status=state.status,
+            stage_progress=state.stage_progress,
+            enabled=True,
+        )
+        if assessment["health"] in ("missing", "incomplete", "stale"):
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "reference_input_not_ready",
+                    "stage": stage,
+                    "mode": mode,
+                    "message": str(ReferenceInputNotReadyError(assessment)),
+                    "assessment": assessment,
+                },
+            )
+
+
 @router.post("/api/project/start")
 async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(get_current_user)):
     script_source = (req.script_source or "idea").strip().lower()
@@ -587,11 +679,13 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
             final_idea = merge_uploaded_file_into_idea(req.idea, req.file_path, user.owner_key)
         except ValueError as exc:
             raise HTTPException(400, detail=str(exc)) from exc
-    effective_values = req.model_dump()
+    effective_mode = req.video_generation_mode or getattr(settings, "VIDEO_GENERATION_MODE", "first_frame") or "first_frame"
+    effective_values = {**req.model_dump(), "video_generation_mode": effective_mode}
     if not user.is_admin:
         # 非管理员统一使用管理员保存的全局生成配置；请求值只作为被忽略的输入。
         effective_values = apply_generation_defaults_for_non_admin(effective_values)
-    effective_mode = str(effective_values.get("video_generation_mode") or "first_frame")
+        effective_mode = str(effective_values.get("video_generation_mode") or "first_frame")
+    _preflight_reference_mode_dependency("project_start", effective_values)
     _require_model_fields(effective_values)
 
     session_id = str(int(time.time() * 1000))
@@ -708,6 +802,9 @@ async def execute_stage(
         body = strip_generation_fields(body)
 
     state, input_data = await _engine_call(workflow_engine.prepare_stage_execution, session_id, stage, body)
+    # 生成模式以会话 meta 为唯一权威：管理员 body 也不得覆盖，避免绕过模式闸/健康检查。
+    input_data["video_generation_mode"] = _authoritative_session_mode(state)
+    _preflight_reference_mode_dependency(stage, input_data, state=state)
     _require_model_fields(input_data)
     _preflight_stage_models(stage, input_data)
 
@@ -802,6 +899,8 @@ async def update_models(
         "style",
         "enable_concurrency",
     )
+    # /models 的参数错误仍优先；模式冲突由 update_session_meta 仅在模式实际变化时判定。
+    _validate_video_parameter_values(body if isinstance(body, dict) else {})
     return await _engine_call(
         workflow_engine.update_session_meta, session_id, body if isinstance(body, dict) else {}, allowed_keys,
     )
@@ -862,6 +961,9 @@ async def intervene(
         stage=req.stage,
         modifications=modifications,
     )
+    # 介入请求同样不得覆盖会话模式；否则管理员可绕过模式闸与健康检查。
+    input_data["video_generation_mode"] = _authoritative_session_mode(state)
+    _preflight_reference_mode_dependency(req.stage, input_data, state=state)
     _preflight_stage_models(req.stage, input_data)
 
     cancellation_check, on_disconnect = make_cancellation(workflow_engine, session_id)

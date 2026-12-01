@@ -49,6 +49,14 @@ class ReferenceGeneratorAgent(AgentInterface):
         super().__init__(name="ReferenceGenerator")
 
     @staticmethod
+    def check_enabled() -> None:
+        from config import Config
+        from core.script_errors import StageDisabledError
+
+        if not Config.REFERENCE_GENERATION_ENABLED:
+            raise StageDisabledError("reference_generation")
+
+    @staticmethod
     def _first_shot_content(segment: dict) -> str:
         shots = segment.get("shots") if isinstance(segment, dict) else None
         if not isinstance(shots, list) or not shots or not isinstance(shots[0], dict):
@@ -710,6 +718,7 @@ class ReferenceGeneratorAgent(AgentInterface):
         from models.image_client import ImageClient
         from models.llm_client import LLM
 
+        self.check_enabled()
         # 从编排器注入的 session 快照补齐缺失参数，避免各阶段直接读取 session JSON。
         input_data = self._merge_session_params(input_data)
 

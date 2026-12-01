@@ -2,7 +2,7 @@
 
 # VideoClaw（AI 创意视频生成系统）
 
-面向创意视频生产的 AI 导演系统：把一句想法 / 一段梗概拆解为可执行影视工作流，覆盖 **剧本策划 → 角色/场景设计 → 分镜规划 → 参考图生成 → 视频生成 → 后期剪辑** 六阶段，每个阶段都有停点确认、可干预修改、可智能续写；同时提供三类一次性 Pipeline（文艺短视频 / 动作迁移 / 数字人口播）与临时工作台（单点模型调用）。
+面向创意视频生产的 AI 导演系统：把一句想法 / 一段梗概拆解为可执行影视工作流，覆盖 **剧本策划 → 角色/场景设计 → 分镜规划 → 参考图生成 → 视频生成 → 后期剪辑** 主流程（阶段数随可选阶段开关变化），每个阶段都有停点确认、可干预修改、可智能续写；同时提供三类一次性 Pipeline（文艺短视频 / 动作迁移 / 数字人口播）与临时工作台（单点模型调用）。
 
 单体仓库：应用代码位于 `video-claw/video-claw/`（FastAPI 后端 + Next.js 前端），`video-claw/` 同时是一套 OpenClaw Agent Skill（`SKILL.md` + `references/`）。
 
@@ -12,7 +12,7 @@
 
 | 能力域       | 前端入口                       | 后端入口                                 | 产物                                                  | 说明                                                |
 | ------------ | ------------------------------ | ---------------------------------------- | ----------------------------------------------------- | --------------------------------------------------- |
-| 六阶段主流程 | `/`                          | `/api/project/**`                      | 剧本 / 角色与场景图 / 分镜 / 参考图 / 视频片段 / 成片 | 阶段间停点确认，支持干预、修改重生成与剧情续写      |
+| 动态阶段主流程 | `/`                          | `/api/project/**`                      | 剧本 / 角色与场景图 / 分镜 / 参考图 / 视频片段 / 成片 | 阶段间停点确认，支持干预、修改重生成与剧情续写      |
 | 临时工作台   | `/sandbox`                   | `/api/sandbox/**`                      | 单次生成结果                                          | 单独调用 LLM / VLM / 文生图 / 图生图 / 视频生成     |
 | 文艺短视频   | `/pipelines/standard`        | `/api/pipelines/standard/tasks`        | 图文 / 动态短视频                                     | 文案切分 → 配图 + TTS → HTML 模板渲染 → 合成成片 |
 | 动作迁移     | `/pipelines/action-transfer` | `/api/pipelines/action_transfer/tasks` | 动作迁移视频                                          | 参考图 + 动作视频 + 提示词                          |
@@ -29,7 +29,7 @@
         │   server 端 rewrite 同源代理：/api/* 与 /code/* → backend
         ▼
         backend（FastAPI + uvicorn，.env BACKEND_PORT，单进程；容器内外同端口）
-        │   ├── /api/project/**    六阶段工作流（start / execute / artifact / intervene / continue / stop）
+        │   ├── /api/project/**    工作流（动态阶段；start / execute / artifact / intervene / continue / stop）
         │   ├── /api/sandbox/**    临时工作台（llm / vlm / t2i / i2i / video 单次调用）
         │   ├── /api/pipelines/**  一次性 Pipeline（standard / action_transfer / digital_human）
         │   ├── /api/tasks/**      任务查询 + SSE 事件流（进度 / 产物 / 完成）
@@ -41,7 +41,7 @@
    媒体对象：MinIO；本地 result 作为运行时缓存
 ```
 
-- **工作流引擎**：`core/orchestrator.py` 管理六阶段状态机与产物累积（`artifacts[stage]`），每阶段执行后返回 `requires_intervention`，前端展示产物并等待用户 `continue` 或 `intervene`（修改后重生成）。
+- **工作流引擎**：`core/orchestrator.py` 管理动态阶段状态机与产物累积（`artifacts[stage]`），每阶段执行后返回 `requires_intervention`，前端展示产物并等待用户 `continue` 或 `intervene`（修改后重生成）。
 - **Agent 体系**：每个阶段一个 Agent，统一实现 `process(input_data, intervention) -> {"payload", "requires_intervention", "completed"}` 接口（`core/agents/base_agent.py`）。
 - **模型接入层**：所有模型在 `models/config_model.py` 的 `MODEL_CONFIG` 注册表统一登记（provider / 能力标签 / 并发 / 价格），前端与 Pipeline 通过 `/api/models?media_type=&ability=` 按能力标签筛选可用模型。
 - **Pipeline 引擎**：任务创建即返回 `task_id`，后台 asyncio 执行，进度与产物经进程内事件总线 + SSE（`/api/tasks/{id}/events`）实时推送；SSE 订阅保存在进程内存，**服务须单进程运行**。
@@ -94,7 +94,7 @@ VideoClaw/
         │   └── code/           # 数据与产物（result/ + data/）
         └── frontend/           # Next.js 前端（.env FRONTEND_PORT）
             ├── app/            # 路由页：/ · /sandbox · /settings · /pipelines/*
-            ├── components/     # stages/（六阶段 UI）· Sandbox/ · pipelines/ · 布局组件
+            ├── components/     # stages/（各阶段 UI）· Sandbox/ · pipelines/ · 布局组件
             ├── lib/            # workflowApi.ts（REST 客户端）· modelRegistry.ts
             ├── config/         # models.ts · examples.ts
             └── next.config.ts  # server 端 rewrite 代理 + standalone 输出
@@ -102,7 +102,7 @@ VideoClaw/
 
 ## 核心模块详解
 
-### 后端 · 六阶段工作流引擎
+### 后端 · 工作流引擎
 
 `core/orchestrator.py` 定义阶段枚举与顺序：
 
@@ -158,7 +158,7 @@ VideoClaw/
 
 | 路由器        | 文件                         | 主要端点                                                                                                                                           | 职责                            |
 | ------------- | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| workflow      | `routers/workflow.py`      | `POST /api/project/start`；`execute/{stage}`；`status`；`artifact/{stage}`（+`upload_image`）；`intervene`；`continue`；`stop`     | 六阶段工作流                    |
+| workflow      | `routers/workflow.py`      | `POST /api/project/start`；`execute/{stage}`；`status`；`artifact/{stage}`（+`upload_image`）；`intervene`；`continue`；`stop`     | 工作流（动态阶段）              |
 | sandbox       | `routers/sandbox.py`       | `POST /api/sandbox/{llm,vlm,t2i,i2i,video}`；`GET /api/sandbox/history`                                                                        | 临时工作台                      |
 | pipelines     | `routers/pipelines.py`     | `POST /api/pipelines/{standard,action_transfer,digital_human}/tasks`；`GET /api/tasks`；`GET /api/tasks/{id}/events`（SSE）；模板列表 / 预览 | Pipeline 与任务                 |
 | configuration | `routers/configuration.py` | `GET/PUT /api/config`                                                                                                                            | 配置读写（写回`config.yaml`） |
@@ -172,13 +172,13 @@ VideoClaw/
 ### 前端
 
 - 路由（App Router）：`/` 主流程（首页项目列表 / 新建 / 生成配置）、`/sandbox` 临时工作台、`/settings` 设置页、`/pipelines/{standard,action-transfer,digital-human}` 三类 Pipeline。
-- 组件：`components/stages/` 对应六阶段的交互 UI（ScriptStage / CharacterStage / StoryboardStage / ReferenceStage / VideoStage / PostProductionStage，及 StageProgress / StageActions / ImageLightbox / RewriteResultBadge）；`components/Sandbox/`、`components/pipelines/PipelinePage.tsx`。
+- 组件：`components/stages/` 对应各阶段的交互 UI（ScriptStage / CharacterStage / StoryboardStage / ReferenceStage / VideoStage / PostProductionStage，及 StageProgress / StageActions / ImageLightbox / RewriteResultBadge）；`components/Sandbox/`、`components/pipelines/PipelinePage.tsx`。
 - 数据层：`lib/workflowApi.ts` 封装工作流 REST 调用；`lib/modelRegistry.ts` + `config/models.ts` 维护模型清单与能力标签展示。
 - 代理：`next.config.ts` 通过 server 端 rewrites 把 `/api/*`、`/code/*` 同源转发到 `BACKEND_INTERNAL_URL`（默认 `http://127.0.0.1:8000`；Docker 内为 `http://backend:8000`）。
 
 ### 多端集成
 
-- **OpenClaw Skill**：`video-claw/SKILL.md` 定义 7 个停点（停点 0-6：项目规划 → 模型配置 → 剧本 → 角色/场景 → 分镜 → 参考图 → 视频；后期剪辑无需确认），规则要求每个阶段展示产物并等待用户确认；`references/` 提供 init / workflow / sandbox / pipelines / send_message 各类调用文档。
+- **OpenClaw Skill**：`video-claw/SKILL.md` 定义按阶段名的停点规则（项目规划 → 模型配置 → 剧本 → 角色/场景 → 分镜 → 参考图 → 视频；参考图/改写为可选阶段，后期剪辑无需确认），规则要求每个阶段展示产物并等待用户确认；`references/` 提供 init / workflow / sandbox / pipelines / send_message 各类调用文档。
 - **微信 / 飞书**：消息交互说明见 `video-claw/references/send_message/{wechat,feishu}.md`。
 
 ## 快速开始（Docker，推荐）
@@ -259,12 +259,15 @@ npm run dev                   # 开发模式；生产模式为 npm run build && 
 | `api_providers` | `common.proxy`；各 provider 的 `api_key` / `base_url` / `enable_proxy`                                         | 平台密钥与代理；`enable_proxy` 控制该 provider 是否走公共代理                                  |
 | `models`        | `llm` / `vlm` / `image_t2i` / `image_it2i` / `video_first_frame` / `video_start_end` / `video_reference` | 主流程默认模型；Pipeline 在各自页面单独选模型，不读该默认值                                      |
 | `custom_models` | `id` / `provider` / `model` / `types` / `abilities` / `concurrency` | 自定义模型注册列表（引用 `api_providers` 中的自定义供应商）；`concurrency` 缺省 1（本地单卡服务最保守） |
-| `generation`    | `style` / `video_ratio` / `video_resolution` / `video_generation_mode`                                         | 主流程默认生成参数（`video_generation_mode` 默认 `first_frame`）                             |
+| `generation`    | `style` / `video_ratio` / `video_resolution` / `video_generation_mode`                                         | 主流程默认生成参数（`video_generation_mode` 默认 `reference`）                             |
+| `reference_generation` | `enable` | 参考图生成阶段开关；默认 true，显式 false 时该阶段不注入流程且仅支持 reference 模式 |
+| `h3_rewrite` | `enable` / `grounding_enable` / 模型等 | 提示词改写阶段与 grounding 配置；默认开启 |
 
-配置来源优先级：**进程环境变量 > `.env` 文件 > `config.yaml` > 默认值**（字段级覆盖）。`.env`（`cp .env.example .env`）支持三类覆盖：
+配置来源优先级：**进程环境变量 > `.env` 文件 > `config.yaml` > 默认值**（字段级覆盖）。`.env`（`cp .env.example .env`）支持以下覆盖：
 
 - `VC_PROVIDER_<名称>__PROTOCOL|BASE_URL|API_KEY|ENABLE_PROXY`（内置/自定义供应商通用，供应商名大写、中划线转下划线）；
 - `VC_MODEL_LLM|VLM|IMAGE_T2I|IMAGE_IT2I|VIDEO_FIRST_FRAME|VIDEO_START_END|VIDEO_REFERENCE`；
+- `VC_REFERENCE_GENERATION__ENABLE`（参考图阶段开关）与 `VC_H3_REWRITE__ENABLE`（提示词改写阶段开关）；
 - `VC_CUSTOM_MODEL_<序号>__ID|PROVIDER|MODEL|TYPES|ABILITIES|CONCURRENCY`（列表字段逗号分隔；与 `config.yaml` 中同 `id` 条目逐字段合并，.env 优先）。
 
 被 `.env` 覆盖的字段在设置页**只读**并标注「来自 .env」，保存设置不会将其写回；修改 `.env` 后执行 `docker compose up -d backend`（重建容器）生效。

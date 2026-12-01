@@ -179,6 +179,7 @@ function SceneRow({
   onCancelEdit,
   onUploadImage,
   isUploading,
+  stagesReady,
 }: {
   scene: SceneItem;
   canEdit: boolean;
@@ -196,6 +197,7 @@ function SceneRow({
   onCancelEdit?: () => void;
   onUploadImage: (file: File) => void;
   isUploading?: boolean;
+  stagesReady: boolean;
 }) {
   const isRunning = scene.status === 'running' || isRegenerating;
   const isPending = scene.status === 'pending';
@@ -279,7 +281,8 @@ function SceneRow({
           {canShowRegenerate && (
             <button
               onClick={onRegenerate}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+              disabled={!stagesReady}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                 isFailed
                   ? 'text-red-600 bg-red-50 hover:bg-red-100'
                   : 'text-emerald-600 bg-emerald-50 hover:bg-emerald-100'
@@ -294,14 +297,16 @@ function SceneRow({
               同片段的其他行与已完成/失败行仍可用，运行中的写入可见性由后端读模型保证。 */}
           <label
             className={`ml-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-              isUploading
-                ? 'text-gray-400 bg-gray-100 cursor-wait'
-                : isRunning
-                  ? 'text-gray-400 bg-gray-100 cursor-not-allowed'
-                  : 'text-gray-600 bg-gray-100 hover:bg-gray-200 cursor-pointer'
+              !stagesReady
+                ? 'text-gray-400 bg-gray-100 cursor-not-allowed'
+                : isUploading
+                  ? 'text-gray-400 bg-gray-100 cursor-wait'
+                  : isRunning
+                    ? 'text-gray-400 bg-gray-100 cursor-not-allowed'
+                    : 'text-gray-600 bg-gray-100 hover:bg-gray-200 cursor-pointer'
             }`}
-            aria-disabled={isRunning || undefined}
-            title={isRunning ? '本片段正在生成图片，完成后可上传自有图片' : undefined}
+            aria-disabled={!stagesReady || isRunning || undefined}
+            title={!stagesReady ? '阶段列表加载中，执行入口已禁用' : isRunning ? '本片段正在生成图片，完成后可上传自有图片' : undefined}
           >
             {isUploading ? <Loader className="w-3 h-3 animate-spin" /> : <Upload className="w-3 h-3" />}
             {isUploading ? '上传中...' : isRunning ? '本条生成中...' : '上传照片'}
@@ -309,7 +314,7 @@ function SceneRow({
               type="file"
               accept="image/*"
               className="hidden"
-              disabled={isUploading || isRunning}
+              disabled={!stagesReady || isUploading || isRunning}
               onChange={e => {
                 const file = e.target.files?.[0];
                 e.currentTarget.value = '';
@@ -339,7 +344,7 @@ function SceneRow({
                   {!isRunning && (
                     <button
                       onClick={onRegenerate}
-                      disabled={isRegenerating}
+                      disabled={!stagesReady || isRegenerating}
                       className="mt-1 inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium text-red-600 bg-red-50 hover:bg-red-100 transition-colors disabled:text-gray-400 disabled:bg-gray-100 disabled:cursor-not-allowed"
                     >
                       <RefreshCw className="w-2.5 h-2.5" />
@@ -354,7 +359,7 @@ function SceneRow({
                   {canGenerateMissing && (
                     <button
                       onClick={onRegenerate}
-                      disabled={isRegenerating}
+                      disabled={!stagesReady || isRegenerating}
                       className="mt-1 inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium text-emerald-600 bg-emerald-50 hover:bg-emerald-100 transition-colors disabled:text-gray-400 disabled:bg-gray-100 disabled:cursor-not-allowed"
                     >
                       <RefreshCw className="w-2.5 h-2.5" />
@@ -376,7 +381,8 @@ function SceneRow({
             {isFailed && (
               <button
                 onClick={onRegenerate}
-                className="absolute top-1 right-1 z-10 flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium text-white bg-red-500/80 hover:bg-red-600 shadow transition-colors"
+                disabled={!stagesReady}
+                className="absolute top-1 right-1 z-10 flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium text-white bg-red-500/80 hover:bg-red-600 shadow transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <RefreshCw className="w-2.5 h-2.5" />
                 重试
@@ -390,7 +396,7 @@ function SceneRow({
 }
 
 /* ─── 主组件 ─── */
-export default function ReferenceStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, scriptArtifact, flaggedItems, onNavigateStage, videoGenerationMode }: StageViewProps) {
+export default function ReferenceStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, scriptArtifact, flaggedItems, onNavigateStage, videoGenerationMode, stagesReady = true }: StageViewProps) {
   const artifact = (state.artifact ?? {}) as ReferenceStageArtifact;
   // 跳过形态以“当前视频生成方式”为首要判据；skip 标记仅在 reference 下作辅助证据，
   // 历史残留标记在非 reference 模式下 MUST NOT 触发跳过说明（D5）
@@ -492,6 +498,7 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
 
   // 保存单个提示词到后端 JSON
   const handleSavePrompt = async (sceneId: string) => {
+    if (!stagesReady) return;
     const newPrompt = editDescs[sceneId];
     if (!newPrompt) return;
 
@@ -541,6 +548,7 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
 
   // 切换编辑模式
   const handleToggleEdit = (sceneId: string) => {
+    if (!stagesReady) return;
     setEditingIds(prev => {
       const next = new Set(prev);
       if (next.has(sceneId)) {
@@ -563,6 +571,7 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
   };
 
   const handleUploadImage = async (sceneId: string, file: File) => {
+    if (!stagesReady) return;
     setUploadingIds(prev => new Set(prev).add(sceneId));
     try {
       const result = await uploadArtifactImage(sessionId, 'reference_generation', 'scenes', sceneId, file);
@@ -585,6 +594,7 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
   };
 
   const handleRegenerate = (sceneId: string) => {
+    if (!stagesReady) return;
     const scene = scenes.find(item => item.id === sceneId);
     regenerationStartCounts.current[sceneId] = scene?.versions?.length || 0;
     setRegeneratingIds(prev => {
@@ -596,8 +606,9 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
   };
 
   const handleSelectVersion = async (sceneId: string, path: string) => {
+    if (!stagesReady) return;
     setSelectedVersions(prev => ({ ...prev, [sceneId]: path }));
-    // 同步更新 artifact 以便确认时能传递正确的选中图片给阶段5
+    // 同步更新 artifact 以便确认时能传递正确的选中图片给视频生成阶段
     if (onUpdateArtifact && artifact.scenes) {
       const updatedScenes = artifact.scenes.map((s: SceneItem) =>
         s.id === sceneId ? { ...s, selected: path } : s
@@ -699,11 +710,12 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
                             isEditing={editingIds.has(scene.id)}
                             onToggleEdit={() => handleToggleEdit(scene.id)}
                             onCancelEdit={() => handleCancelEdit(scene.id)}
-                            canEdit={canEdit}
+                            canEdit={canEdit && stagesReady}
                             getSelected={getSelected}
                             allowMissingGenerate={state.status !== 'pending'}
                             onUploadImage={file => handleUploadImage(scene.id, file)}
                             isUploading={uploadingIds.has(scene.id)}
+                            stagesReady={stagesReady}
                           />
                         </div>
                       ))}
@@ -717,7 +729,7 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
 
         {/* 如果有 artifact 数据（即使 status 是 pending），也显示内容 */}
         {!skipForm && !hasScenes && state.status === 'pending' && (
-          <div className="text-center text-gray-400 text-sm py-20">等待上一阶段完成...</div>
+          <div className="text-center text-gray-400 text-sm py-20">尚无参考图产物，点击下方「继续生成」开始。</div>
         )}
       </div>
 
@@ -733,6 +745,12 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
         hasPendingItems={hasPendingItems}
         hasNextStageStarted={hasNextStageStarted}
         isRunning={isRunning}
+        confirmDisabled={!stagesReady}
+        confirmDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
+        executeDisabled={!stagesReady}
+        executeDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
+        regenerateDisabled={!stagesReady}
+        regenerateDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
       />
     </div>
   );

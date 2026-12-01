@@ -698,7 +698,18 @@ export async function updateModels(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(models),
   });
-  return resp.json();
+  const payload = (await resp.json().catch(() => null)) as { status?: string; detail?: unknown } | null;
+  if (!resp.ok) {
+    const detail = payload?.detail;
+    const message =
+      typeof detail === 'string'
+        ? detail
+        : detail && typeof detail === 'object' && typeof (detail as { message?: unknown }).message === 'string'
+          ? String((detail as { message?: string }).message)
+          : '模型配置保存失败';
+    throw new Error(message);
+  }
+  return { status: payload?.status || 'ok' };
 }
 
 export async function deleteSession(

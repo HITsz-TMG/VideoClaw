@@ -69,10 +69,12 @@ export interface StageViewProps {
   onRegenerateStoryboardEpisodes?: (episodes: number[]) => void;
   /** 是否显示"确认并继续"按钮（后续阶段已执行过时为 false） */
   showConfirm?: boolean;
+  /** 阶段列表是否已就绪；false 时确认/执行/重做入口必须禁用。 */
+  stagesReady?: boolean;
   isRunning: boolean;
-  /** 是否有待生成的项（阶段2、4、5使用） */
+  /** 是否有待生成的项（角色/场景、参考图、视频阶段使用） */
   hasPendingItems?: boolean;
-  /** 后续阶段是否已开始（阶段1、3使用） */
+  /** 后续阶段是否已开始（剧本、分镜阶段使用） */
   hasNextStageStarted?: boolean;
   /** 用于组件访问其他阶段的数据 */
   artifacts?: Record<string, unknown>;

@@ -234,7 +234,7 @@ function LoglineSummaryBar({ logline }: { logline: LoglineData }) {
   );
 }
 
-export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, scriptSource, onUpdateArtifact, onArtifactMutated, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, staleStoryboardEpisodes, staleFinalVideos, onRegenerateStoryboardEpisodes, scriptLocked = false, castReparse = null, castReparseReady = true, castSuggestions = [], castPollPaused = false }: StageViewProps) {
+export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, scriptSource, onUpdateArtifact, onArtifactMutated, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, staleStoryboardEpisodes, staleFinalVideos, onRegenerateStoryboardEpisodes, scriptLocked = false, castReparse = null, castReparseReady = true, castSuggestions = [], castPollPaused = false, stagesReady = true }: StageViewProps) {
   const data = (state.artifact || {}) as ScriptData;
 
   const isLoglinePhase = data.phase === 'logline_selection' || data.phase === 'logline_confirm' || data.phase === 'mode_selection';
@@ -317,7 +317,7 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
       }
     }
     const result = await response.json();
-    // 写入即同步（openspec: stage-view-resync）：剧本变更会重建阶段 2 条目并标下游为待重新确认，
+    // 写入即同步（openspec: stage-view-resync）：剧本变更会重建角色/场景条目并标下游为待重新确认，
     // 因此除了回写状态表，还要重取受影响阶段产物，不让用户靠刷新页面才能看到结果。
     onArtifactMutated?.(result?.status_map, { refreshArtifacts: true });
     return result;
@@ -1083,7 +1083,7 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
                         key={number}
                         type="button"
                         onClick={() => onRegenerateStoryboardEpisodes?.([number])}
-                        disabled={contentLocked}
+                        disabled={contentLocked || !stagesReady}
                         title={`将重新调用模型生成第 ${number} 集分镜，其他集不受影响`}
                         className={`inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2 py-1 text-xs font-medium text-amber-700 hover:bg-amber-100 transition-colors ${DISABLED_ACTION_CLASS}`}
                       >
@@ -1515,12 +1515,12 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
           hasPendingItems={isUploadMode ? false : hasPendingItems}
           hasNextStageStarted={hasNextStageStarted}
           isRunning={isRunning}
-          confirmDisabled={!castReparseReady}
-          confirmDisabledReason={castReparseReady ? '' : '人物/场景正在更新或尚未就绪，请等待完成、重试或接受旧清单'}
-          executeDisabled={scriptLocked}
-          executeDisabledReason={scriptLocked ? '剧本已进入角色阶段，如需修改请新建会话' : ''}
-          regenerateDisabled={scriptLocked}
-          regenerateDisabledReason={scriptLocked ? '剧本已进入角色阶段，如需修改请新建会话' : ''}
+          confirmDisabled={!stagesReady || !castReparseReady}
+          confirmDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : (castReparseReady ? '' : '人物/场景正在更新或尚未就绪，请等待完成、重试或接受旧清单')}
+          executeDisabled={!stagesReady || scriptLocked}
+          executeDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : (scriptLocked ? '剧本已进入角色阶段，如需修改请新建会话' : '')}
+          regenerateDisabled={!stagesReady || scriptLocked}
+          regenerateDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : (scriptLocked ? '剧本已进入角色阶段，如需修改请新建会话' : '')}
         />
       )}
 

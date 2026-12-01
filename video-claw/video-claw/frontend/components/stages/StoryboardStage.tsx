@@ -63,7 +63,8 @@ export default function StoryboardStage({
   hasPendingItems,
   hasNextStageStarted,
   scriptArtifact,
-  castReparseReady = true
+  castReparseReady = true,
+  stagesReady = true
 }: StageViewProps) {
   const artifactData = (state.artifact ?? {}) as { episodes?: Episode[]; payload?: { episodes?: Episode[] } };
 
@@ -326,7 +327,7 @@ export default function StoryboardStage({
               }
               return (
                 <div key={epIdx} className="space-y-4">
-                  {/* 一级：剧集抬头 (参考第一阶段) */}
+                  {/* 一级：剧集抬头 (参考剧本阶段) */}
                   <div className="flex flex-wrap items-center justify-between gap-3 py-2 px-1 border-b border-gray-100">
                     <div className="flex min-w-0 items-center gap-3">
                       <div className="w-1.5 h-6 bg-violet-500 rounded-full" />
@@ -468,7 +469,7 @@ export default function StoryboardStage({
         )}
       </div>
 
-      {/* 底部确认操作 (参考第二阶段 StageActions 放在底部) */}
+      {/* 底部确认操作 (参考角色/场景设计阶段 StageActions 放在底部) */}
       <StageActions 
         status={state.status}
         onConfirm={onConfirm} 
@@ -481,8 +482,12 @@ export default function StoryboardStage({
         isRunning={isRunning} 
         hasPendingItems={hasPendingItems} 
         hasNextStageStarted={hasNextStageStarted}
-        confirmDisabled={!coverage.complete || !castReparseReady}
-        confirmDisabledReason={confirmDisabledReason}
+        confirmDisabled={!stagesReady || !coverage.complete || !castReparseReady}
+        confirmDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : confirmDisabledReason}
+        executeDisabled={!stagesReady}
+        executeDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
+        regenerateDisabled={!stagesReady}
+        regenerateDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
         stageId="storyboard"
       />
 

@@ -2,6 +2,9 @@
 
 执行视频生成阶段（`video_generation`）。
 
+> 前置条件按模式区分：首帧/首尾帧模式需要参考图阶段启用且已完成；参考图生视频模式（reference）不依赖参考图阶段。
+> 参考图阶段是否启用以 `GET /api/stages` 的 `reference_generation_enabled` 为准。
+
 ## 请求
 
 ```bash
@@ -52,7 +55,7 @@ curl -X POST "http://localhost:8000/api/project/{session_id}/execute/video_gener
 
 收到此事件后，必须立即下载视频并发送给用户。
 
-## 停点6（启用提示词改写阶段时为停点7）：视频片段（`video_generation`）生成完成，等待用户确认后继续下一阶段
+## 停点：视频片段（`video_generation`）生成完成，等待用户确认后继续下一阶段
 
 **必须向用户发送消息**，展示每个视频片段：
 

@@ -292,7 +292,7 @@ class VideoDirectorAgent(AgentInterface):
         """组装视频提示词
         格式：
         风格控制：用户选择的风格提示词, 电影质感
-        人物列表：从第二阶段人物描述读取
+        人物列表：从角色/场景设计阶段人物描述读取
         分镜列表：分镜1:[时长] content... 分镜2:[时长] content...
         """
         if video_data and "description" in video_data:
@@ -450,7 +450,7 @@ class VideoDirectorAgent(AgentInterface):
         return None
 
     def _get_segment_reference_assets(self, segment: dict, character_artifact: dict) -> List[str]:
-        """参考图生视频：按 segment.characters/location 读取第二阶段用户选中的人物图和场景图。"""
+        """参考图生视频：按 segment.characters/location 读取角色/场景设计阶段用户选中的人物图和场景图。"""
         characters = character_artifact.get("characters", []) if isinstance(character_artifact, dict) else []
         settings = character_artifact.get("settings", []) if isinstance(character_artifact, dict) else []
         character_map = self._build_name_asset_map(characters)
@@ -1049,7 +1049,7 @@ class VideoDirectorAgent(AgentInterface):
                                 img_path = None
                                 reference_image_paths = self._get_segment_reference_assets(seg, character_art)
                                 if not reference_image_paths:
-                                    logger.warning("VideoDirectorAgent: %s 参考图模式未匹配到第二阶段人物/场景图", seg_id)
+                                    logger.warning("VideoDirectorAgent: %s 参考图模式未匹配到角色/场景设计阶段人物/场景图", seg_id)
                             else:
                                 img_path = self._get_reference_image(sid, seg_id, scene_map)
                             duration = seg.get("total_duration", 10)
@@ -1156,7 +1156,7 @@ class VideoDirectorAgent(AgentInterface):
                     img_path = None
                     reference_image_paths = self._get_segment_reference_assets(seg, character_art)
                     if not reference_image_paths:
-                        logger.warning("VideoDirectorAgent: %s 参考图模式未匹配到第二阶段人物/场景图", seg_id)
+                        logger.warning("VideoDirectorAgent: %s 参考图模式未匹配到角色/场景设计阶段人物/场景图", seg_id)
                 else:
                     img_path = self._get_reference_image(sid, seg_id, scene_map)
                 duration = seg.get("total_duration", 10)

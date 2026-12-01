@@ -110,7 +110,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "style": "realistic",
         "video_ratio": "16:9",
         "video_resolution": "720P",
-        "video_generation_mode": "first_frame",
+        "video_generation_mode": "reference",
     },
     # 角色/场景图与参考图的 VLM 质量评分：默认关闭，避免额外评估与评分驱动重试。
     "image_quality": {
@@ -122,7 +122,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "settle_seconds": 1.5,
     },
     # 原生 H3 提示词改写（知识资产内嵌，本地 LLM 调用）
-    # enable 默认开启：显式禁用时主流程保持基础六阶段（阶段不注入流程）
+    # enable 默认开启：显式禁用时主流程跳过本阶段（阶段不注入流程）
     "h3_rewrite": {
         "enable": True,
         # VLM 参考图 grounding 独立开关（与 enable 正交；关闭时改写退化为纯文本输入，模式不变）
@@ -139,6 +139,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "judge_model": "",
         # 评审达标阈值（1-5，低于该分触发一次修订）
         "judge_threshold": 3,
+    },
+    # 参考图阶段开关：默认开启；显式 false 时阶段不注入主流程。
+    "reference_generation": {
+        "enable": True,
     },
     "custom_models": [],
 }
@@ -251,6 +255,13 @@ def _coerce_config(data: Dict[str, Any]) -> Dict[str, Any]:
         h3_rewrite["judge_threshold"] = max(1, min(5, int(h3_rewrite.get("judge_threshold", 3))))
     except (TypeError, ValueError):
         h3_rewrite["judge_threshold"] = 3
+
+    reference_generation = clean.get("reference_generation")
+    if not isinstance(reference_generation, dict):
+        reference_generation = copy.deepcopy(DEFAULT_CONFIG["reference_generation"])
+        clean["reference_generation"] = reference_generation
+    reference_generation["enable"] = _as_bool(reference_generation.get("enable"))
+
     database = clean.get("database")
     if not isinstance(database, dict):
         database = copy.deepcopy(DEFAULT_CONFIG["database"])
@@ -385,6 +396,7 @@ ENV_H3_REWRITE_PATTERN = re.compile(
     r"^VC_H3_REWRITE__(ENABLE|GROUNDING_ENABLE|LLM_MODEL|VLM_MODEL|TEMPERATURE"
     r"|JUDGE_ENABLE|JUDGE_MODEL|JUDGE_THRESHOLD)$"
 )
+ENV_REFERENCE_GENERATION_PATTERN = re.compile(r"^VC_REFERENCE_GENERATION__(ENABLE)$")
 ENV_MODEL_KEYS = {
     "VC_MODEL_LLM": "llm",
     "VC_MODEL_VLM": "vlm",
@@ -513,6 +525,7 @@ def _apply_env_overrides(
     common_fields: Dict[str, Any] = {}
     design_agent_fields: Dict[str, str] = {}  # 旧 VC_DESIGN_AGENT__*（仅迁移提示，不生效）
     h3_rewrite_fields: Dict[str, str] = {}
+    reference_generation_fields: Dict[str, str] = {}
     database_fields: Dict[str, str] = {}
     storage_fields: Dict[str, str] = {}
     users_fields: Dict[str, str] = {}
@@ -560,6 +573,10 @@ def _apply_env_overrides(
         if match:
             h3_rewrite_fields[match.group(1).lower()] = value
             continue
+        match = ENV_REFERENCE_GENERATION_PATTERN.match(key)
+        if match:
+            reference_generation_fields[match.group(1).lower()] = value
+            continue
         if key.startswith("VC_DESIGN_AGENT_"):
             design_agent_fields[key] = value
             continue
@@ -571,6 +588,7 @@ def _apply_env_overrides(
                 "VC_SERVER_",
                 "VC_COMMON_",
                 "VC_H3_REWRITE_",
+                "VC_REFERENCE_GENERATION_",
                 "VC_DATABASE_",
                 "VC_STORAGE_",
                 "VC_USERS_",
@@ -739,6 +757,12 @@ def _apply_env_overrides(
             else:
                 h3_section[field_name] = "" if raw is None else str(raw)
             env_fields.append(f"h3_rewrite.{field_name}")
+
+    if reference_generation_fields:
+        reference_section = effective.setdefault("reference_generation", {})
+        for field_name, raw in reference_generation_fields.items():
+            reference_section[field_name] = _as_bool(raw)
+            env_fields.append(f"reference_generation.{field_name}")
 
     custom_list = effective.setdefault("custom_models", [])
     custom_by_id = {
@@ -1206,6 +1230,7 @@ class Config:
     H3_REWRITE_JUDGE_ENABLED = _get(CONFIG, "h3_rewrite.judge_enable", False)
     H3_REWRITE_JUDGE_MODEL = _get(CONFIG, "h3_rewrite.judge_model", "")
     H3_REWRITE_JUDGE_THRESHOLD = _get(CONFIG, "h3_rewrite.judge_threshold", 3)
+    REFERENCE_GENERATION_ENABLED = _get(CONFIG, "reference_generation.enable", True)
 
     BASE_DIR = str(BASE_DIR)
     CODE_DIR = os.path.join(BASE_DIR, "code")
@@ -1312,6 +1337,7 @@ class Config:
         cls.H3_REWRITE_JUDGE_ENABLED = _get(clean, "h3_rewrite.judge_enable", False)
         cls.H3_REWRITE_JUDGE_MODEL = _get(clean, "h3_rewrite.judge_model", "")
         cls.H3_REWRITE_JUDGE_THRESHOLD = _get(clean, "h3_rewrite.judge_threshold", 3)
+        cls.REFERENCE_GENERATION_ENABLED = _get(clean, "reference_generation.enable", True)
 
         cls.DATABASE = _get(clean, "database", {})
         cls.STORAGE = _get(clean, "storage", {})

@@ -1292,7 +1292,7 @@ class ScriptWriterAgent(AgentInterface):
                 new_settings = final_data.get("new_settings", [])
                 new_ep_list = final_data.get("new_episodes", [])
                 
-                # 更新第一阶段剧本数据 (内存)
+                # 更新剧本生成阶段数据 (内存)
                 final_data.setdefault("episodes", []).extend(new_ep_list)
                 final_data.setdefault("characters", []).extend(new_chars)
                 final_data.setdefault("settings", []).extend(new_settings)

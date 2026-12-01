@@ -13,6 +13,8 @@
 #   docker run --rm --network container:video-claw-backend \
 #     --volumes-from video-claw-backend \
 #     -v "$ROOT/video-claw/video-claw/backend/tests:/app/tests:ro" \
+#     -v "$ROOT/.env.example:/app/.env.example:ro" \
+#     -e VIDEOCLAW_ENV_EXAMPLE=/app/.env.example \
 #     --env-file /tmp/vc-test-env -w /app \
 #     video-claw-backend-test:latest \
 #     uv run --no-sync python -m pytest -q

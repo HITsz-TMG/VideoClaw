@@ -1,7 +1,7 @@
 ﻿# -*- coding: utf-8 -*-
 """
 核心编排器 / 工作流引擎
-管理六阶段状态机，协调各智能体执行，支持用户在任意阶段介入
+管理动态阶段状态机，协调各智能体执行，支持用户在任意阶段介入
 """
 
 import asyncio
@@ -26,9 +26,12 @@ from core.script_errors import (
     CastReparseStateError,
     PromptRewriteFailedItemsError,
     PromptRewriteIncompleteError,
+    ReferenceInputNotReadyError,
+    ReferenceStageModeConflictError,
     ScriptActionNotSupportedError,
     ScriptFieldNotWritableError,
     ScriptLockedError,
+    StageDisabledError,
     StoryboardIncompleteError,
 )
 from core.grounding_cache import grounding_cache
@@ -37,6 +40,7 @@ from core.language import language_from_meta, resolve_language
 from core.persistence_service import PersistenceService
 from core.prompt_rewrite_quality import assess_prompt_rewrite
 from core.reference_skip import build_reference_skip, reference_skip_marker
+from core.reference_stage import assess_reference_stage
 from db.repositories.commits import (
     CommitConflict,
     CommitParentMissing,
@@ -96,23 +100,19 @@ class WorkflowStage(str, Enum):
 
 
 def get_stage_order() -> List[WorkflowStage]:
-    """按配置组装阶段顺序。
-
-    h3_rewrite.enable 默认开启，在「参考图」与「视频」之间注入「提示词改写」（七阶段）；
-    显式禁用时保持原六阶段（阶段不注入流程，而非注册后跳过）。
-    """
+    """按配置组装阶段顺序：参考图与 H3 改写均为可选注入阶段。"""
     from config import Config  # 惰性导入，避免循环依赖
 
     order = [
         WorkflowStage.SCRIPT_GENERATION,
         WorkflowStage.CHARACTER_DESIGN,
         WorkflowStage.STORYBOARD,
-        WorkflowStage.REFERENCE_GENERATION,
-        WorkflowStage.VIDEO_GENERATION,
-        WorkflowStage.POST_PRODUCTION,
     ]
+    if Config.REFERENCE_GENERATION_ENABLED:
+        order.append(WorkflowStage.REFERENCE_GENERATION)
     if Config.H3_REWRITE_ENABLED:
-        order.insert(order.index(WorkflowStage.REFERENCE_GENERATION) + 1, WorkflowStage.PROMPT_REWRITE)
+        order.append(WorkflowStage.PROMPT_REWRITE)
+    order.extend([WorkflowStage.VIDEO_GENERATION, WorkflowStage.POST_PRODUCTION])
     return order
 
 
@@ -431,7 +431,7 @@ class _StageRun:
 
 
 class WorkflowEngine:
-    """工作流引擎 - 管理六阶段状态机"""
+    """工作流引擎 - 管理动态阶段状态机"""
 
     def __init__(self):
         self.agent_factories = {
@@ -1386,6 +1386,9 @@ class WorkflowEngine:
                 annotate_regeneration(data.get("artifacts") or {}, getattr(state, "meta", None))
             except Exception as exc:  # noqa: BLE001 - 派生失败不影响快照
                 logger.warning("needs_regeneration 派生失败：%s", exc)
+            from config import Config
+
+            data["reference_stage_health"] = self._assess_reference_state(state)
         # 内部运行态只通过稳定顶层投影暴露，meta 保持 Agent/public 口径。
         reparse = self._cast_reparse_record(state)
         reparse_fields = (
@@ -1510,19 +1513,41 @@ class WorkflowEngine:
 
     def update_session_meta(self, session_id: str, updates: Dict[str, Any], allowed_keys: tuple[str, ...]) -> Dict[str, Any]:
         """Update session-level generation settings through one committed change."""
+        from config import Config
+
+        hidden_stale_keys = ("style", "video_ratio", "video_resolution", "image_t2i_model", "image_it2i_model")
+
         def apply(after: WorkflowState) -> None:
             if not after.meta:
                 after.meta = {}
-            previous_mode = after.meta.get("video_generation_mode")
+            before_meta = dict(after.meta)
+            previous_mode = str(before_meta.get("video_generation_mode") or settings.VIDEO_GENERATION_MODE or "first_frame")
+            requested_mode = previous_mode
+            if "video_generation_mode" in updates:
+                requested_mode = str(
+                    updates.get("video_generation_mode") or settings.VIDEO_GENERATION_MODE or "first_frame"
+                )
+                # 只在模式实际变化时做耦合判定：旧会话只改 style/模型 不得被误拒。
+                if (
+                    requested_mode != previous_mode
+                    and not Config.REFERENCE_GENERATION_ENABLED
+                    and requested_mode != "reference"
+                ):
+                    raise ReferenceStageModeConflictError(requested_mode)
+            changed_keys = {
+                key for key in hidden_stale_keys
+                if key in updates and before_meta.get(key) != updates.get(key)
+            }
             for key in allowed_keys:
                 if key in updates:
                     after.meta[key] = updates[key]
-            if "video_generation_mode" in updates:
-                mode = str(after.meta.get("video_generation_mode") or "first_frame")
-                if mode != previous_mode:
-                    # 先对齐标记、后重算：保证快照晋升与状态判定看到同一份产物（design D3/D7）
-                    self._align_reference_skip(after, mode)
-                    self._recalculate_all_statuses(after)
+            if "video_generation_mode" in updates and requested_mode != previous_mode:
+                # 启用时才对齐可见跳过标记；禁用时只维护隐藏产物。
+                if Config.REFERENCE_GENERATION_ENABLED:
+                    self._align_reference_skip(after, requested_mode)
+                self._recalculate_all_statuses(after)
+            if not Config.REFERENCE_GENERATION_ENABLED and changed_keys:
+                self._mark_hidden_reference_stale(after, reason="session_meta_changed")
 
         state, _ = self._mutate(session_id, apply)
         return {"status": "ok", "meta": copy.deepcopy(state.meta)}
@@ -1540,6 +1565,48 @@ class WorkflowEngine:
             artifact["skip"] = build_reference_skip(mode)
         else:
             artifact.pop("skip", None)
+
+    @staticmethod
+    def _assess_reference_state(state: WorkflowState) -> Dict[str, Any]:
+        from config import Config
+
+        return assess_reference_stage(
+            artifacts=state.artifacts,
+            meta=state.meta,
+            status=state.status,
+            stage_progress=state.stage_progress,
+            enabled=bool(Config.REFERENCE_GENERATION_ENABLED),
+        )
+
+    def _mark_hidden_reference_stale(
+        self,
+        state: WorkflowState,
+        *,
+        reason: str,
+        stale_episodes: Optional[List[int]] = None,
+    ) -> bool:
+        """仅当参考图禁用且已有产物时记录隐藏过期；不创建产物、不清空选择。"""
+        from config import Config
+
+        key = WorkflowStage.REFERENCE_GENERATION.value
+        if Config.REFERENCE_GENERATION_ENABLED:
+            return False
+        artifact = state.artifacts.get(key)
+        if not isinstance(artifact, dict) or not artifact:
+            return False
+        progress_value = state.stage_progress.get(key)
+        progress = dict(progress_value) if isinstance(progress_value, dict) else {}
+        progress["hidden_stale"] = True
+        progress["hidden_stale_reason"] = reason
+        progress["hidden_stale_at"] = time.time()
+        incoming = {int(value) for value in (stale_episodes or []) if isinstance(value, int)}
+        if incoming:
+            existing = {value for value in (progress.get("stale_episodes") or []) if isinstance(value, int)}
+            progress["stale_episodes"] = sorted(incoming | existing)
+        state.stage_progress[key] = progress
+        if state.status.get(key) in ("completed", "session_completed", "error"):
+            state.status[key] = STATUS_RECONFIRM
+        return True
 
     @staticmethod
     def _reference_has_selection(state: WorkflowState) -> bool:
@@ -1586,6 +1653,10 @@ class WorkflowEngine:
 
     @staticmethod
     def _validate_stage_entry(state: WorkflowState, stage: str, intervention: Any = None) -> None:
+        from config import Config
+
+        if stage == WorkflowStage.REFERENCE_GENERATION.value and not Config.REFERENCE_GENERATION_ENABLED:
+            raise StageDisabledError(stage)
         if stage == WorkflowStage.SCRIPT_GENERATION.value:
             if script_guard.script_locked(state) and not WorkflowEngine._is_preview_only_delete(intervention):
                 raise ScriptLockedError()
@@ -1637,11 +1708,7 @@ class WorkflowEngine:
         workflow_store.reject_internal_meta_fields(modifications)
         if modifications.get("action") == "reparse_cast":
             raise ScriptActionNotSupportedError("reparse_cast")
-        if stage == WorkflowStage.SCRIPT_GENERATION.value:
-            if script_guard.script_locked(state) and not self._is_preview_only_delete(modifications):
-                raise ScriptLockedError()
-        elif stage in script_guard.DOWNSTREAM_STAGES and not script_guard.cast_reparse_ready(state):
-            raise CastReparseNotReadyError()
+        self._validate_stage_entry(state, stage, modifications)
         self._ensure_stage_seeded(session_id, stage)
         self._ensure_session_language(session_id)
         state = self._require(session_id)
@@ -1690,7 +1757,7 @@ class WorkflowEngine:
                     data['selected_clips'] = selected_clips
 
     def _seed_stage_items_from_script(self, state: WorkflowState) -> bool:
-        """第 2 阶段无产物条目时，从剧本产物种子化角色/场景条目（pending、空版本）。
+        """角色/场景设计阶段无产物条目时，从剧本产物种子化角色/场景条目（pending、空版本）。
 
         刻意不调用 _recalculate_all_statuses：避免阶段在执行前就从 pending 变 waiting；
         返回是否有变更（需要落盘）。
@@ -1875,22 +1942,24 @@ class WorkflowEngine:
         return changed
 
     @staticmethod
-    def _reconfirm_stage_keys(*, from_stage: WorkflowStage) -> List[str]:
-        """参与待重新确认标记的阶段区间：启用序列中 `from_stage` 起、到后期制作之前。
-
-        按 `get_stage_order()` 取，因此可选注入阶段（prompt_rewrite）启用时自然参与标记，
-        禁用时不产生任何键；MUST NOT 用固定“阶段 3/4/5”编号硬编码。
-        """
-        order = get_stage_order()
+    def _reconfirm_stage_keys(state: WorkflowState, *, from_stage: WorkflowStage) -> List[str]:
+        """返回生命周期标记范围：启用阶段，加上已有产物的隐藏参考图。"""
+        enabled = set(get_stage_order())
         try:
-            start = order.index(from_stage)
+            start = _FULL_STAGE_ORDER.index(from_stage)
         except ValueError:
             return []
         keys: List[str] = []
-        for stage in order[start:]:
+        for stage in _FULL_STAGE_ORDER[start:]:
             if stage in (WorkflowStage.POST_PRODUCTION, WorkflowStage.INIT, WorkflowStage.COMPLETED):
                 continue
-            keys.append(stage.value)
+            hidden_reference = (
+                stage == WorkflowStage.REFERENCE_GENERATION
+                and isinstance(state.artifacts.get(stage.value), dict)
+                and bool(state.artifacts.get(stage.value))
+            )
+            if stage in enabled or hidden_reference:
+                keys.append(stage.value)
         return keys
 
     def _mark_downstream_reconfirm(
@@ -2000,9 +2069,14 @@ class WorkflowEngine:
         )
         self._mark_downstream_reconfirm(
             state,
-            self._reconfirm_stage_keys(from_stage=from_stage),
+            self._reconfirm_stage_keys(state, from_stage=from_stage),
             stale_storyboards if changed_body else [],
             baseline=baseline,
+        )
+        self._mark_hidden_reference_stale(
+            state,
+            reason="script_structure_changed",
+            stale_episodes=stale_storyboards or changed_episodes,
         )
         # 4) 成片：只写提示，不改状态、不清空、不重跑
         self._mark_final_videos_stale(state)
@@ -2092,8 +2166,12 @@ class WorkflowEngine:
                 (WorkflowStage.VIDEO_GENERATION, "clips"),
             )
             for stage, list_key in containers:
-                # 提示词改写被禁用时：不创建该键，也不参与清理
-                if stage not in get_stage_order():
+                # 禁用阶段不创建键；已有隐藏参考图仍参与孤儿清理。
+                if stage not in get_stage_order() and not (
+                    stage == WorkflowStage.REFERENCE_GENERATION
+                    and isinstance(state.artifacts.get(stage.value), dict)
+                    and bool(state.artifacts.get(stage.value))
+                ):
                     continue
                 key = stage.value
                 artifact = state.artifacts.get(key)
@@ -2111,9 +2189,12 @@ class WorkflowEngine:
 
         self._mark_downstream_reconfirm(
             state,
-            self._reconfirm_stage_keys(from_stage=WorkflowStage.REFERENCE_GENERATION),
+            self._reconfirm_stage_keys(state, from_stage=WorkflowStage.REFERENCE_GENERATION),
             sorted(episodes),
             baseline=baseline,
+        )
+        self._mark_hidden_reference_stale(
+            state, reason="storyboard_rerun", stale_episodes=sorted(episodes)
         )
         self._mark_final_videos_stale(state)
         if removed:
@@ -2301,7 +2382,7 @@ class WorkflowEngine:
         if stage == WorkflowStage.SCRIPT_GENERATION:
             return
 
-        # 案例 2: 分镜生成或修改同步到第四、第五阶段 (Storyboard -> Ref/Video)
+        # 案例 2: 分镜生成或修改同步到参考图、视频阶段 (Storyboard -> Ref/Video)
         if stage == WorkflowStage.STORYBOARD:
             episodes = payload.get("episodes", []) if isinstance(payload, dict) else payload
             if not isinstance(episodes, list):
@@ -2333,43 +2414,69 @@ class WorkflowEngine:
                         "name": f"第{ep_n}集-片段{s_i}"
                     })
             
-            if not all_sync_clips:
-                return
-
-            # (A) 同步到第四阶段 (参考图生成)
+            # (A) 同步到参考图阶段：启用时保持现状；禁用时只维护已有隐藏产物。
             ref_stage_key = WorkflowStage.REFERENCE_GENERATION.value
             ref_art = state.artifacts.get(ref_stage_key)
-            if not isinstance(ref_art, dict):
-                ref_art = {"scenes": [], "version": 1}
-            
-            existing_scenes = ref_art.get("scenes", [])
-            for c_info in all_sync_clips:
-                id = c_info["segment_id"]
-                idx = next((i for i, s in enumerate(existing_scenes) if s.get("id") == id), -1)
-                if idx == -1:
-                    existing_scenes.append({
-                        "id": id,
-                        "name": c_info["name"],
-                        "index": c_info["index"],
-                        "description": c_info["desc_ref"],
-                        "selected": "",
-                        "versions": [],
-                        "status": "pending",
-                        "episode": c_info["episode"]
-                    })
-                else:
-                    # 更新已有记录
-                    existing_scenes[idx]["description"] = c_info["desc_ref"]
-                    existing_scenes[idx]["episode"] = c_info["episode"]
-                    existing_scenes[idx]["index"] = c_info["index"]
-                    existing_scenes[idx]["name"] = c_info["name"]
-            
-            # 排序：确保片段显示顺序正确 (按 id 排序，例如 seg_01_01 < seg_07_01)
-            existing_scenes.sort(key=lambda x: x.get("id", ""))
-            ref_art["scenes"] = existing_scenes
-            state.artifacts[ref_stage_key] = ref_art
+            reference_visible = WorkflowStage.REFERENCE_GENERATION in get_stage_order()
 
-            # (B) 同步到第五阶段 (视频生成)
+            if not all_sync_clips:
+                # 清空分镜/删除全部 segment 时，隐藏参考图仍需清理全部孤儿引用并标记过期。
+                if not reference_visible and isinstance(ref_art, dict) and ref_art.get("scenes"):
+                    ref_art["scenes"] = []
+                    state.artifacts[ref_stage_key] = ref_art
+                    self._mark_hidden_reference_stale(state, reason="storyboard_sync")
+                return
+
+            if reference_visible or (isinstance(ref_art, dict) and bool(ref_art)):
+                if not isinstance(ref_art, dict):
+                    ref_art = {"scenes": [], "version": 1}
+
+                existing_scenes = ref_art.get("scenes", [])
+                ref_changed = False
+                for c_info in all_sync_clips:
+                    id = c_info["segment_id"]
+                    idx = next((i for i, s in enumerate(existing_scenes) if s.get("id") == id), -1)
+                    if idx == -1:
+                        existing_scenes.append({
+                            "id": id,
+                            "name": c_info["name"],
+                            "index": c_info["index"],
+                            "description": c_info["desc_ref"],
+                            "selected": "",
+                            "versions": [],
+                            "status": "pending",
+                            "episode": c_info["episode"]
+                        })
+                        ref_changed = True
+                    else:
+                        # 更新已有记录；只有字段实际变化才标隐藏过期，空操作保存不标记。
+                        for key, value in (
+                            ("description", c_info["desc_ref"]),
+                            ("episode", c_info["episode"]),
+                            ("index", c_info["index"]),
+                            ("name", c_info["name"]),
+                        ):
+                            if existing_scenes[idx].get(key) != value:
+                                existing_scenes[idx][key] = value
+                                ref_changed = True
+
+                # 排序：确保片段显示顺序正确 (按 id 排序，例如 seg_01_01 < seg_07_01)
+                if not reference_visible:
+                    valid_ids = {item["segment_id"] for item in all_sync_clips}
+                    pruned_scenes = [
+                        item for item in existing_scenes
+                        if not isinstance(item, dict) or str(item.get("id") or "") in valid_ids
+                    ]
+                    if len(pruned_scenes) != len(existing_scenes):
+                        ref_changed = True
+                    existing_scenes = pruned_scenes
+                existing_scenes.sort(key=lambda x: x.get("id", ""))
+                ref_art["scenes"] = existing_scenes
+                state.artifacts[ref_stage_key] = ref_art
+                if not reference_visible and ref_changed:
+                    self._mark_hidden_reference_stale(state, reason="storyboard_sync")
+
+            # (B) 同步到视频生成阶段
             video_stage_key = WorkflowStage.VIDEO_GENERATION.value
             video_art = state.artifacts.get(video_stage_key)
             if not isinstance(video_art, dict):
@@ -2457,14 +2564,17 @@ class WorkflowEngine:
                 if not episodes or any(not ep.get("segments") for ep in episodes):
                     has_pending = True
             elif s_val == "reference_generation":
-                scenes = art.get("scenes", [])
-                mode = str((state.meta or {}).get("video_generation_mode") or "first_frame") if isinstance(state.meta, dict) else "first_frame"
+                assessment = self._assess_reference_state(state)
+                mode = assessment["mode"]
                 if mode == "reference":
                     # reference 模式：产物不参与下游取值，一律判完成，不读清单内容
                     # （占位条目由分镜同步写入，不得被读作待生成）
                     has_pending = False
-                elif not scenes or any(not s.get("selected") for s in scenes):
-                    has_pending = True
+                elif assessment["health"] == "stale":
+                    state.status[s_val] = STATUS_RECONFIRM
+                    continue
+                else:
+                    has_pending = assessment["health"] != "ready"
             elif s_val == "prompt_rewrite":
                 items = art.get("items", [])
                 if not items or any(i.get("status") not in ("done", "failed") for i in items):
@@ -3351,6 +3461,10 @@ class WorkflowEngine:
                     after.artifacts[downstream.value] = {}
                     after.stage_progress.pop(downstream.value, None)
                     after.status[downstream.value] = "pending"
+                from config import Config
+
+                if not Config.REFERENCE_GENERATION_ENABLED:
+                    self._mark_hidden_reference_stale(after, reason="upstream_force_regenerate")
             # 重新计算所有阶段的状态（基于 artifacts 里的数据完整性）
             if not run.background and after.status.get(stage_key) == "running":
                 after.status[stage_key] = "pending"
@@ -3582,7 +3696,8 @@ class WorkflowEngine:
     def _continue_workflow(
         self, session_id: str, stage: Optional[str] = None, allow_failed_items: bool = False
     ) -> Dict:
-        if self.get_state(session_id) is None:
+        state = self.get_state(session_id)
+        if state is None:
             return {
                 "status": "error",
                 "openclaw": "会话不存在，请刷新后重试。",
@@ -3590,23 +3705,47 @@ class WorkflowEngine:
                 "current_status": "missing",
             }
         response: Dict[str, Any] = {}
+        enabled = [item.value for item in get_stage_order()]
+        known = {item.value for item in _FULL_STAGE_ORDER}
+        explicit_stage = stage if isinstance(stage, str) and stage else None
+
+        # 显式指定已知但禁用阶段：拒绝，不回退、不确认其它阶段。
+        if explicit_stage and explicit_stage not in enabled:
+            if explicit_stage in known:
+                response.update({
+                    "status": "error",
+                    "code": "stage_disabled",
+                    "openclaw": str(StageDisabledError(explicit_stage)),
+                    "message": str(StageDisabledError(explicit_stage)),
+                    "current_status": state.status.get(explicit_stage),
+                    "status_map": copy.deepcopy(state.status),
+                })
+                return response
+            logger.warning("[continue_workflow] 未知非法 stage=%r，回退 current_stage", explicit_stage)
 
         def apply(after: WorkflowState) -> Any:
             current_stage_str = after.current_stage.value if hasattr(after.current_stage, "value") else str(after.current_stage)
-            # 可选 stage：从哪个阶段点确认就只确认哪个阶段，不被归位后的 current_stage 误伤；
-            # 非法/不在启用序列时回退 current_stage（旧客户端兼容）
-            target_str = current_stage_str
-            if isinstance(stage, str) and stage:
-                enabled = [s.value for s in get_stage_order()]
-                if stage in enabled:
-                    target_str = stage
+            target_str = explicit_stage or current_stage_str
+            if explicit_stage and explicit_stage not in enabled:
+                target_str = current_stage_str
+
+            # 不传 stage 且当前阶段已隐藏：跳过隐藏阶段，不写它的状态。
+            if target_str not in enabled:
+                try:
+                    target_stage = WorkflowStage(target_str)
+                except ValueError:
+                    target_stage = after.current_stage
+                next_stage = self._get_next_stage(target_stage)
+                if next_stage:
+                    after.current_stage = next_stage
+                    response.update({"status": "ready", "next_stage": next_stage.value, "session_id": session_id})
                 else:
-                    logger.warning("[continue_workflow] 非法 stage=%r，回退 current_stage=%r", stage, current_stage_str)
+                    response.update({"status": "completed", "session_id": session_id})
+                return None
+
             logger.info(f"[continue_workflow] session={session_id}, target_stage={target_str}, current_stage={current_stage_str}, status={after.status}")
-            # 在继续之前，先重新扫描一次状态，确保最新的选择已被计入
             self._recalculate_all_statuses(after)
             current_status = after.status.get(target_str)
-            # 如果当前状态是 running，说明阶段还在执行中，不能继续
             if current_status == "running":
                 response.update({
                     "status": "waiting",
@@ -3615,8 +3754,7 @@ class WorkflowEngine:
                     "current_status": "running",
                 })
                 return _NO_COMMIT
-            # waiting/completed/reconfirm：用户确认后直接进入下一阶段
-            # reconfirm 的语义是“接受现有产物并继续”：不重跑、不清空产物
+
             if current_status in ("waiting", "completed", "session_completed", STATUS_RECONFIRM):
                 if target_str == WorkflowStage.SCRIPT_GENERATION.value and not script_guard.cast_reparse_ready(after):
                     raise CastReparseNotReadyError()
@@ -3639,34 +3777,36 @@ class WorkflowEngine:
                         raise StoryboardIncompleteError(
                             coverage["missing_episodes"], coverage["empty_episodes"]
                         )
-                # 参考图阶段：非 reference 模式且无可用选中图时，拒绝直接置为已完成；
-                # 否则“继续”会绕过“切回首帧后必须重新生成分镜图”的要求（design D7）
                 if target_str == WorkflowStage.REFERENCE_GENERATION.value:
-                    mode = str((after.meta or {}).get("video_generation_mode") or "first_frame")
-                    if mode != "reference" and not self._reference_has_selection(after):
+                    assessment = self._assess_reference_state(after)
+                    if assessment["health"] in ("missing", "incomplete"):
                         response.update({
                             "status": "error",
-                            "openclaw": "参考图阶段缺少可用的分镜图：请先重新生成分镜参考图后再继续。",
-                            "message": "需要先生成分镜图",
+                            "code": "reference_input_not_ready",
+                            "openclaw": str(ReferenceInputNotReadyError(assessment)),
+                            "message": str(ReferenceInputNotReadyError(assessment)),
                             "current_status": current_status,
+                            "assessment": assessment,
                         })
                         return _NO_COMMIT
+                    # stale/reconfirm：/continue 本身即显式接受，允许继续并清除隐藏标记。
+
                 after.status[target_str] = "completed"
-                # 确认 = 接受该阶段现有结果：无论原状态是什么都清掉它自己的过期详情，
-                # 其它阶段的标记不动
                 progress = after.stage_progress.get(target_str)
                 if isinstance(progress, dict) and any(
-                    key in progress for key in ("stale", "stale_episodes", "stale_reason", "stale_at")
+                    key in progress
+                    for key in ("stale", "stale_episodes", "stale_reason", "stale_at", "hidden_stale", "hidden_stale_reason", "hidden_stale_at")
                 ):
                     after.stage_progress[target_str] = {
-                        key: value for key, value in progress.items()
-                        if key not in ("stale", "stale_episodes", "stale_reason", "stale_at")
+                        key: value
+                        for key, value in progress.items()
+                        if key not in ("stale", "stale_episodes", "stale_reason", "stale_at", "hidden_stale", "hidden_stale_reason", "hidden_stale_at")
                     }
                 try:
                     target_stage = WorkflowStage(target_str)
                 except ValueError:
                     target_stage = after.current_stage
-                if isinstance(stage, str) and stage and not any(v == "running" for v in after.status.values()):
+                if explicit_stage and not any(value == "running" for value in after.status.values()):
                     after.current_stage = target_stage
                 next_stage = self._get_next_stage(target_stage)
                 if not next_stage:
@@ -3674,7 +3814,7 @@ class WorkflowEngine:
                 else:
                     response.update({"status": "ready", "next_stage": next_stage.value, "session_id": session_id})
                 return None
-            # 其他状态（如 pending, stopped, error）不允许继续
+
             response.update({
                 "status": "error",
                 "openclaw": f"当前状态 {current_status} 不允许继续，请检查会话状态。",
@@ -3684,8 +3824,6 @@ class WorkflowEngine:
             return _NO_COMMIT
 
         state, _ = self._mutate(session_id, apply)
-        # 所有分支都回到会话当前的状态表（包括 running/error 的 `_NO_COMMIT`）：
-        # 前端需要据此同步全阶段视图，否则拒绝继续时界面会停在旧状态
         response["status_map"] = copy.deepcopy(state.status)
         if response.get("status") == "completed":
             media_refs.cleanup_session_refs(session_id)
@@ -3695,6 +3833,10 @@ class WorkflowEngine:
 
     def update_artifact(self, session_id: str, stage: str, body: Dict[str, Any]) -> Dict[str, Any]:
         """Apply a user edit (plus cross-stage sync) and commit it in one transaction."""
+        from config import Config
+
+        if stage == WorkflowStage.REFERENCE_GENERATION.value and not Config.REFERENCE_GENERATION_ENABLED:
+            raise StageDisabledError(stage)
         sync_info: Dict[str, Any] = {}
         ignored_fields: List[str] = []
         cast_reparse_requested = False
@@ -4129,6 +4271,10 @@ class WorkflowEngine:
         state = self.get_state(session_id)
         if not state:
             raise KeyError(f"Session not found: {session_id}")
+        from config import Config
+
+        if stage == WorkflowStage.REFERENCE_GENERATION.value and not Config.REFERENCE_GENERATION_ENABLED:
+            raise StageDisabledError(stage)
 
         # 跳过形态的接口防线：目标条目不存在时不得凭空新建（design D9）
         if stage == WorkflowStage.REFERENCE_GENERATION.value and item_type == "scenes":
@@ -4224,6 +4370,17 @@ class WorkflowEngine:
             except KeyError:
                 # 扫描与恢复之间会话可能已被删除；不阻断其它会话启动。
                 continue
+        return recovered
+
+    def recalculate_loaded_sessions(self) -> int:
+        """配置阶段集合变化后，对已加载会话做 best-effort 状态重算。"""
+        recovered = 0
+        for sid in list(self.sessions):
+            try:
+                self._mutate(sid, lambda after: self._recalculate_all_statuses(after))
+                recovered += 1
+            except Exception as exc:  # noqa: BLE001 - 单会话失败不阻断配置保存
+                logger.warning("配置切换后状态重算失败 session=%s: %s", sid, exc)
         return recovered
 
     def load_sessions(self) -> int:

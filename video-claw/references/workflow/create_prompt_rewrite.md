@@ -1,7 +1,7 @@
 # 提示词改写（可选阶段）
 
 > 本阶段仅在 `h3_rewrite.enable=true`（`config.yaml` 或 `.env` 的 `VC_H3_REWRITE__ENABLE`）时存在，
-> 位于参考图（停点5）与视频生成之间。默认禁用时主流程保持六阶段，跳过本文档。
+> 位于参考图阶段与视频生成阶段之间。默认禁用时主流程跳过本阶段。
 
 执行阶段：把每个分镜的镜头描述改写为 MiniMax H3 规范的提示词（原生实现：知识资产内嵌于
 `prompts/prompt_rewrite/`，本地 LLM 调用；输入模式由 `video_generation_mode` 与素材角色推导，

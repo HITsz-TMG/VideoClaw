@@ -8,6 +8,7 @@ import { useEffect, useState, type CSSProperties } from 'react';
 import { clearTempCache, fetchPipelineTasks, fetchSandboxTasks, fetchSessions, type PipelineTask, type SandboxTask, type SessionSummary } from '@/lib/workflowApi';
 import { useIdentity } from '@/lib/identityGuard';
 import { PIPELINE_UNAVAILABLE_MESSAGE, isPipelineAvailable, isPipelineHidden } from '@/lib/pipelineAvailability';
+import { useEnabledStagesResult } from './TopBar';
 
 interface NavItem {
   href: string;
@@ -67,12 +68,14 @@ type RunningTaskItem = {
   progress: number;
 };
 
-const WORKFLOW_STAGE_COUNT = 7;
 const COMPLETED_TASK_DISMISS_KEY = 'video-claw.dismissed-completed-tasks';
 const SIDEBAR_OPEN_KEY = 'video-claw.sidebar-open';
 
-function projectTaskFromSession(session: SessionSummary): RunningTaskItem | null {
-  const statusMap = session.status || {};
+function projectTaskFromSession(session: SessionSummary, enabledStages: string[]): RunningTaskItem | null {
+  const allowed = new Set(enabledStages);
+  const statusMap = Object.fromEntries(
+    Object.entries(session.status || {}).filter(([stage]) => allowed.has(stage)),
+  );
   const values = Object.values(statusMap);
   if (!values.includes('running')) return null;
   const completed = values.filter(value => ['completed', 'session_completed'].includes(String(value))).length;
@@ -83,23 +86,25 @@ function projectTaskFromSession(session: SessionSummary): RunningTaskItem | null
     title: session.idea || session.id || '',
     scope: runningStage ? `主流程 · ${runningStage}` : '主流程',
     status: 'running',
-    progress: Math.round((completed / WORKFLOW_STAGE_COUNT) * 100),
+    progress: enabledStages.length ? Math.round((completed / enabledStages.length) * 100) : 0,
   };
 }
 
-const CORE_WORKFLOW_STAGES = ['script_generation', 'character_design', 'storyboard', 'reference_generation', 'video_generation', 'post_production'];
-
-function projectReviewTaskFromSession(session: SessionSummary): RunningTaskItem | null {
-  const statusMap: Record<string, string> = session.status || {};
+function projectReviewTaskFromSession(session: SessionSummary, enabledStages: string[]): RunningTaskItem | null {
+  const allowed = new Set(enabledStages);
+  const statusMap: Record<string, string> = Object.fromEntries(
+    Object.entries(session.status || {}).filter(([stage]) => allowed.has(stage)),
+  );
   const values = Object.values(statusMap).map(String);
   // 执行中 / 出错的会话分别由「进行中任务」与错误提示处理，不进入本面板
   if (values.includes('running') || values.includes('error')) return null;
 
-  const completedStages = CORE_WORKFLOW_STAGES.filter(stage =>
+  const coreStages = enabledStages.filter(stage => stage !== 'prompt_rewrite');
+  const completedStages = coreStages.filter(stage =>
     ['completed', 'session_completed'].includes(String(statusMap[stage])),
   );
-  const waitingStage = CORE_WORKFLOW_STAGES.find(stage => String(statusMap[stage]) === 'waiting');
-  const allDone = completedStages.length >= CORE_WORKFLOW_STAGES.length || statusMap.completed === 'completed';
+  const waitingStage = coreStages.find(stage => String(statusMap[stage]) === 'waiting');
+  const allDone = completedStages.length >= coreStages.length || statusMap.completed === 'completed';
 
   // 进入本面板：有停留待确认的阶段（含手动停止保留），或已完成部分阶段、等待用户确认继续
   if (!waitingStage && completedStages.length === 0) return null;
@@ -110,7 +115,7 @@ function projectReviewTaskFromSession(session: SessionSummary): RunningTaskItem 
     title: session.idea || session.title || session.id || '',
     scope: waitingStage ? `主流程 · ${waitingStage}` : '主流程',
     status: allDone ? 'completed' : 'waiting',
-    progress: allDone ? 100 : Math.round((completedStages.length / CORE_WORKFLOW_STAGES.length) * 100),
+    progress: allDone ? 100 : coreStages.length ? Math.round((completedStages.length / coreStages.length) * 100) : 0,
   };
 }
 
@@ -259,6 +264,7 @@ function SidebarTaskPanels({ currentPath }: { currentPath: string }) {
   const [completedTasks, setCompletedTasks] = useState<RunningTaskItem[]>([]);
   const [dismissedCompleted, setDismissedCompleted] = useState<Set<string>>(() => loadDismissedCompletedTasks());
   const [loading, setLoading] = useState(false);
+  const { ids: enabledStages, ready: stagesReady } = useEnabledStagesResult();
 
   const load = async () => {
     setLoading(true);
@@ -271,11 +277,11 @@ function SidebarTaskPanels({ currentPath }: { currentPath: string }) {
       setRunningTasks([
         ...sandboxRecords.map(sandboxTaskItem),
         ...pipelineRecords.map(pipelineTaskItem).filter((task): task is RunningTaskItem => Boolean(task)),
-        ...sessions.map(projectTaskFromSession).filter((task): task is RunningTaskItem => Boolean(task)),
+        ...(stagesReady ? sessions.map(session => projectTaskFromSession(session, enabledStages)) : []).filter((task): task is RunningTaskItem => Boolean(task)),
       ]);
       setCompletedTasks([
         ...pipelineRecords.map(pipelineCompletedTaskItem).filter((task): task is RunningTaskItem => Boolean(task)),
-        ...sessions.map(projectReviewTaskFromSession).filter((task): task is RunningTaskItem => Boolean(task)),
+        ...(stagesReady ? sessions.map(session => projectReviewTaskFromSession(session, enabledStages)) : []).filter((task): task is RunningTaskItem => Boolean(task)),
       ].filter(task => !dismissedCompleted.has(task.id)));
     } finally {
       setLoading(false);

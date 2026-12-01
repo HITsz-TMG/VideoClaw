@@ -97,6 +97,42 @@ class PromptRewriteFailedItemsError(ValueError):
         )
 
 
+class StageDisabledError(ValueError):
+    """客户端尝试执行或写入一个已被配置禁用的阶段。"""
+
+    code = "stage_disabled"
+
+    def __init__(self, stage: str):
+        self.stage = stage
+        super().__init__(f"阶段 {stage} 已禁用：请在设置页开启对应开关，或按 .env.example 配置后重建后端")
+
+
+class ReferenceStageModeConflictError(ValueError):
+    """参考图阶段禁用时选择了依赖参考图的视频生成模式。"""
+
+    code = "reference_stage_disabled"
+
+    def __init__(self, mode: str):
+        self.mode = mode
+        super().__init__(
+            f"参考图阶段已禁用，当前模式 {mode} 无法生成视频："
+            "请改用参考图生视频模式（reference），或开启参考图阶段"
+        )
+
+
+class ReferenceInputNotReadyError(ValueError):
+    """参考图阶段启用但当前产物不完整或尚未显式接受过期结果。"""
+
+    code = "reference_input_not_ready"
+
+    def __init__(self, assessment: dict):
+        self.assessment = assessment
+        missing = ", ".join(assessment.get("missing_ids") or [])
+        reason = assessment.get("health") or "not_ready"
+        detail = f"；缺少分镜：{missing}" if missing else ""
+        super().__init__(f"参考图尚未就绪（{reason}）{detail}：请补齐/重新生成，或显式确认接受现有结果")
+
+
 class CastReparseStateError(ValueError):
     """重解析控制请求与当前状态/版本冲突。"""
 

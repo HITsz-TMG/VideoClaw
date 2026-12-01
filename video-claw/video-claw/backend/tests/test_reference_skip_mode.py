@@ -234,6 +234,9 @@ def test_other_stage_plans_unchanged_in_reference_mode():
 def _status_for(mode: str, artifact: dict) -> str:
     state = WorkflowState("sid-status")
     state.meta = {"video_generation_mode": mode}
+    state.artifacts["storyboard"] = {
+        "episodes": [{"episode_number": 1, "segments": [{"segment_id": "seg_1"}]}]
+    }
     state.artifacts["reference_generation"] = artifact
     workflow_engine._recalculate_all_statuses(state)
     return state.status["reference_generation"]
@@ -405,7 +408,8 @@ def test_continue_rejected_when_no_selection_and_not_reference_mode():
 
     result = asyncio.run(workflow_engine.continue_workflow(sid, "reference_generation"))
     assert result["status"] == "error"
-    assert result["message"] == "需要先生成分镜图"
+    assert result["code"] == "reference_input_not_ready"
+    assert "参考图尚未就绪" in result["message"]
     assert _status(sid) == "waiting", "拒绝后不得把阶段置为已完成"
 
 
@@ -420,6 +424,13 @@ def test_continue_passes_in_reference_mode():
 def test_continue_passes_in_frame_mode_with_selection():
     """非 reference 模式但有可用选中图时，继续正常通过（tasks 4.6）。"""
     sid = _new_session(mode="first_frame")
+    workflow_engine._mutate(
+        sid,
+        lambda state: state.artifacts.__setitem__(
+            "storyboard",
+            {"episodes": [{"episode_number": 1, "segments": [{"segment_id": "seg_1"}]}]},
+        ),
+    )
     workflow_engine.update_artifact(
         sid, "reference_generation", {"scenes": [{"id": "seg_1", "selected": "", "versions": []}]}
     )

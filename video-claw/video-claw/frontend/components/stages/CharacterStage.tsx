@@ -352,7 +352,7 @@ function AssetRow({
 }
 
 /* ─── 主组件 ─── */
-export default function CharacterStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, flaggedItems, onNavigateStage }: StageViewProps) {
+export default function CharacterStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, flaggedItems, onNavigateStage, stagesReady = true }: StageViewProps) {
   const characters: AssetVersion[] = (state.artifact as CharacterStageArtifact | undefined)?.characters || [];
   const settingsData: AssetVersion[] = (state.artifact as CharacterStageArtifact | undefined)?.settings || [];
 
@@ -422,6 +422,7 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
   };
 
   const handleUploadImage = async (type: 'characters' | 'settings', id: string, file: File) => {
+    if (!stagesReady) return;
     setUploadingIds(prev => new Set(prev).add(id));
     try {
       const result = await uploadArtifactImage(sessionId, 'character_design', type, id, file);
@@ -454,6 +455,7 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
   };
 
   const handleRegenerate = (type: 'characters' | 'settings', id: string) => {
+    if (!stagesReady) return;
     const source = type === 'characters' ? characters : settingsData;
     const asset = source.find(item => item.id === id);
     regenerationStartCounts.current[id] = asset?.versions?.length || 0;
@@ -605,6 +607,12 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
         hasPendingItems={hasPendingItems}
         hasNextStageStarted={hasNextStageStarted}
         isRunning={isRunning}
+        confirmDisabled={!stagesReady}
+        confirmDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
+        executeDisabled={!stagesReady}
+        executeDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
+        regenerateDisabled={!stagesReady}
+        regenerateDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
       />
     </div>
   );

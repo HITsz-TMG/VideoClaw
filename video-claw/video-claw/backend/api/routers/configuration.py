@@ -1,7 +1,9 @@
 from copy import deepcopy
+import logging
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from api.logging_config import apply_access_log_setting, apply_log_level_setting
@@ -9,6 +11,7 @@ from config import CONFIG_PATH, Config
 from core.identity import CurrentUser, get_current_user, require_admin
 
 router = APIRouter(tags=["Configuration"])
+logger = logging.getLogger(__name__)
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -49,6 +52,7 @@ async def get_config(user: CurrentUser = Depends(get_current_user)):
 
 @router.put("/api/config")
 async def update_config(req: ConfigUpdateRequest, _: CurrentUser = Depends(require_admin)):
+    before_stages = (bool(Config.H3_REWRITE_ENABLED), bool(Config.REFERENCE_GENERATION_ENABLED))
     try:
         config = Config.update_config(req.values)
     except ValueError as exc:
@@ -56,6 +60,14 @@ async def update_config(req: ConfigUpdateRequest, _: CurrentUser = Depends(requi
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     apply_log_level_setting()
     apply_access_log_setting()
+    after_stages = (bool(Config.H3_REWRITE_ENABLED), bool(Config.REFERENCE_GENERATION_ENABLED))
+    if after_stages != before_stages:
+        from api.dependencies import workflow_engine
+
+        try:
+            await run_in_threadpool(workflow_engine.recalculate_loaded_sessions)
+        except Exception:  # noqa: BLE001 - 重算失败不阻断配置保存，health/写路径兜底
+            logger.exception("配置阶段集合变化后，已加载会话状态重算失败")
     return {
         "config": _redact_config(config, True),
         "path": str(CONFIG_PATH),

@@ -35,48 +35,102 @@ export const STAGES = [
 
 export type StageId = typeof STAGES[number]['id'];
 
-/** 禁用态（默认）的阶段集合：不含 prompt_rewrite，与引入本阶段前的六阶段一致 */
+/** 禁用态（默认）的阶段集合：不含 prompt_rewrite，与引入本阶段前的默认阶段集合一致 */
 export const DEFAULT_ENABLED_STAGES: string[] = STAGES.map(s => s.id).filter(id => id !== 'prompt_rewrite');
 
 let cachedEnabledStages: string[] | null = null;
+let cachedEnabledStagesReady = false;
+let cachedReferenceGenerationEnabled: boolean | null = null;
 // 负缓存：后端停机/异常时避免组件随重挂反复打 /api/stages（短 TTL 后允许重试）
 let negativeCacheUntil = 0;
 const NEGATIVE_CACHE_TTL_MS = 60_000;
 
-async function fetchEnabledStages(): Promise<string[]> {
-  if (cachedEnabledStages) return cachedEnabledStages;
-  if (Date.now() < negativeCacheUntil) return DEFAULT_ENABLED_STAGES;
+type EnabledStagesResult = { ids: string[]; ready: boolean };
+
+async function fetchEnabledStagesResult(): Promise<EnabledStagesResult> {
+  if (cachedEnabledStages && cachedEnabledStagesReady) {
+    return { ids: cachedEnabledStages, ready: true };
+  }
+  if (Date.now() < negativeCacheUntil) return { ids: DEFAULT_ENABLED_STAGES, ready: false };
   try {
     const resp = await apiFetch('/api/stages');
     if (!resp.ok) {
       negativeCacheUntil = Date.now() + NEGATIVE_CACHE_TTL_MS;
-      return DEFAULT_ENABLED_STAGES;
+      return { ids: DEFAULT_ENABLED_STAGES, ready: false };
     }
     const data = await resp.json();
-    const ids: string[] = (data?.stages || [])
+    const rawStages = data?.stages;
+    if (!Array.isArray(rawStages)) {
+      negativeCacheUntil = Date.now() + NEGATIVE_CACHE_TTL_MS;
+      return { ids: DEFAULT_ENABLED_STAGES, ready: false };
+    }
+    const ids: string[] = rawStages
       .map((s: { id?: string }) => s?.id)
       .filter((id: string | undefined): id is string => Boolean(id));
     const valid = ids.filter(id => STAGES.some(s => s.id === id));
-    cachedEnabledStages = valid.length ? valid : DEFAULT_ENABLED_STAGES;
+    if (!valid.length) {
+      // 空/非法阶段列表必须保持未知态，不得用默认阶段集合冒充已就绪。
+      negativeCacheUntil = Date.now() + NEGATIVE_CACHE_TTL_MS;
+      return { ids: DEFAULT_ENABLED_STAGES, ready: false };
+    }
+    cachedEnabledStages = valid;
+    cachedReferenceGenerationEnabled = typeof data?.reference_generation_enabled === 'boolean'
+      ? data.reference_generation_enabled
+      : null;
+    cachedEnabledStagesReady = true;
+    return { ids: cachedEnabledStages, ready: true };
   } catch {
     negativeCacheUntil = Date.now() + NEGATIVE_CACHE_TTL_MS;
-    return DEFAULT_ENABLED_STAGES;
+    return { ids: DEFAULT_ENABLED_STAGES, ready: false };
   }
-  return cachedEnabledStages;
 }
 
-/** 后端启用的阶段列表（GET /api/stages 过滤）；加载完成前按禁用态（六阶段）渲染 */
-export function useEnabledStages(): string[] {
-  const [enabled, setEnabled] = useState<string[]>(cachedEnabledStages || DEFAULT_ENABLED_STAGES);
+/** 后端启用的阶段列表与 ready 状态；ready=false 时只能渲染静态骨架。 */
+export function useEnabledStagesResult(): EnabledStagesResult {
+  const [result, setResult] = useState<EnabledStagesResult>(() => ({
+    ids: cachedEnabledStages || DEFAULT_ENABLED_STAGES,
+    ready: Boolean(cachedEnabledStages && cachedEnabledStagesReady),
+  }));
   useEffect(() => {
-    if (cachedEnabledStages) return;
+    if (cachedEnabledStages && cachedEnabledStagesReady) return;
     let cancelled = false;
-    fetchEnabledStages().then(ids => {
-      if (!cancelled) setEnabled(ids);
+    fetchEnabledStagesResult().then(next => {
+      if (!cancelled) setResult(next);
     });
     return () => { cancelled = true; };
   }, []);
-  return enabled;
+  return result;
+}
+
+/** 兼容旧调用：只返回阶段 id 列表。 */
+export function useEnabledStages(): string[] {
+  return useEnabledStagesResult().ids;
+}
+
+/** 参考图开关的权威判定；未知态不锁、不误报。 */
+export function useReferenceGenerationEnabled(): { known: boolean; enabled: boolean } {
+  const [flag, setFlag] = useState<{ known: boolean; enabled: boolean }>(() => ({
+    known: cachedEnabledStagesReady && cachedReferenceGenerationEnabled !== null,
+    enabled: cachedReferenceGenerationEnabled ?? true,
+  }));
+  useEffect(() => {
+    if (cachedEnabledStagesReady && cachedReferenceGenerationEnabled !== null) return;
+    let cancelled = false;
+    fetchEnabledStagesResult().then(result => {
+      if (cancelled || !result.ready || cachedReferenceGenerationEnabled === null) return;
+      setFlag({ known: true, enabled: cachedReferenceGenerationEnabled });
+    });
+    return () => { cancelled = true; };
+  }, []);
+  return flag;
+}
+
+/** 设置页保存后清理模块级缓存；调用方随后整页刷新。 */
+export function resetEnabledStagesCache(): void {
+  cachedEnabledStages = null;
+  cachedEnabledStagesReady = false;
+  cachedReferenceGenerationEnabled = null;
+  negativeCacheUntil = 0;
 }
 
 export interface ModelConfig {
@@ -154,6 +208,11 @@ function ModelSelector({
   const [savingGlobal, setSavingGlobal] = useState(false);
   const [globalMessage, setGlobalMessage] = useState('');
   const [globalError, setGlobalError] = useState('');
+  const referenceFlag = useReferenceGenerationEnabled();
+  const referenceLocked = referenceFlag.known && !referenceFlag.enabled;
+  const effectiveMode = referenceLocked ? 'reference' : config.video_generation_mode;
+  const referenceMode = effectiveMode === 'reference';
+  const sessionReferenceMode = config.video_generation_mode === 'reference';
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -210,22 +269,22 @@ function ModelSelector({
   }, []);
 
   const update = (key: keyof ModelConfig, val: string | boolean) => {
-    onChange({ ...config, [key]: val });
+    onChange({ ...config, video_generation_mode: effectiveMode, [key]: val });
   };
 
   const activeVideoModel =
-    config.video_generation_mode === 'start_end_frame'
+    effectiveMode === 'start_end_frame'
       ? config.video_start_end_model
-      : config.video_generation_mode === 'reference'
+      : effectiveMode === 'reference'
         ? config.video_reference_model
         : config.video_first_frame_model;
   const activeVideoProviders =
-    config.video_generation_mode === 'start_end_frame'
+    effectiveMode === 'start_end_frame'
       ? startEndVideoProviders
-      : config.video_generation_mode === 'reference'
+      : effectiveMode === 'reference'
         ? referenceVideoProviders
         : firstFrameVideoProviders;
-  const activeVideoLabel = VIDEO_GENERATION_MODES.find(item => item.id === config.video_generation_mode)?.label || '首帧生视频';
+  const activeVideoLabel = VIDEO_GENERATION_MODES.find(item => item.id === effectiveMode)?.label || '首帧生视频';
 
   // 供模型切换联动读取最新 config（避免 effect 依赖 config 导致重复触发）。
   // 渲染期不写 ref（react-hooks/refs）：改为提交后同步；读取方均为异步回调，时序等价。
@@ -321,6 +380,7 @@ function ModelSelector({
   for (let v = durationMin; v <= durationMax; v++) durationOptions.push(v);
 
   const updateVideoMode = (mode: VideoGenerationMode) => {
+    if (referenceFlag.known && !referenceFlag.enabled && mode !== 'reference') return;
     const nextModel =
       mode === 'start_end_frame'
         ? config.video_start_end_model
@@ -331,12 +391,12 @@ function ModelSelector({
   };
 
   const updateActiveVideoModel = (model: string) => {
-    if (config.video_generation_mode === 'start_end_frame') {
-      onChange({ ...config, video_start_end_model: model, video_model: model });
-    } else if (config.video_generation_mode === 'reference') {
-      onChange({ ...config, video_reference_model: model, video_model: model });
+    if (effectiveMode === 'start_end_frame') {
+      onChange({ ...config, video_generation_mode: effectiveMode, video_start_end_model: model, video_model: model });
+    } else if (effectiveMode === 'reference') {
+      onChange({ ...config, video_generation_mode: effectiveMode, video_reference_model: model, video_model: model });
     } else {
-      onChange({ ...config, video_first_frame_model: model, video_model: model });
+      onChange({ ...config, video_generation_mode: effectiveMode, video_first_frame_model: model, video_model: model });
     }
   };
 
@@ -360,7 +420,7 @@ function ModelSelector({
           video_resolution: config.video_resolution,
           video_duration: config.video_duration,
           video_fps: config.video_fps,
-          video_generation_mode: config.video_generation_mode,
+          video_generation_mode: effectiveMode,
           video_dispatch_mode: config.video_dispatch_mode || 'auto',
           video_profile_id: config.video_profile_id || '',
           enable_concurrency: config.enable_concurrency,
@@ -429,21 +489,37 @@ function ModelSelector({
             <ProviderSelect value={config.image_t2i_model} providers={t2iProviders} onChange={v => update('image_t2i_model', v)} className={MODEL_SELECT_CLASS} />
           </label>
           <label className="flex flex-col gap-1">
-            <span className="text-[10px] text-gray-400 font-medium">图生图</span>
+            <span className="text-[10px] text-gray-400 font-medium">图生图{referenceMode ? '（reference 模式可选）' : ''}</span>
             <ProviderSelect value={config.image_it2i_model} providers={i2iProviders} onChange={v => update('image_it2i_model', v)} className={MODEL_SELECT_CLASS} />
             <ReferenceLimitHint modelId={config.image_it2i_model} />
           </label>
           <label className="flex flex-col gap-1">
             <span className="text-[10px] text-gray-400 font-medium">视频生成方式</span>
             <select
-              value={config.video_generation_mode}
+              value={effectiveMode}
               onChange={e => updateVideoMode(e.target.value as VideoGenerationMode)}
               className="bg-gray-50 border border-gray-200 rounded-lg px-2 py-1.5 text-xs text-gray-700 outline-none w-full"
             >
               {VIDEO_GENERATION_MODES.map(item => (
-                <option key={item.id} value={item.id}>{item.label}</option>
+                <option
+                  key={item.id}
+                  value={item.id}
+                  disabled={referenceFlag.known && !referenceFlag.enabled && item.id !== 'reference'}
+                >
+                  {item.label}
+                </option>
               ))}
             </select>
+            {referenceFlag.known && !referenceFlag.enabled && (
+              <span className="text-[10px] text-amber-600">
+                参考图阶段已禁用，仅支持参考图生视频。
+                {!sessionReferenceMode && (
+                  <button type="button" className="ml-1 underline" onClick={() => updateVideoMode('reference')}>
+                    切换到 reference
+                  </button>
+                )}
+              </span>
+            )}
           </label>
           {config.video_dispatch_mode === 'manual' ? (
             <label className="flex flex-col gap-1">
@@ -601,7 +677,7 @@ export default function TopBar({
   timedOut,
   castReparseActive = false,
 }: TopBarProps) {
-  const enabledStages = useEnabledStages();
+  const { ids: enabledStages } = useEnabledStagesResult();
   const { isAdmin } = useIdentity();
   const visibleStages = STAGES.filter(s => enabledStages.includes(s.id));
   const getStageIcon = (status: StageStatus, isActive: boolean) => {

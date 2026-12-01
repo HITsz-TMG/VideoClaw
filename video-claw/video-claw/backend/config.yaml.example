@@ -97,7 +97,7 @@ generation:
   style: realistic
   video_ratio: '16:9'
   video_resolution: 720P
-  video_generation_mode: first_frame
+  video_generation_mode: reference
   # 可选：时长/帧率留空表示跟随分镜或服务端默认
   video_duration:
   video_fps:
@@ -109,7 +109,7 @@ generation:
 
 # 原生 H3 提示词改写：默认开启，在「参考图」与「视频」之间注入「提示词改写」阶段
 # （本地 LLM 调用，知识资产内嵌于 prompts/prompt_rewrite/，无外部服务依赖）。
-# 显式 enable=false 时主流程保持基础六阶段，该阶段不出现在工作流引擎 / GET /api/stages / 前端导航中。
+# 显式 enable=false 时主流程跳过本阶段，该阶段不出现在工作流引擎 / GET /api/stages / 前端导航中。
 h3_rewrite:
   enable: true
   # VLM 参考图 grounding 独立开关（与 enable 正交；关闭时改写退化为纯文本输入，模式不变）
@@ -126,6 +126,10 @@ h3_rewrite:
   judge_model: ''
   # 评审达标阈值（1-5；低于该分或存在 blocker 时触发至多一次带草稿修订）
   judge_threshold: 3
+
+# 参考图生成阶段开关：默认开启；显式 false 时阶段不注入主流程，仅支持 reference 模式。
+reference_generation:
+  enable: true
 
 # 自定义模型注册：通过 provider 引用上面的供应商；types 取值 llm/vlm/t2i/i2i/video；
 # concurrency 缺省 1（本地单卡服务最保守）；model 为实际请求的模型名，按部署修改。

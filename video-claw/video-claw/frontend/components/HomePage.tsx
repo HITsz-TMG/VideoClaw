@@ -12,7 +12,7 @@ import {
   type ProviderGroup,
   type VideoGenerationMode,
 } from '@/config/models';
-import { STAGES, useEnabledStages } from './TopBar';
+import { STAGES, useEnabledStagesResult, useReferenceGenerationEnabled } from './TopBar';
 import { fetchModelGroupsByType, fetchVideoModelGroupsByAbility } from '@/lib/modelRegistry';
 import ReferenceLimitHint from '@/components/ReferenceLimitHint';
 import ProviderSelect from './ProviderSelect';
@@ -65,30 +65,32 @@ interface HomePageProps {
   history: HistoryItem[];
 }
 
-/* 根据 status 映射生成进度文本（totalStages 按后端启用的阶段数计算） */
-function stageProgressLabel(statusMap: Record<string, string> | undefined, totalStages: number): { text: string; color: string } {
+/* 根据 status 映射生成进度文本；只统计后端启用阶段，隐藏阶段不进入分子。 */
+function stageProgressLabel(statusMap: Record<string, string> | undefined, enabledStageIds: string[]): { text: string; color: string } {
   const map = statusMap || {};
-  const completed = Object.keys(map).filter(k => ["completed", "session_completed"].includes(map[k]));
+  const allowed = new Set(enabledStageIds);
+  const completed = Object.keys(map).filter(k => allowed.has(k) && ["completed", "session_completed"].includes(map[k]));
   // reconfirm（产物已完成但上游输入已变）不计入完成数：进度回退是“需要重新确认”的真实信号，
   // 必须同时显式标出待确认个数，避免用户把回退误解为阶段被清空（openspec: stage-view-resync）。
-  const reconfirm = Object.keys(map).filter(k => map[k] === 'reconfirm').length;
+  const reconfirm = Object.keys(map).filter(k => allowed.has(k) && map[k] === 'reconfirm').length;
   const suffix = reconfirm > 0 ? ` · 待确认 ${reconfirm}` : '';
   if (completed.length === 0) {
     return reconfirm > 0
       ? { text: `待确认 ${reconfirm} 个阶段`, color: 'text-amber-600' }
       : { text: '未开始', color: 'text-gray-400' };
   }
-  if (completed.length >= totalStages) return { text: `已完成${suffix}`, color: suffix ? 'text-amber-600' : 'text-green-600' };
+  if (completed.length >= enabledStageIds.length) return { text: `已完成${suffix}`, color: suffix ? 'text-amber-600' : 'text-green-600' };
 
   // 对比 STAGES 获取最后一个已完成的
   const lastStageId = STAGES.filter(s => completed.includes(s.id)).pop()?.id || completed[completed.length - 1];
   const stageDef = STAGES.find(s => s.id === lastStageId);
   const name = stageDef?.shortName || lastStageId;
-  return { text: `已完成: ${name} (${completed.length}/${totalStages})${suffix}`, color: suffix ? 'text-amber-600' : 'text-blue-600' };
+  return { text: `已完成: ${name} (${completed.length}/${enabledStageIds.length})${suffix}`, color: suffix ? 'text-amber-600' : 'text-blue-600' };
 }
 
 export default function HomePage({ onStartProject, onResumeProject, onDeleteSession, history }: HomePageProps) {
-  const enabledStages = useEnabledStages();
+  const { ids: enabledStages, ready: stagesReady } = useEnabledStagesResult();
+  const referenceFlag = useReferenceGenerationEnabled();
   const { isAdmin } = useIdentity();
   const [idea, setIdea] = useState('');
   const [showSettings, setShowSettings] = useState(false);
@@ -100,7 +102,10 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
   const [selectedFirstFrameVideo, setSelectedFirstFrameVideo] = useState('');
   const [selectedStartEndVideo, setSelectedStartEndVideo] = useState('');
   const [selectedReferenceVideo, setSelectedReferenceVideo] = useState('');
-  const [selectedVideoMode, setSelectedVideoMode] = useState<VideoGenerationMode>('first_frame');
+  const [selectedVideoMode, setSelectedVideoMode] = useState<VideoGenerationMode>('reference');
+  const effectiveVideoMode: VideoGenerationMode = referenceFlag.known && !referenceFlag.enabled
+    ? 'reference'
+    : selectedVideoMode;
   const [dispatchMode, setDispatchMode] = useState<'auto' | 'manual'>('auto');
   const [selectedProfileId, setSelectedProfileId] = useState('');
   const [poolPayload, setPoolPayload] = useState<VideoProfilesPayload | null>(null);
@@ -137,19 +142,20 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
   const [startEndVideoProviders, setStartEndVideoProviders] = useState<ProviderGroup[]>([]);
   const [referenceVideoProviders, setReferenceVideoProviders] = useState<ProviderGroup[]>([]);
   const activeVideoModel =
-    selectedVideoMode === 'start_end_frame'
+    effectiveVideoMode === 'start_end_frame'
       ? selectedStartEndVideo
-      : selectedVideoMode === 'reference'
+      : effectiveVideoMode === 'reference'
         ? selectedReferenceVideo
         : selectedFirstFrameVideo;
   const modelConfigReady = Boolean(
-    selectedLLM && selectedVLM && selectedT2I && selectedI2I && selectedRatio && selectedResolution
+    selectedLLM && selectedVLM && selectedT2I && (effectiveVideoMode === 'reference' || selectedI2I) && selectedRatio && selectedResolution
     && (dispatchMode === 'auto' || activeVideoModel)
   );
   const canStart = Boolean(
     (creationMode === 'upload' ? Boolean(uploadedFile) : (idea.trim() || uploadedFile))
     && modelConfigReady
     && !configLoading
+    && stagesReady
   );
 
   useEffect(() => {
@@ -205,9 +211,10 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
         const firstFrameModel = models.video_first_frame || models.video;
         const startEndModel = models.video_start_end || 'wan2.7-i2v';
         const referenceModel = models.video_reference || 'wan2.7-r2v';
-        const videoMode = (generation.video_generation_mode || 'first_frame') as VideoGenerationMode;
+        const videoMode = (generation.video_generation_mode || 'reference') as VideoGenerationMode;
         const selectedModel = videoMode === 'start_end_frame' ? startEndModel : videoMode === 'reference' ? referenceModel : firstFrameModel;
-        if (!models.llm || !models.vlm || !models.image_t2i || !models.image_it2i) {
+        // i2i 是否必需由当前有效模式在 modelConfigReady 中判断；reference 模式允许缺省。
+        if (!models.llm || !models.vlm || !models.image_t2i) {
           throw new Error('backend/config.yaml 缺少主流程默认模型');
         }
         if (cancelled) return;
@@ -252,23 +259,23 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
   };
 
   const activeVideoProviders =
-    selectedVideoMode === 'start_end_frame'
+    effectiveVideoMode === 'start_end_frame'
       ? startEndVideoProviders
-      : selectedVideoMode === 'reference'
+      : effectiveVideoMode === 'reference'
         ? referenceVideoProviders
         : firstFrameVideoProviders;
 
   const setActiveVideoModel = (value: string) => {
-    if (selectedVideoMode === 'start_end_frame') {
+    if (effectiveVideoMode === 'start_end_frame') {
       setSelectedStartEndVideo(value);
-    } else if (selectedVideoMode === 'reference') {
+    } else if (effectiveVideoMode === 'reference') {
       setSelectedReferenceVideo(value);
     } else {
       setSelectedFirstFrameVideo(value);
     }
   };
 
-  const selectedVideoModeLabel = VIDEO_GENERATION_MODES.find(item => item.id === selectedVideoMode)?.label || '首帧生视频';
+  const selectedVideoModeLabel = VIDEO_GENERATION_MODES.find(item => item.id === effectiveVideoMode)?.label || '首帧生视频';
 
   const handleStart = (auto?: boolean) => {
     if (!canStart) return;
@@ -285,7 +292,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
       vlm_model: selectedVLM,
       image_t2i_model: selectedT2I,
       image_it2i_model: selectedI2I,
-      video_generation_mode: selectedVideoMode,
+      video_generation_mode: effectiveVideoMode,
       video_dispatch_mode: dispatchMode,
       video_profile_id: dispatchMode === 'auto' ? (selectedProfileId || undefined) : undefined,
       video_first_frame_model: selectedFirstFrameVideo,
@@ -322,7 +329,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
           video_resolution: selectedResolution,
           video_duration: selectedDuration,
           video_fps: selectedFps,
-          video_generation_mode: selectedVideoMode,
+          video_generation_mode: effectiveVideoMode,
           video_dispatch_mode: dispatchMode,
           video_profile_id: selectedProfileId,
           enable_concurrency: enableConcurrency,
@@ -757,7 +764,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                   />
                 </label>
                 <label className="flex flex-col gap-1">
-                  <span className="text-gray-500 font-medium">图生图</span>
+                  <span className="text-gray-500 font-medium">图生图{effectiveVideoMode === 'reference' ? '（reference 模式可选）' : ''}</span>
                   <ProviderSelect
                     value={selectedI2I}
                     providers={i2iProviders}
@@ -769,14 +776,27 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                 <label className="flex flex-col gap-1 col-span-2">
                   <span className="text-gray-500 font-medium">视频生成方式</span>
                   <select
-                    value={selectedVideoMode}
-                    onChange={e => setSelectedVideoMode(e.target.value as VideoGenerationMode)}
+                    value={effectiveVideoMode}
+                    onChange={e => {
+                      const mode = e.target.value as VideoGenerationMode;
+                      if (referenceFlag.known && !referenceFlag.enabled && mode !== 'reference') return;
+                      setSelectedVideoMode(mode);
+                    }}
                     className="bg-white border border-gray-200 rounded-lg px-2.5 py-2 text-gray-700 outline-none"
                   >
                     {VIDEO_GENERATION_MODES.map(item => (
-                      <option key={item.id} value={item.id}>{item.label}</option>
+                      <option
+                        key={item.id}
+                        value={item.id}
+                        disabled={referenceFlag.known && !referenceFlag.enabled && item.id !== 'reference'}
+                      >
+                        {item.label}
+                      </option>
                     ))}
                   </select>
+                  {referenceFlag.known && !referenceFlag.enabled && (
+                    <span className="text-[10px] text-amber-600">参考图阶段已禁用，仅支持参考图生视频。</span>
+                  )}
                 </label>
                 {dispatchMode === 'manual' ? (
                   <label className="flex flex-col gap-1 col-span-2">
@@ -867,7 +887,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
           <div className="max-h-[60vh] overflow-y-auto pr-1">
             <div className="grid grid-cols-2 gap-3">
               {history.map(item => {
-                const progress = stageProgressLabel(item.stages, enabledStages.length);
+                const progress = stageProgressLabel(item.stages, enabledStages);
                 return (
                 <div key={item.id} className="relative group">
                   <div
@@ -888,7 +908,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                         <span className="text-[10px] text-gray-400">{item.date}</span>
                       </div>
                       <div className={`flex items-center gap-1 mt-1.5 text-[10px] font-medium ${progress.color}`}>
-                        {item.stages && Object.keys(item.stages).filter(k => ["completed", "session_completed"].includes(item.stages![k])).length >= enabledStages.length ? (
+                        {item.stages && Object.keys(item.stages).filter(k => enabledStages.includes(k) && ["completed", "session_completed"].includes(item.stages![k])).length >= enabledStages.length ? (
                           <CheckCircle className="w-3 h-3" />
                         ) : (
                           <span className="w-1.5 h-1.5 rounded-full bg-current flex-shrink-0" />

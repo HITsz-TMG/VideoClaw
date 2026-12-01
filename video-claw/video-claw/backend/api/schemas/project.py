@@ -59,6 +59,15 @@ class ProjectStartRequest(BaseModel):
             raise ValueError("video_dispatch_mode 必须是 auto 或 manual")
         return text
 
+    @field_validator("episodes")
+    @classmethod
+    def _validate_episodes(cls, value: Optional[int]) -> Optional[int]:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not 1 <= int(value) <= 2:
+            raise ValueError("episodes 必须是 1 到 2 的整数")
+        return int(value)
+
     @field_validator("language")
     @classmethod
     def _validate_language(cls, value: Optional[str]) -> Optional[str]:

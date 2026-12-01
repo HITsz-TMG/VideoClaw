@@ -13,9 +13,9 @@ export interface ProviderGroup {
 
 export type VideoGenerationMode = 'first_frame' | 'start_end_frame' | 'reference';
 
-export const VIDEO_GENERATION_MODES: Array<{ id: VideoGenerationMode; label: string; ability: string; modelKey: string }> = [
-    { id: 'first_frame', label: '首帧生视频', ability: 'first_frame_i2v', modelKey: 'video_first_frame_model' },
-    { id: 'start_end_frame', label: '首尾帧生视频', ability: 'start_end_frame_i2v', modelKey: 'video_start_end_model' },
+export const VIDEO_GENERATION_MODES: Array<{ id: VideoGenerationMode; label: string; ability: string; modelKey: string; disabled?: boolean }> = [
+    { id: 'first_frame', label: '首帧生视频（该功能暂未开发，敬请期待）', ability: 'first_frame_i2v', modelKey: 'video_first_frame_model', disabled: true },
+    { id: 'start_end_frame', label: '首尾帧生视频（该功能暂未开发，敬请期待）', ability: 'start_end_frame_i2v', modelKey: 'video_start_end_model', disabled: true },
     { id: 'reference', label: '参考图生视频', ability: 'reference_to_video', modelKey: 'video_reference_model' },
 ];
 

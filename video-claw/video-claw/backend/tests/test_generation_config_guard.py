@@ -78,6 +78,18 @@ def test_non_admin_start_keeps_editable_generation_and_uses_global_models(client
     assert state.meta["video_profile_id"] == "pool-a"
     # auto 不落具体视频模型
     assert not state.meta.get("video_model")
+    # 剧集默认值收紧为 1（最大 2）
+    assert state.meta["episodes"] == 1
+
+
+def test_project_start_rejects_more_than_two_episodes(client):
+    response = client.post(
+        "/api/project/start",
+        headers=_headers("alice"),
+        json={"idea": "剧集上限测试", "episodes": 3},
+    )
+
+    assert response.status_code == 422
 
 
 def test_admin_start_keeps_request_generation_config(client, monkeypatch):

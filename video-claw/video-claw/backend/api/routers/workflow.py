@@ -800,7 +800,7 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
             else True
         ),
         "web_search": req.web_search if req.web_search is not None else False,
-        "episodes": req.episodes if req.episodes is not None else 4,
+        "episodes": req.episodes if req.episodes is not None else 1,
     }
     if script_source == "upload":
         meta["file_path"] = req.file_path

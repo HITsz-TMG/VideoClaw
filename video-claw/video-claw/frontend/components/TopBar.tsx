@@ -504,7 +504,7 @@ function ModelSelector({
                 <option
                   key={item.id}
                   value={item.id}
-                  disabled={referenceFlag.known && !referenceFlag.enabled && item.id !== 'reference'}
+                  disabled={Boolean(item.disabled) || (referenceFlag.known && !referenceFlag.enabled && item.id !== 'reference')}
                 >
                   {item.label}
                 </option>

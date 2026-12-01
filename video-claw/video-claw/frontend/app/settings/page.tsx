@@ -26,7 +26,7 @@ type Field = {
   path: string;
   label: string;
   type?: 'text' | 'number' | 'boolean' | 'password' | 'select';
-  options?: Array<{ id: string; label: string }> | ProviderGroup[];
+  options?: Array<{ id: string; label: string; disabled?: boolean }> | ProviderGroup[];
 };
 
 type ModelSelectKey = 'llm' | 'vlm' | 'image_it2i' | 'image_t2i' | 'video_first_frame' | 'video_start_end' | 'video_reference';
@@ -464,7 +464,7 @@ export default function SettingsPage() {
                               </>
                             ) : (
                               (field.options || []).map(option => (
-                                <option key={option.id} value={option.id}>{option.label}</option>
+                                <option key={option.id} value={option.id} disabled={option.disabled}>{option.label}</option>
                               ))
                             )}
                           </select>

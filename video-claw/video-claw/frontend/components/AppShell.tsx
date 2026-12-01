@@ -16,12 +16,14 @@ interface NavItem {
   icon: LucideIcon;
   /** 对应 Pipeline id：后端未开放时点击只弹提示，不跳转 */
   pipeline?: string;
+  /** 非 Pipeline 的前端未开放入口：点击只弹提示，不跳转 */
+  unavailable?: boolean;
 }
 
 const NAV_ITEMS: NavItem[] = [
   { href: '/', label: '交心-Video', icon: Home },
   { href: '/space', label: '个人空间', icon: Library },
-  { href: '/sandbox', label: '临时工作台', icon: Hexagon },
+  { href: '/sandbox', label: '临时工作台', icon: Hexagon, unavailable: true },
   { href: '/pipelines/standard', label: '模板制作', icon: Clapperboard, pipeline: 'standard' },
   { href: '/pipelines/action-transfer', label: '动作迁移', icon: Repeat2, pipeline: 'action_transfer' },
   { href: '/pipelines/digital-human', label: '其他', icon: UserRound, pipeline: 'digital_human' },
@@ -258,6 +260,8 @@ function TaskPanel({
   );
 }
 
+// 侧栏任务面板已按产品要求隐藏；保留实现，后续需要恢复时再挂回。
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
 function SidebarTaskPanels({ currentPath }: { currentPath: string }) {
   const router = useRouter();
   const [runningTasks, setRunningTasks] = useState<RunningTaskItem[]>([]);
@@ -386,7 +390,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             {NAV_ITEMS.map(item => {
               const Icon = item.icon;
               const active = item.href === '/' ? pathname === '/' : pathname.startsWith(item.href);
-              const unavailable = Boolean(item.pipeline) && !isPipelineAvailable(item.pipeline as string);
+              const unavailable = Boolean(item.unavailable)
+                || (Boolean(item.pipeline) && !isPipelineAvailable(item.pipeline as string));
               return (
                 <Link
                   key={item.href}
@@ -410,7 +415,6 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               );
             })}
           </nav>
-          <SidebarTaskPanels currentPath={pathname} />
           <div className="relative border-t border-gray-100 p-3">
             {(() => {
               const Icon = SETTINGS_ITEM.icon;

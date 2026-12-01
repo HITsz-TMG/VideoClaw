@@ -25,7 +25,7 @@
 | `code-review-3ac13de-to-eaa012a.md` | 第三轮 | `3ac13de..eaa012a` | 2026-10-07 |
 | `code-review-eaa012a-to-9bb51fe.md` | 第四轮 | `eaa012a..9bb51fe`（18 个提交） | 2026-10-12 |
 | `code-review-9bb51fe-to-2f720f8.md` | 第五轮 | `9bb51fe..2f720f8`（23 个提交，即 `452e96d` 及之后） | 2026-10-19 |
-| [code-review-7e1c749-to-d65d0eb.md](reviews/code-review-7e1c749-to-d65d0eb.md) | 第七轮 | `7e1c749^..d65d0eb`（141 个提交，含起始提交） | 2026-11-26；2026-11-28 追加隔离修复/验证状态 |
+| [code-review-7e1c749-to-d65d0eb.md](reviews/code-review-7e1c749-to-d65d0eb.md) | 第七轮 | `7e1c749^..d65d0eb`（141 个提交，含起始提交） | 2026-11-26；2026-11-30 追加 R5—R10 隔离修复/验证状态 |
 | `minor-plan-07b4bdb-to-3ac13de.md` | 配套方案 | Minor 项 M-a~M-f 的处置方案（源自第二轮） | 2026-09-30 |
 
 约定：提交区间报告命名 `code-review-<起始短SHA>-to-<结束短SHA>.md`；区间端点取“上轮报告终点 → 本轮 HEAD”，因此新一轮的第一个提交就是上轮终点的下一个提交，两轮不重叠也不漏审。问题编号（C1/I1–I4/M1–M3 → C-1/I-A/M-a → I-1/M-1 → C-1/I-1/M-1）跨轮沿用同名编号的含义，新一轮新发现用本轮前缀并在头部声明“引用上轮问题时标注‘上轮’”；每份报告头部保留「修复更新」段，并含「上轮未修项核实表」。
@@ -104,8 +104,9 @@
 | [用户空间-R15-nginx-X-Accel-Redirect方案-2026-11-10.md](designs/用户空间-R15-nginx-X-Accel-Redirect方案-2026-11-10.md) | v4 审核修订草案（未实施） | R15 媒体加速：覆盖 `/code/` 与 saved-media；边缘 nginx 处理后端鉴权后的 X-Accel；固定 MinIO upstream + 字节保真 presign query；HEAD 留后端；SSE 泛 location；网络隔离、真实 IP、限流与日志作用域；不承诺自动回退、不做 missing 回调 |
 | [会话状态镜像导出方案-2026-11-04.md](designs/会话状态镜像导出方案-2026-11-04.md) | 设计提案（v2，未实施、未转 OpenSpec；Q1–Q4 已拍板） | 将 DB 中**已提交**的会话元数据与各阶段产物（剧本正文、角色/场景、分镜、改写提示词、选中版本引用、状态图）**以及 Pipeline 任务与沙盒记录**单向镜像为宿主可读的 JSON/Markdown，落 `./data/code/mirror/{sessions,tasks,sandbox}/<owner_key>/<id>/`；含数据来源（`load_committed` / `task_view` / `_record_view` + `FileRepo`，及四处待新增只读查询方法）、M1–M8 不变量（非状态源、失败隔离、与 `result/`、`work/executions`、`_refs` 目录隔离、归属分区、原子写与 symlink 拒绝、fingerprint 去重、不含秘密、幂等 GC）、三档触发选型（已定定时 60s + CLI，不采提交即时）、`VC_MIRROR__*` 配置四处改动、既有机制影响核对表、容器内 T1–T14 验收矩阵与宿主实测取证、~3d 分步工作量、R1–R7 风险与 Q5/Q6 未拍板项；附零改动替代做法与修订记录 |
 | [工作流与Prompts优化计划-2026-10-29.md](designs/工作流与Prompts优化计划-2026-10-29.md) | 待确认的优化提案，未实施 | 承接 [工作流专题审查](reviews/工作流与Prompts审查报告-2026-10-29.md)：局部契约修复 → H3／视频有效输入统一 → 正文语义与模板分型 → 缓存／调用／上下文优化；含问题映射、待确认决策、Docker 验收矩阵和分步确认边界 |
-| [第七轮代码审核修正方案-2026-11-27.md](designs/第七轮代码审核修正方案-2026-11-27.md) | 已批准；R5—R9 边界均已本地修复，当前 25/27、待用户审核，生产/真机未放行 | V01—V19/D01、N1—N4 及后续复审已覆盖跨 boot、冻结契约、原子观测、参数透传、受管 t2va、legacy 收口、sandbox 补偿/history、DELETE/CAS、统一 boot_id/cleanup、needs_review 管理出口、Python 3.9 分块摘要、18 位整数上限、`/api/project/start` 严格 schema、attempt 级对象隔离、abandoning fencing、混合 validation、深链终态 loading、资格检查按实例锁、轮询工具隔离/单飞序号、终态 task 解析、probe/check 代际 fencing 和 review CAS 取消竞争。R9 反向/相关 152 passed、定向 219 passed、全量 1353 passed，前端自动测试与 Browser 取证通过，原始日志见 `tmp_verify/r9_*.log`；007 仅隔离测试库执行，R5 旧数字仍缺原始日志 |
+| [第七轮代码审核修正方案-2026-11-27.md](designs/第七轮代码审核修正方案-2026-11-27.md) | 已批准；R5—R10 边界均已本地修复，当前 25/27、待用户审核，生产/真机未放行 | V01—V19/D01、N1—N4 及后续复审已覆盖跨 boot、冻结契约、原子观测、参数透传、受管 t2va、legacy 收口、sandbox 补偿/history、DELETE/CAS、统一 boot_id/cleanup、needs_review 管理出口、Python 3.9 分块摘要、18 位整数上限、`/api/project/start` 严格 schema、attempt 级对象隔离、abandoning fencing、混合 validation、深链终态 loading、资格检查按实例锁、轮询工具隔离/单飞序号、终态 task 解析、probe/check 代际 fencing、review CAS 取消竞争、补偿后续 CAS、取消响应 fencing、history-first 深链和 3.3a 隔离槽释放。R10b—R10e 补审又修复无 attempt 隔离槽释放、runbook 示例/错误码顺序、Fake 顺序/409 body/release-safe、standalone 预览与证据链；最终 verbose 全量 1372 passed、release 定向 15 passed，前端 Node 9 passed、静态检查/构建自描述日志及 standalone Browser 取证通过，原始日志见 `tmp_verify/r10_*.log`～`tmp_verify/r10e_*.log`；007 仅隔离测试库执行，R5 旧数字仍缺原始日志 |
 | [生成配置管理员统一管理方案-2026-11-30.md](designs/生成配置管理员统一管理方案-2026-11-30.md) | 已实施并完成目标测试（2026-11-30；Q1–Q4 按默认，未新建 OpenSpec） | 非管理员隐藏首页/顶栏/Pipeline 生成配置入口；后端创建项目、阶段执行、干预、会话模型修改与四个 Pipeline 入口按角色收口；`config.yaml` 的 `models`/`generation` 为唯一全局源，新增调度方式/资源池/并发/时长/FPS；管理员可在首页/顶栏「设为全体默认」；已有会话保持 meta 快照。含改动清单与容器内测试、前端构建结果 |
+| [视频生成阶段日志补全与httpx日志策略方案-2026-11-30.md](designs/视频生成阶段日志补全与httpx日志策略方案-2026-11-30.md) | 设计提案，未实施；Q3 已定 B0（httpx 维持 WARNING）；已转 OpenSpec `video-stage-logging-coverage` | 排查结论为 Docker 未丢日志：auto 路径 `_process_auto` 无 logger 调用、`httpx/httpcore` 固定 WARNING、访问日志关闭、前端不转发；方案 A 给出 agent 层 21 处 + 调度层 4 处补点，并明确 `_safe_state` 命中即打、`_quarantine_attempt` 入口打、`_fail_job` 未判返回值三处刷屏/假日志约束；方案 B 记录 B0/B1/B2/B3 四种 httpx 策略、量化放开后的 5.7 万行/小时噪音，并说明 B3 依赖 `event_hooks` 之外的异常覆盖；另修 QueueListener 退出丢日志（新增 `stop_concurrent_logging()`）；含改动清单、容器内验证矩阵与 Q1/Q2/Q4 默认建议 |
 
 区分：`designs/` 放未定稿、待评审的方案提案；`decisions/` 放已拍板的定稿快照（保留历史原貌）。机制性变更实施前仍需按项目约定在 `openspec/changes/` 补齐 proposal / specs / design / tasks 四工件。
 
@@ -132,7 +133,7 @@
 | R09 | 视频生成 | P0 | [R09](requirements/R09-视频生成.md) |
 | R10 | 视频资源池与受管派发 | P0 | [R10](requirements/R10-视频资源池与受管派发.md) |
 | R11 | 后期剪辑与成片导出 | P0 | [R11](requirements/R11-后期剪辑与成片导出.md) |
-| R12 | 六阶段工作流编排与停点干预 | P0 | [R12](requirements/R12-六阶段工作流编排与停点干预.md) |
+| R12 | 工作流编排与停点干预 | P0 | [R12](requirements/R12-六阶段工作流编排与停点干预.md) |
 | R13 | 会话持久化与检查点恢复 | P0 | [R13](requirements/R13-会话持久化与检查点恢复.md) |
 | R14 | 用户身份与个人空间 | P0 | [R14](requirements/R14-用户身份与个人空间.md) |
 | R15 | 媒体存储与访问安全 | P0 | [R15](requirements/R15-媒体存储与访问安全.md) |

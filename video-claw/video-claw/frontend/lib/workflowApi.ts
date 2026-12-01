@@ -187,6 +187,10 @@ export interface SandboxTask {
   status: string;
   progress?: number;
   created_at?: string;
+  job_id?: string;
+  record_id?: string;
+  dispatch_phase?: string;
+  error_detail?: unknown;
 }
 
 export interface PipelineStartResponse {
@@ -307,6 +311,14 @@ export async function fetchSandboxTasks(): Promise<SandboxTask[]> {
   if (!resp.ok) return [];
   const data = await resp.json();
   return data.tasks || [];
+}
+
+export async function fetchSandboxTask(taskId: string): Promise<SandboxTask | null> {
+  const resp = await apiFetch(`/api/sandbox/tasks/${encodeURIComponent(taskId)}`);
+  if (resp.status === 404) return null;
+  if (!resp.ok) throw new Error('获取任务状态失败');
+  const data = await resp.json();
+  return data.task || null;
 }
 
 export async function clearTempCache(): Promise<{ status: string; deleted: number; freed_bytes?: number; freed_mb?: number; errors?: Array<{ path: string; error: string }> }> {

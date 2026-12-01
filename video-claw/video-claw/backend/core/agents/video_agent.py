@@ -112,14 +112,15 @@ class VideoDirectorAgent(AgentInterface):
 
     @staticmethod
     def _optional_int(value: Any) -> Optional[int]:
-        """宽松转换可选整型参数（会话 meta 中可能以字符串存储）；无效/非正数时返回 None。"""
+        """严格转换可选正整型；非法值不得截断或静默降级为空。"""
         if value is None or value == "":
             return None
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError):
-            return None
-        return parsed if parsed > 0 else None
+        from core.video_pool_selection import parse_strict_int
+
+        parsed = parse_strict_int(value)
+        if parsed is None or parsed <= 0:
+            raise ValueError("parameter_invalid: 视频整数参数必须为正整数")
+        return parsed
 
     def _generate_one(self, sid: str, segment_id: str, prompt: str,
                       img_path: Optional[str], video_model: str,
@@ -176,6 +177,35 @@ class VideoDirectorAgent(AgentInterface):
                 logger.info("VideoDirectorAgent: %s %s", segment_id, message)
         failure_marker: Optional[dict] = None
         try:
+            from core.video_managed_bridge import is_managed_video_model, managed_video_sync
+            if is_managed_video_model(video_model):
+                context = current_call_context()
+                owner_login = str(context.get("owner") or getattr(self, "_managed_owner", "") or "")
+                execution_id = str(context.get("execution_id") or getattr(self, "_managed_execution", "") or "")
+                if not owner_login or not execution_id:
+                    raise PermissionError("受管 manual 缺少可信 owner/执行上下文")
+                runtime_map = getattr(self, "_managed_runtime_map", {})
+                managed_video_sync(
+                    model=video_model, prompt=prompt, save_path=save_path,
+                    owner=owner_login, session_id=sid, source_id=sid,
+                    execution_id=execution_id, source_kind="workflow", dispatch_mode="manual",
+                    item_id=segment_id, request_key=execution_id,
+                    mode=video_generation_mode, duration=duration, video_ratio=video_ratio,
+                    resolution=video_resolution, fps=video_fps, short_edge=video_short_edge,
+                    image_path=img_path,
+                    last_image_path=last_image_path if video_generation_mode == "start_end_frame" else None,
+                    reference_image_paths=reference_image_paths if video_generation_mode == "reference" else None,
+                    audio_reference_url=audio_reference_url,
+                    canonical_image_path=runtime_map.get(str(img_path), img_path) if img_path else None,
+                    canonical_last_image_path=runtime_map.get(str(last_image_path), last_image_path)
+                    if last_image_path and video_generation_mode == "start_end_frame" else None,
+                    canonical_reference_image_paths=[runtime_map.get(str(path), path) for path in reference_image_paths]
+                    if video_generation_mode == "reference" else None,
+                    canonical_audio_reference_url=runtime_map.get(str(audio_reference_url), audio_reference_url)
+                    if audio_reference_url else None,
+                    cancel_check=self.cancellation_check,
+                )
+                return segment_id, save_path, None, None
             from models.video_client import VideoClient
             client = VideoClient()
             _, _, rewrite_result = self._generate_video_with_doctor(
@@ -706,6 +736,13 @@ class VideoDirectorAgent(AgentInterface):
             raise RuntimeError(
                 f"video_dispatch_error:{resolution.error}: 无法为新执行选择兼容且就绪的资源池"
             )
+        effective_parameters = resolution.contract.parameters
+        video_ratio = effective_parameters.get("ratio", video_ratio)
+        video_resolution = effective_parameters.get("resolution", video_resolution)
+        video_fps = effective_parameters.get("fps", video_fps)
+        video_short_edge = effective_parameters.get("short_edge", video_short_edge)
+        if effective_parameters.get("duration") is not None:
+            video_duration = effective_parameters["duration"]
         pool_runtime = runtime.service.runtime()
         profile = pool_runtime.profiles.get(str(resolution.contract.profile_id or ""))
         concurrency_cap = profile.max_concurrency_per_execution if profile else 8
@@ -968,6 +1005,9 @@ class VideoDirectorAgent(AgentInterface):
         if dispatch_mode == "auto":
             return await self._process_auto(input_data, intervention)
         video_generation_mode, video_model = self._select_video_model(input_data, session_meta)
+        self._managed_owner = str(input_data.get("_session_owner") or session_meta.get("owner") or "")
+        self._managed_execution = str(current_call_context().get("execution_id") or f"{sid}-{uuid.uuid4().hex}")
+        self._managed_runtime_map = dict(input_data.get("_runtime_map") or {})
         llm_model = input_data.get("llm_model") or session_meta.get("llm_model") or ""
         enable_concurrency = input_data.get("enable_concurrency", True)
         from models.config_model import get_max_concurrency
@@ -993,6 +1033,7 @@ class VideoDirectorAgent(AgentInterface):
             raise Exception("未找到分镜片段数据，请先完成阶段3")
         
         video_clips = artifacts.get('video_generation', {}).get('clips', [])
+        clip_map = {clip['id']: clip for clip in video_clips if isinstance(clip, dict) and clip.get('id')}
         rewrite_results_map = self._collect_rewrite_results(video_clips)
         # 逐片段失败原因（segment_id → {error_type?, error?}），随最终产物一并落盘（openspec design D1）
         clip_failures_map: dict = {}
@@ -1022,7 +1063,6 @@ class VideoDirectorAgent(AgentInterface):
             if regen_ids:
                 self._report_progress("视频生成", "重新生成中...", 5)
                 segment_map = {s['segment_id']: s for s in segments}
-                clip_map = {c['id']: c for c in video_clips}
                 
                 def regen_run():
                     done = 0

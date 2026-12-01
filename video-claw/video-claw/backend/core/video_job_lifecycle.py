@@ -49,12 +49,12 @@ def may_release_slot(
     drain_confirmed: bool = False,
     cancel_confirmed: bool = False,
 ) -> bool:
-    """failed/deleted/404 本身不能证明 GPU 已停止；必须有排空/取消确认。"""
+    """failed/deleted/404或取消受理不能证明GPU已停止；失败只接受独立排空凭据。"""
     terminal = job_terminal_state(status)
     if terminal == "success":
         return True
     if terminal == "failure":
-        return bool(drain_confirmed or cancel_confirmed)
+        return bool(drain_confirmed)
     return False
 
 

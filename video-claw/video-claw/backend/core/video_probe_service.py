@@ -9,6 +9,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional
 from urllib.parse import urlsplit
 
@@ -21,6 +22,7 @@ from core.video_instance_probe import (
     ProbeScheduler,
     observe_sglang_metrics,
     scan_vllm_jobs,
+    parse_vllm_load_metrics,
     utc_now_iso,
 )
 
@@ -56,16 +58,22 @@ class ProbeService:
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         budget_seconds: float = PROBE_BUDGET_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._client = client or httpx.Client(timeout=budget_seconds)
         self._owns_client = client is None
         self._scheduler = scheduler or ProbeScheduler(budget_seconds=budget_seconds)
         self._clock = clock
         self._wall = wall_clock
+        self._sleep = sleep
         self._lock = threading.Lock()
         self._last: Dict[str, ProbeObservation] = {}
         self._last_epoch: Dict[str, float] = {}
         self._last_state: Dict[str, str] = {}
+        self._last_started: Dict[str, float] = {}
+        self._observation_seq: Dict[str, int] = {}
+        self._check_locks: Dict[str, threading.Lock] = {}
+        self._check_locks_guard = threading.Lock()
 
     def close(self) -> None:
         if self._owns_client:
@@ -79,6 +87,7 @@ class ProbeService:
         *,
         on_demand: bool = False,
         waiting: bool = False,
+        after_epoch: Optional[float] = None,
     ) -> Optional[ProbeObservation]:
         instance_id = str(getattr(instance, "instance_id", "") or "")
         if not instance_id:
@@ -89,8 +98,12 @@ class ProbeService:
                 instance_id, now=now, waiting=waiting, on_demand=on_demand
             )
             cached = self._last.get(instance_id)
+            observation_seq = self._observation_seq.get(instance_id, 0) + 1 if ticket is not None else 0
+            if ticket is not None:
+                self._observation_seq[instance_id] = observation_seq
         if ticket is None:
-            return cached
+            return None if after_epoch is not None else cached
+        started_at = self._wall()
         observation = self._run(instance, ticket.deadline)
         with self._lock:
             self._scheduler.finish(
@@ -99,13 +112,42 @@ class ProbeService:
                 now=self._clock(),
             )
             observed_at = self._wall()
-            self._scheduler.record_observation(
-                instance_id, observation.state, observed_at
-            )
-            self._last[instance_id] = observation
-            self._last_epoch[instance_id] = observed_at
-            self._last_state[instance_id] = observation.state
+            observation = replace(observation, epoch=observed_at)
+            if observation_seq == self._observation_seq.get(instance_id, 0):
+                self._scheduler.record_observation(
+                    instance_id, observation.state, observed_at
+                )
+                self._last[instance_id] = observation
+                self._last_epoch[instance_id] = observed_at
+                self._last_state[instance_id] = observation.state
+                self._last_started[instance_id] = started_at
+        if after_epoch is not None and (started_at <= after_epoch or observed_at <= after_epoch):
+            return None
         return observation
+
+    def check(self, instance: Any) -> ProbeObservation:
+        """管理员显式只读核查：同实例 singleflight，不同实例可并发。"""
+        instance_id = str(getattr(instance, "instance_id", "") or "")
+        with self._check_locks_guard:
+            check_lock = self._check_locks.setdefault(instance_id, threading.Lock())
+        if not check_lock.acquire(blocking=False):
+            raise RuntimeError(f"实例 {instance_id or '(unknown)'} 已有只读核查在执行")
+        with self._lock:
+            observation_seq = self._observation_seq.get(instance_id, 0) + 1
+            self._observation_seq[instance_id] = observation_seq
+        try:
+            observation = self._run(instance, self._clock() + PROBE_BUDGET_SECONDS)
+            observed_at = self._wall()
+            observation = replace(observation, epoch=observed_at)
+            with self._lock:
+                if observation_seq == self._observation_seq.get(instance_id, 0):
+                    self._last[instance_id] = observation
+                    self._last_epoch[instance_id] = observed_at
+                    self._last_state[instance_id] = observation.state
+                    self._last_started[instance_id] = observed_at
+            return observation
+        finally:
+            check_lock.release()
 
     def last_observation(self, instance_id: str) -> Optional[tuple[ProbeObservation, float]]:
         with self._lock:
@@ -119,12 +161,26 @@ class ProbeService:
         observation = self.probe(instance, on_demand=True)
         if observation is None:
             return None
-        instance_id = str(getattr(instance, "instance_id", "") or "")
-        with self._lock:
-            epoch = self._last_epoch.get(instance_id)
+        epoch = observation.epoch
         if epoch is None:
             return None
-        return ObservationSample(observation.state, epoch)
+        state = observation.state if observation.coverage == "complete" or observation.state == "busy" else "unknown"
+        return ObservationSample(state, epoch)
+
+    def observe_final(self, instance: Any, *, after_epoch: float, deadline_epoch: float, cancel_check=None) -> Optional[ObservationSample]:
+        """准备后的独立网络票据；限频时事务外可取消等待，不用缓存冒充刷新。"""
+        while self._wall() < deadline_epoch:
+            if cancel_check is not None and cancel_check():
+                return None
+            if self._wall() <= after_epoch:
+                self._sleep(0.05)
+                continue
+            observation = self.probe(instance, waiting=True, on_demand=True, after_epoch=after_epoch)
+            if observation is not None and observation.epoch is not None:
+                state = observation.state if observation.coverage == "complete" else "unknown"
+                return ObservationSample(state, observation.epoch)
+            self._sleep(0.05)
+        return None
 
     def observe_exclusive(self, instance: Any) -> Optional[ObservationSample]:
         """独占只消费近期可靠 busy；unknown/stale 不作为派发闸门。"""
@@ -190,7 +246,7 @@ class ProbeService:
         )
 
     def _remaining(self, deadline: float) -> float:
-        return max(0.1, float(deadline) - self._clock())
+        return max(0.001, float(deadline) - self._clock())
 
     def _probe_vllm(
         self, probe: Mapping[str, Any], deadline: float
@@ -202,6 +258,8 @@ class ProbeService:
             )
 
         def fetch_page(after: Optional[str]):
+            if self._clock() >= deadline:
+                return 0, {"error": "probe_budget_exhausted"}
             params: Dict[str, Any] = {"limit": 100}
             if after:
                 params["after"] = after
@@ -213,7 +271,28 @@ class ProbeService:
                 return 0, {"error": type(exc).__name__}
             return response.status_code, _json_or_none(response)
 
-        return scan_vllm_jobs(fetch_page)
+        jobs = scan_vllm_jobs(fetch_page)
+        metrics_url = str(probe.get("metrics_url") or "")
+        if not metrics_url or _reserved_host(metrics_url):
+            return ProbeObservation(jobs.state, jobs.observed_at, "partial", {**jobs.detail, "sync_coverage": False})
+        metrics = None
+        if self._clock() < deadline:
+            try:
+                response = self._client.get(metrics_url, timeout=self._remaining(deadline))
+                if response.status_code == 200:
+                    metrics = parse_vllm_load_metrics(response.text, dict(probe.get("labels") or {}))
+            except Exception:  # noqa: BLE001 - 缺指标不得当零
+                pass
+        complete = jobs.coverage == "complete" and metrics is not None
+        if jobs.state == "busy" or (metrics is not None and (metrics["running"] > 0 or metrics["waiting"] > 0)):
+            state = "busy"
+        elif jobs.state == "idle" and complete:
+            state = "idle"
+        else:
+            state = "unknown"
+        return ProbeObservation(state, utc_now_iso(), "complete" if complete else "partial",
+                                {**jobs.detail, "jobs_complete": jobs.coverage == "complete",
+                                 "metrics": metrics, "sync_coverage": complete})
 
     def _probe_sglang(
         self, probe: Mapping[str, Any], deadline: float

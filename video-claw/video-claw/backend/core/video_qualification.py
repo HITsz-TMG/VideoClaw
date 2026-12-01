@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, Mapping, Optional
+import uuid
 
 
 @dataclass(frozen=True)
@@ -15,6 +16,11 @@ class QualificationEvidence:
     checked_by: str
     checks: Dict[str, bool] = field(default_factory=dict)
     confirmed: bool = False
+    check_id: str = ""
+    driver_version: str = "unknown"
+    coverage: str = "none"
+    unverified: list[str] = field(default_factory=list)
+    exclusive_declaration: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -26,6 +32,11 @@ class QualificationEvidence:
             "checked_by": self.checked_by,
             "checks": dict(self.checks),
             "confirmed": bool(self.confirmed),
+            "check_id": self.check_id,
+            "driver_version": self.driver_version,
+            "coverage": self.coverage,
+            "unverified": list(self.unverified),
+            "exclusive_declaration": bool(self.exclusive_declaration),
         }
 
     @classmethod
@@ -45,6 +56,11 @@ class QualificationEvidence:
                     for key, flag in (value.get("checks") or {}).items()
                 },
                 confirmed=bool(value.get("confirmed")),
+                check_id=str(value.get("check_id") or ""),
+                driver_version=str(value.get("driver_version") or "unknown"),
+                coverage=str(value.get("coverage") or "none"),
+                unverified=[str(item) for item in value.get("unverified") or []],
+                exclusive_declaration=bool(value.get("exclusive_declaration")),
             )
         except (TypeError, ValueError):
             return None
@@ -60,6 +76,11 @@ def build_qualification_evidence(
     checks: Mapping[str, bool],
     confirmed: bool,
     checked_at: float,
+    check_id: Optional[str] = None,
+    driver_version: str = "unknown",
+    coverage: str = "none",
+    unverified: Optional[list[str]] = None,
+    exclusive_declaration: bool = False,
 ) -> QualificationEvidence:
     """禁用中的真实实例也可显式检查；占位地址应由调用方在发请求前拦截。"""
     if not instance_id or not resource_key:
@@ -82,6 +103,11 @@ def build_qualification_evidence(
         checked_by=checked_by,
         checks=normalized_checks,
         confirmed=True,
+        check_id=str(check_id or uuid.uuid4().hex),
+        driver_version=str(driver_version or "unknown"),
+        coverage=str(coverage or "none"),
+        unverified=list(unverified or []),
+        exclusive_declaration=bool(exclusive_declaration),
     )
 
 

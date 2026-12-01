@@ -3,6 +3,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, field_validator
 
 from core.language import normalize_language
+from core.video_pool_selection import parse_strict_int
 
 
 class ProjectStartRequest(BaseModel):
@@ -37,6 +38,16 @@ class ProjectStartRequest(BaseModel):
     enable_concurrency: Optional[bool] = True
     web_search: Optional[bool] = False
     episodes: Optional[int] = None
+
+    @field_validator("video_duration", "video_fps", "video_short_edge", mode="before")
+    @classmethod
+    def _validate_strict_video_integer(cls, value: Any) -> Optional[int]:
+        if value is None:
+            return None
+        parsed = parse_strict_int(value)
+        if parsed is None:
+            raise ValueError("parameter_invalid: 必须为严格整数且位数受限")
+        return parsed
 
     @field_validator("video_dispatch_mode")
     @classmethod

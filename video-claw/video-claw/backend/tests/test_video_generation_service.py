@@ -149,3 +149,58 @@ def test_wait_returns_published_canonical_from_job_result():
     assert results["seg"]["published_paths"] == ["_media/out.mp4"]
     assert events[-1]["published"]["published"][0]["public_path"] == "_media/out.mp4"
     assert events[-1]["published_paths"] == ["_media/out.mp4"]
+
+
+def test_submit_freezes_normalized_parameters_into_final_request():
+    from types import SimpleNamespace
+    from core.identity import owner_key
+    from core.video_generation_service import BatchVideoItem
+
+    submitted = []
+
+    class Dispatch:
+        def enqueue_batch(self, **kwargs):
+            submitted.extend(kwargs["jobs"])
+            return SimpleNamespace(jobs=[{"item_id": "video", "job_id": "job-1", "batch_id": "batch"}])
+
+    contract = SimpleNamespace(
+        mode="first_frame", revision=1, selection_source="user",
+        recommendation_reason="none", profile_id="p1",
+        parameters={"duration": 8, "ratio": "16:9", "resolution": "720P", "fps": 24, "short_edge": 720},
+        contract={"task": "fl2va"},
+    )
+    VideoGenerationService(Dispatch()).submit(
+        owner=owner_key("alice"), owner_login="alice", session_id="source",
+        execution_id="execution", batch_id="batch", members=["i1"],
+        contract=contract, items=[BatchVideoItem(item_id="video", prompt="p", save_path="/tmp/out.mp4")],
+    )
+    request = submitted[0]["snapshot_json"]["request"]
+    assert request["duration"] == 8
+    assert request["video_ratio"] == "16:9"
+    assert request["resolution"] == "720P"
+    assert request["fps"] == 24
+    assert request["short_edge"] == 720
+
+
+@pytest.mark.parametrize("overrides, error", [
+    ({"owner_login": ""}, PermissionError),
+    ({"owner": "another-owner"}, PermissionError),
+    ({"source_kind": "arbitrary-domain"}, ValueError),
+    ({"publish_policy": "sandbox_record"}, ValueError),
+])
+def test_submit_rejects_untrusted_identity_source_or_publication(overrides, error):
+    from types import SimpleNamespace
+    from core.identity import owner_key
+
+    submitted = []
+    dispatch = SimpleNamespace(enqueue_batch=lambda **kwargs: submitted.append(kwargs))
+    values = {
+        "owner": owner_key("alice"), "owner_login": "alice", "session_id": "source",
+        "execution_id": "execution", "batch_id": "batch", "members": [], "items": [],
+        "contract": SimpleNamespace(mode="first_frame", revision=1, selection_source="user",
+                                    recommendation_reason="none", parameters={}, profile_id="p1"),
+    }
+    values.update(overrides)
+    with pytest.raises(error):
+        VideoGenerationService(dispatch).submit(**values)
+    assert submitted == []

@@ -4,6 +4,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
+from psycopg import OperationalError
 
 from api.dependencies import workflow_engine
 from api.generation_defaults import (
@@ -45,6 +46,7 @@ from core.script_errors import (
     StageDisabledError,
     StoryboardIncompleteError,
 )
+from db.database import DatabaseUnavailable
 from db.repositories.commits import CommitConflict
 
 router = APIRouter(tags=["Workflow"])
@@ -167,6 +169,7 @@ def _preflight_auto_video_pool(stage: str, values: dict) -> None:
     from core.video_dispatch_errors import (
         ACTION_CONFIGURE_POOL,
         ACTION_EDIT_PARAMETERS,
+        ACTION_RETRY,
         ACTION_SELECT_POOL,
         ACTION_USE_MANUAL_ONCE,
         DISPATCH_DISABLED,
@@ -174,6 +177,7 @@ def _preflight_auto_video_pool(stage: str, values: dict) -> None:
         POOL_DRAINING,
         QUEUE_FULL,
         POOL_INCOMPATIBLE,
+        PARAMETER_INVALID,
         POOL_NOT_READY,
         POOL_UNAVAILABLE,
         SELECTED_POOL_NOT_READY,
@@ -181,10 +185,25 @@ def _preflight_auto_video_pool(stage: str, values: dict) -> None:
         missing_item,
     )
     from core.video_pool_config import VideoPoolConfigError, load_pool_config
+    from core.video_pool_selection import strict_integer_issues
 
-    mode = str(values.get("video_generation_mode") or "first_frame")
-    mode = "reference" if mode == "reference" else "first_frame"
+    mode = str(values.get("video_generation_mode") or "first_frame").strip()
+    if mode not in ("first_frame", "start_end_frame", "reference"):
+        mode = "first_frame"
     explicit = str(values.get("video_profile_id") or "").strip() or None
+    invalid_parameters = strict_integer_issues(values)
+    if invalid_parameters:
+        raise HTTPException(
+            status_code=400,
+            detail=VideoDispatchDetail(
+                error_code=PARAMETER_INVALID,
+                reason="输入参数不合法",
+                mode="auto",
+                stage=stage,
+                missing=invalid_parameters,
+                actions=[ACTION_EDIT_PARAMETERS],
+            ).payload(),
+        )
 
     from core.video_dispatch_runtime import get_dispatch_runtime
 
@@ -223,8 +242,8 @@ def _preflight_auto_video_pool(stage: str, values: dict) -> None:
                 )
         except HTTPException:
             raise
-        except Exception:
-            pass
+        except (OperationalError, DatabaseUnavailable) as exc:
+            raise HTTPException(status_code=503, detail="视频调度账本不可用，请稍后重试") from exc
     if service is not None and explicit and explicit in service.draining_profiles:
         raise HTTPException(
             status_code=409,
@@ -268,6 +287,7 @@ def _preflight_auto_video_pool(stage: str, values: dict) -> None:
                 actions=[ACTION_CONFIGURE_POOL],
             ).payload(),
         ) from exc
+    from core.video_pool_selection import resolve_contract_parameters
     from core.video_qualification import qualification_is_valid
     from core.video_async_impact import (
         ASYNC_CONFIRM_KEY,
@@ -370,7 +390,8 @@ def _preflight_auto_video_pool(stage: str, values: dict) -> None:
                     actions=[ACTION_CONFIGURE_POOL, ACTION_SELECT_POOL, ACTION_USE_MANUAL_ONCE],
                 ).payload(),
             )
-        if mode not in (profile.get("contracts") or {}):
+        contract = (profile.get("contracts") or {}).get(mode)
+        if contract is None:
             raise HTTPException(
                 status_code=409,
                 detail=VideoDispatchDetail(
@@ -388,6 +409,18 @@ def _preflight_auto_video_pool(stage: str, values: dict) -> None:
                         )
                     ],
                     actions=[ACTION_SELECT_POOL, ACTION_EDIT_PARAMETERS],
+                ).payload(),
+            )
+        _params, issues = resolve_contract_parameters(mode, contract, values)
+        if issues:
+            invalid = any(item.get("code") == "parameter_invalid" for item in issues)
+            raise HTTPException(
+                status_code=400 if invalid else 409,
+                detail=VideoDispatchDetail(
+                    error_code=PARAMETER_INVALID if invalid else POOL_INCOMPATIBLE,
+                    reason="输入参数不合法" if invalid else "所选资源池与本次输出参数不兼容",
+                    mode="auto", stage=stage, profile_id=explicit, missing=issues,
+                    actions=[ACTION_EDIT_PARAMETERS, ACTION_SELECT_POOL],
                 ).payload(),
             )
         return
@@ -411,12 +444,32 @@ def _preflight_auto_video_pool(stage: str, values: dict) -> None:
                 actions=[ACTION_CONFIGURE_POOL, ACTION_USE_MANUAL_ONCE],
             ).payload(),
         )
-    if not any(mode in (profile.get("contracts") or {}) for profile in ready_profiles):
+    compatible = []
+    all_issues = []
+    for profile in ready_profiles:
+        _params, issues = resolve_contract_parameters(mode, (profile.get("contracts") or {}).get(mode) or {}, values)
+        all_issues.extend(issues)
+        if not issues:
+            compatible.append(profile)
+    invalid_issues = [item for item in all_issues if item.get("code") == "parameter_invalid"]
+    if invalid_issues:
+        raise HTTPException(
+            status_code=400,
+            detail=VideoDispatchDetail(
+                error_code=PARAMETER_INVALID,
+                reason="输入参数不合法",
+                mode="auto",
+                stage=stage,
+                missing=invalid_issues,
+                actions=[ACTION_EDIT_PARAMETERS],
+            ).payload(),
+        )
+    if not compatible:
         raise HTTPException(
             status_code=409,
             detail=VideoDispatchDetail(
                 error_code=POOL_INCOMPATIBLE,
-                reason=f"当前没有支持 {mode} 生成方式的就绪资源池",
+                reason=f"当前没有支持 {mode} 及本次输出参数的就绪资源池",
                 mode="auto",
                 stage=stage,
                 field_name="video_generation_mode",
@@ -679,12 +732,30 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
             final_idea = merge_uploaded_file_into_idea(req.idea, req.file_path, user.owner_key)
         except ValueError as exc:
             raise HTTPException(400, detail=str(exc)) from exc
+    values = req.model_dump()
     effective_mode = req.video_generation_mode or getattr(settings, "VIDEO_GENERATION_MODE", "first_frame") or "first_frame"
-    effective_values = {**req.model_dump(), "video_generation_mode": effective_mode}
+    effective_values = {**values, "video_generation_mode": effective_mode}
     if not user.is_admin:
         # 非管理员统一使用管理员保存的全局生成配置；请求值只作为被忽略的输入。
         effective_values = apply_generation_defaults_for_non_admin(effective_values)
         effective_mode = str(effective_values.get("video_generation_mode") or "first_frame")
+
+    from core.video_dispatch_errors import ACTION_EDIT_PARAMETERS, PARAMETER_INVALID, VideoDispatchDetail
+    from core.video_pool_selection import strict_integer_issues
+
+    invalid_parameters = strict_integer_issues(values)
+    if invalid_parameters:
+        raise HTTPException(
+            status_code=400,
+            detail=VideoDispatchDetail(
+                error_code=PARAMETER_INVALID,
+                reason="输入参数不合法",
+                mode=str(values.get("video_dispatch_mode") or "auto"),
+                stage="project_start",
+                missing=invalid_parameters,
+                actions=[ACTION_EDIT_PARAMETERS],
+            ).payload(),
+        )
     _preflight_reference_mode_dependency("project_start", effective_values)
     _require_model_fields(effective_values)
 

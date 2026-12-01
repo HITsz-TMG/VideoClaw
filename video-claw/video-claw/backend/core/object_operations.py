@@ -26,7 +26,7 @@ import os
 import shutil
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from config import settings
 from core import media_refs
@@ -47,12 +47,12 @@ ALERT_ATTEMPTS = 30
 SCAN_INTERVAL_SECONDS = 60
 
 _PARENT_COLUMNS = {"sessions": "session_id", "tasks": "task_id", "sandbox": "record_id"}
-# 本进程启动标识：发布 prepared 登记必须携带它，清理器只把旧进程的 prepared 当孤儿
-_PROCESS = {"boot_id": ""}
+_PUBLICATION_SOURCE_KINDS = {"sessions": "workflow", "tasks": "pipeline", "sandbox": "sandbox"}
 
 
 def current_boot_id() -> str:
-    return _PROCESS["boot_id"]
+    """唯一进程身份在 config 导入时确定，清理器启动不再改写它。"""
+    return str(getattr(settings, "BOOT_ID", "") or "")
 
 
 def _retry_delay_seconds(attempts: int) -> int:
@@ -172,14 +172,38 @@ class ObjectCleanupWorker:
             return
         self._delete_minio(op)
 
+    def _has_recoverable_publication(self, op: Dict[str, Any]) -> bool:
+        """已持久化发布意图的 prepared 对象必须留给收尾器/管理员核对。
+
+        DB 查询失败时 fail-closed：宁可推迟，也不能在无法证明无待办时删除。
+        """
+        if str(op.get("state") or "") != "prepared" or str(op.get("reason") or "") != "publish":
+            return False
+        source_kind = _PUBLICATION_SOURCE_KINDS.get(str(op.get("domain") or ""))
+        owner = str(op.get("owner") or "")
+        resource_id = str(op.get("resource_id") or "")
+        execution_id = str(op.get("execution_id") or "")
+        if not source_kind or not owner or not resource_id or not execution_id:
+            return False
+        try:
+            return self.repo.has_recoverable_publication(
+                owner_key=media_refs.owner_key(owner),
+                source_kind=source_kind,
+                source_id=resource_id,
+                execution_id=execution_id,
+                attempt_id=str(op.get("attempt_id") or ""),
+            )
+        except Exception as exc:
+            logger.warning("cleanup: publication recovery lookup failed for %s: %s", op.get("operation_id"), exc)
+            return True
+
     # ── 主循环 ──────────────────────────────────────────────
-    def run_once(self, now: Optional[int] = None) -> Dict[str, int]:
-        ts = int(now if now is not None else time.time() * 1000)
+    def _run_operations(self, operations: Iterable[Dict[str, Any]], ts: int) -> Dict[str, int]:
         counts = {"scanned": 0, "deleted": 0, "skipped": 0, "deferred": 0, "failed": 0}
-        for op in self.repo.list_eligible(self.boot_id, ts, self.max_batch):
+        for op in operations:
             counts["scanned"] += 1
             operation_id = str(op["operation_id"])
-            if self._has_business_reference(op):
+            if self._has_business_reference(op) or self._has_recoverable_publication(op):
                 self.repo.reschedule(operation_id, ts + DEFER_SECONDS * 1000)
                 counts["deferred"] += 1
                 continue
@@ -213,10 +237,19 @@ class ObjectCleanupWorker:
                 CLAIMS.release_all(identities)
         return counts
 
+    def run_once(self, now: Optional[int] = None) -> Dict[str, int]:
+        ts = int(now if now is not None else time.time() * 1000)
+        return self._run_operations(self.repo.list_eligible(self.boot_id, ts, self.max_batch), ts)
 
-def start_cleanup_loop(boot_id: str, *, interval: int = SCAN_INTERVAL_SECONDS) -> threading.Event:
+    def run_operations(self, operation_ids: Iterable[str], *, now: Optional[int] = None) -> Dict[str, int]:
+        """管理员放弃时仅清理本次执行的已登记对象，不扫描其他业务。"""
+        ts = int(now if now is not None else time.time() * 1000)
+        return self._run_operations(self.repo.list_by_ids(operation_ids), ts)
+
+
+def start_cleanup_loop(boot_id: str = "", *, interval: int = SCAN_INTERVAL_SECONDS) -> threading.Event:
     """启动后及每 interval 秒扫描一次；DB 不可用时本轮跳过（不做无索引猜测删除）。返回停止事件。"""
-    _PROCESS["boot_id"] = str(boot_id or "")
+    boot_id = str(boot_id or current_boot_id())
     stop = threading.Event()
     worker = ObjectCleanupWorker(boot_id=boot_id)
 

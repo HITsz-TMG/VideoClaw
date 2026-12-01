@@ -7,11 +7,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from starlette.concurrency import run_in_threadpool
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from config import Config
 from core.identity import CurrentUser, get_current_user, require_admin
+from core.video_send_gate import InFlightConfigConflict
 from core.video_async_impact import (
     ASYNC_CONFIRM_KEY,
     collect_async_impact,
@@ -23,6 +24,7 @@ from core.video_pool_config import (
     VideoPoolConfigError,
     collect_placeholder_issues,
     load_pool_config,
+    last_good_snapshot,
     write_pool_config,
 )
 from core.video_qualification import (
@@ -40,13 +42,20 @@ class PoolSaveRequest(BaseModel):
 
 
 class QualifyRequest(BaseModel):
-    checks: Dict[str, bool] = {"config": True}
-    confirmed: bool = False
+    expected_revision: Optional[str] = None
+    exclusive_declaration: bool = False
     generate_test: bool = False
+    confirm_cost: bool = False
+    checks: Optional[Dict[str, bool]] = None
+    confirmed: Optional[bool] = None
 
 
 class AsyncConfirmRequest(BaseModel):
     model_ids: List[str]
+
+
+class PostprocessReviewRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
 
 
 # generate_test 只能由服务端 runner 追加，不能由管理员请求自报。
@@ -171,6 +180,7 @@ def _profile_view(
     active_instances: set[str],
     blocked_models: set[str],
     observations: Optional[Dict[str, Any]] = None,
+    job_counts: Optional[Dict[str, int]] = None,
 ) -> dict:
     members = [
         instances[member]
@@ -213,6 +223,9 @@ def _profile_view(
         "observation": _observation_view(
             sorted(qualified_ids), observations or {}
         ),
+        "queued_jobs": int((job_counts or {}).get("queued") or 0),
+        "inflight_jobs": int((job_counts or {}).get("inflight") or 0),
+        "access_modes": {str(row.get("instance_id")): str(row.get("access_mode") or "exclusive") for row in members},
     }
 
 
@@ -232,6 +245,7 @@ def _profile_payload(snapshot) -> dict:
             observation = probe_service.last_observation(instance_id)
             if observation is not None:
                 observations[instance_id] = observation
+    job_counts = VideoDispatchRepo().job_counts_by_profile()
     profiles = [
         _profile_view(
             profile,
@@ -240,6 +254,7 @@ def _profile_payload(snapshot) -> dict:
             active_instances,
             blocked_models,
             observations,
+            job_counts.get(str(profile.get("id"))),
         )
         for profile in snapshot.data.get("video_profiles") or []
         if isinstance(profile, dict)
@@ -275,6 +290,16 @@ def _profile_payload(snapshot) -> dict:
 async def get_video_profiles(_: CurrentUser = Depends(get_current_user)):
     try:
         return _profile_payload(_snapshot())
+    except InFlightConfigConflict as exc:
+        previous = last_good_snapshot(_pool_path())
+        if previous is None:
+            raise HTTPException(status_code=409, detail=exc.payload()) from exc
+        payload = _profile_payload(previous)
+        payload.setdefault("configuration_errors", []).append({"field": "video_instances", "code": exc.error_code, "reason": str(exc)})
+        for profile in payload["profiles"]:
+            profile["dispatchable"] = False
+            profile.setdefault("blocking_reasons", []).append("configuration_error")
+        return payload
     except VideoPoolConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -284,6 +309,8 @@ async def get_video_profiles_raw(_: CurrentUser = Depends(require_admin)):
     """管理员读取运行时 YAML 原文；保存必须回传同一 revision。"""
     try:
         snapshot = _snapshot()
+    except InFlightConfigConflict as exc:
+        raise HTTPException(status_code=409, detail=exc.payload()) from exc
     except VideoPoolConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"revision": snapshot.revision, "values": snapshot.data}
@@ -408,14 +435,11 @@ async def release_safe_quarantine(
     req: QuarantineReleaseSafeRequest,
     user: CurrentUser = Depends(require_admin),
 ):
-    """批量释放没有远端 job id 的隔离槽；有 remote id 的必须逐条核对。"""
+    """批量只释放确定未 POST 的 prepared 隔离槽。"""
     if not req.confirmed:
         raise HTTPException(
             status_code=400,
-            detail={
-                "code": "confirmation_required",
-                "reason": "批量释放必须显式确认",
-            },
+            detail={"code": "confirmation_required", "reason": "批量释放必须显式确认"},
         )
     from db.repositories.video_dispatch import QuarantineReleaseConflict
 
@@ -424,45 +448,30 @@ async def release_safe_quarantine(
     skipped = []
     for row in repo.list_quarantined():
         if row.get("remote_job_id"):
-            skipped.append(
-                {
-                    "resource_key": row.get("resource_key"),
-                    "reason": "remote_job_id_present",
-                }
-            )
+            skipped.append({"resource_key": row.get("resource_key"), "reason": "remote_job_id_present"})
             continue
         if str(row.get("submission_state") or "") != "prepared":
-            # prepared 才能证明尚未 POST；submitting/unknown 必须逐槽人工确认。
-            skipped.append(
-                {
-                    "resource_key": row.get("resource_key"),
-                    "reason": "not_prepared",
-                    "submission_state": row.get("submission_state"),
-                }
-            )
+            skipped.append({
+                "resource_key": row.get("resource_key"),
+                "reason": "not_prepared",
+                "submission_state": row.get("submission_state"),
+            })
             continue
         try:
             result = repo.release_quarantine(
                 resource_key=str(row.get("resource_key") or ""),
                 released_by=str(user.login),
-                reason=req.reason or "管理员批量释放无远端 ID 的隔离槽",
+                reason=req.reason or "管理员批量释放无远端 ID 的 prepared 隔离槽",
                 expected_attempt_id=row.get("active_attempt_id"),
                 expected_remote_job_id=None,
                 expected_submission_state="prepared",
                 force=False,
             )
         except QuarantineReleaseConflict as exc:
-            skipped.append(
-                {
-                    "resource_key": row.get("resource_key"),
-                    "reason": exc.code,
-                }
-            )
+            skipped.append({"resource_key": row.get("resource_key"), "reason": exc.code})
             continue
         if result is None:
-            skipped.append(
-                {"resource_key": row.get("resource_key"), "reason": "not_found"}
-            )
+            skipped.append({"resource_key": row.get("resource_key"), "reason": "not_found"})
         else:
             released.append(result)
     return {"released": released, "skipped": skipped}
@@ -498,6 +507,7 @@ async def save_video_profiles(
         raise HTTPException(status_code=400, detail="expected_revision is required")
     providers, models = _registries()
     try:
+        previous = _snapshot()
         snapshot = write_pool_config(
             _pool_path(),
             req.values,
@@ -505,17 +515,38 @@ async def save_video_profiles(
             providers=providers,
             models=models,
         )
+    except InFlightConfigConflict as exc:
+        raise HTTPException(status_code=409, detail=exc.payload()) from exc
     except PoolConfigConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except VideoPoolConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"config_revision": snapshot.revision, "saved": True}
+    disabled = [
+        str(row.get("id"))
+        for row in previous.data.get("video_profiles") or []
+        if row.get("enabled", True)
+        and any(
+            str(candidate.get("id")) == str(row.get("id")) and not candidate.get("enabled", True)
+            for candidate in snapshot.data.get("video_profiles") or []
+        )
+    ]
+    stopped_queued = {}
+    if disabled:
+        from core.video_dispatch_runtime import get_dispatch_runtime
+
+        runtime = get_dispatch_runtime()
+        if runtime is not None:
+            for profile_id in disabled:
+                stopped_queued[profile_id] = runtime.service.fail_profile_queued(profile_id)
+    return {"config_revision": snapshot.revision, "saved": True, "stopped_queued": stopped_queued}
 
 
 @router.post("/api/video/profiles/reload")
 async def reload_video_profiles(_: CurrentUser = Depends(require_admin)):
     try:
         snapshot = _snapshot()
+    except InFlightConfigConflict as exc:
+        raise HTTPException(status_code=409, detail=exc.payload()) from exc
     except VideoPoolConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"config_revision": snapshot.revision, "reloaded": True}
@@ -527,8 +558,14 @@ async def qualify_video_instance(
     req: QualifyRequest,
     user: CurrentUser = Depends(require_admin),
 ):
-    """管理员显式资格检查；只写证据，不启用实例、不调用真实生成。"""
+    """管理员显式资格检查；只读证据由服务端产生，真实生成另行确认。"""
+    if req.checks is not None or req.confirmed is not None:
+        raise HTTPException(status_code=400, detail={"code": "qualification_error", "error_code": "self_reported_checks",
+                                                    "reason": "资格结果必须由服务端只读核查产生"})
     snapshot = _snapshot()
+    if req.expected_revision and req.expected_revision != snapshot.revision:
+        raise HTTPException(status_code=409, detail={"code": "qualification_error", "error_code": "revision_conflict",
+                                                    "reason": "配置修订已变化，请刷新后重试"})
     instance = _instance_index(snapshot).get(instance_id)
     if instance is None:
         raise HTTPException(status_code=404, detail="instance not found")
@@ -561,7 +598,7 @@ async def qualify_video_instance(
                 "model_id": str(instance.get("model_id") or ""),
             },
         )
-    if req.generate_test and not req.confirmed:
+    if req.generate_test and not req.confirm_cost:
         raise HTTPException(
             status_code=400,
             detail={
@@ -570,18 +607,45 @@ async def qualify_video_instance(
                 "reason": "真实生成测试必须显式确认",
             },
         )
-    checks = {str(key): bool(value) for key, value in req.checks.items()}
-    unknown_checks = sorted(set(checks) - ALLOWED_QUALIFICATION_CHECKS)
-    if unknown_checks:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "code": "qualification_error",
-                "error_code": "invalid_check",
-                "reason": "资格检查包含未定义的检查项",
-                "checks": unknown_checks,
-            },
-        )
+    from core.video_dispatch_service import RuntimeInstance
+    from models.config_model import resolve_model_entry
+
+    kind, meta = resolve_model_entry(str(instance.get("model_id") or ""))
+    if kind != "custom" or meta.get("protocol") not in ("vllm-omni", "sglang"):
+        raise HTTPException(status_code=400, detail={"code": "qualification_error", "error_code": "model_invalid",
+                                                    "reason": "实例必须引用已注册的自定义视频模型"})
+    runtime = _dispatch_runtime()
+    probe_service = getattr(runtime.service, "probe_service", None)
+    if probe_service is None or not callable(getattr(probe_service, "check", None)):
+        raise HTTPException(status_code=409, detail={"code": "qualification_error", "error_code": "probe_unavailable",
+                                                    "reason": "只读探针服务不可用"})
+    target = RuntimeInstance(
+        instance_id=instance_id, model_id=str(instance.get("model_id") or ""),
+        resource_key=str(instance.get("resource_key") or ""),
+        access_mode=str(instance.get("access_mode") or "exclusive"),
+        enabled=bool(instance.get("enabled", False)), driver=str(instance.get("driver") or ""),
+        probe=instance.get("probe") or {},
+    )
+    try:
+        observation = await run_in_threadpool(probe_service.check, target)
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail={"code": "qualification_error", "error_code": "probe_failed",
+                                                    "reason": str(exc)[:300]}) from exc
+    detail = observation.detail if isinstance(observation.detail, dict) else {}
+    protocol = str(meta.get("protocol") or "")
+    checks = {"config": True, "probe": observation.state in ("idle", "busy")}
+    if protocol == "vllm-omni":
+        checks["jobs"] = bool(detail.get("jobs_complete"))
+        checks["metrics"] = bool(detail.get("sync_coverage"))
+    else:
+        checks["metrics"] = observation.coverage == "complete"
+    required = [name for name, passed in checks.items() if not passed]
+    if instance.get("access_mode") == "shared" and not checks.get("metrics"):
+        required.append("sync_coverage")
+    if required:
+        raise HTTPException(status_code=409, detail={"code": "qualification_error", "error_code": "readonly_check_failed",
+                                                    "reason": "只读资格检查未全部通过", "missing": required,
+                                                    "observation": {"state": observation.state, "coverage": observation.coverage}})
     if req.generate_test:
         runner = _qualification_test_runner
         if runner is None:
@@ -633,8 +697,11 @@ async def qualify_video_instance(
             boot_id=str(getattr(Config, "BOOT_ID", "")),
             checked_by=str(user.login),
             checks=checks,
-            confirmed=bool(req.confirmed),
+            confirmed=True,
             checked_at=time.time(),
+            coverage=observation.coverage,
+            unverified=["download"],
+            exclusive_declaration=bool(req.exclusive_declaration),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -752,6 +819,53 @@ async def undrain_video_instance(
     return await run_in_threadpool(runtime.service.undrain_instance, instance_id)
 
 
+@router.get("/api/video/postprocess/reviews")
+async def list_postprocess_reviews(
+    limit: int = Query(default=100, ge=1, le=500),
+    _: CurrentUser = Depends(require_admin),
+):
+    runtime = _dispatch_runtime()
+    return await run_in_threadpool(runtime.service.list_needs_review, limit=limit)
+
+
+@router.post("/api/video/postprocess/reviews/{attempt_id}/retry")
+async def retry_postprocess_review(
+    attempt_id: str, req: PostprocessReviewRequest, user: CurrentUser = Depends(require_admin),
+):
+    from core.video_dispatch_service import PostprocessReviewError
+
+    runtime = _dispatch_runtime()
+    try:
+        return await run_in_threadpool(
+            runtime.service.retry_needs_review, attempt_id=attempt_id,
+            actor=str(user.login), reason=req.reason.strip(),
+        )
+    except PostprocessReviewError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": "postprocess_review_error", "error_code": exc.code, "reason": str(exc)},
+        ) from exc
+
+
+@router.post("/api/video/postprocess/reviews/{attempt_id}/abandon")
+async def abandon_postprocess_review(
+    attempt_id: str, req: PostprocessReviewRequest, user: CurrentUser = Depends(require_admin),
+):
+    from core.video_dispatch_service import PostprocessReviewError
+
+    runtime = _dispatch_runtime()
+    try:
+        return await run_in_threadpool(
+            runtime.service.abandon_needs_review, attempt_id=attempt_id,
+            actor=str(user.login), reason=req.reason.strip(),
+        )
+    except PostprocessReviewError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": "postprocess_review_error", "error_code": exc.code, "reason": str(exc)},
+        ) from exc
+
+
 @router.post("/api/video/dispatch/stop")
 async def stop_video_dispatch(_: CurrentUser = Depends(require_admin)):
     runtime = _dispatch_runtime()
@@ -780,6 +894,7 @@ async def cancel_video_job(job_id: str, user: CurrentUser = Depends(get_current_
         "job_id": job_id,
         "state": result.get("state"),
         "error_detail": result.get("error_json"),
+        "record_id": result.get("source_id") if result.get("source_kind") == "sandbox" else None,
     }
 
 
@@ -804,4 +919,6 @@ async def get_video_job(job_id: str, user: CurrentUser = Depends(get_current_use
         "queue_deadline_at": job.get("queue_deadline_at"),
         "accepted_at": job.get("accepted_at"),
         "error_detail": job.get("error_json"),
+        "source_kind": job.get("source_kind"),
+        "record_id": job.get("source_id") if job.get("source_kind") == "sandbox" else None,
     }

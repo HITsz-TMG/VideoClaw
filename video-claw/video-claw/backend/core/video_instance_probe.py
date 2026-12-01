@@ -21,6 +21,8 @@ VLLM_KNOWN = VLLM_TERMINAL | VLLM_BUSY
 
 SGLANG_RUNNING_METRIC = "sglang:diffusion_num_running_reqs"
 SGLANG_QUEUE_METRIC = "sglang:diffusion_num_queue_reqs"
+VLLM_RUNNING_METRIC = "vllm_omni:num_requests_running"
+VLLM_WAITING_METRIC = "vllm_omni:num_requests_waiting"
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,7 @@ class ProbeObservation:
     observed_at: Optional[str]
     coverage: str  # complete/partial/none
     detail: Dict[str, Any] = field(default_factory=dict)
+    epoch: Optional[float] = None
 
 
 PROBE_BUDGET_SECONDS = 3.0
@@ -269,6 +272,27 @@ def scan_vllm_jobs(
     if reason:
         detail["reason"] = reason
     return ProbeObservation(state, now, "complete", detail)
+
+
+def parse_vllm_load_metrics(text: str, labels: Optional[Dict[str, str]] = None) -> Optional[Dict[str, float]]:
+    """只有两类指标各一条匹配有效序列才可信；缺失/重复/标签不明不当零。"""
+    if not isinstance(text, str) or not text.strip() or text.lstrip().startswith("<"):
+        return None
+    wanted = {VLLM_RUNNING_METRIC, VLLM_WAITING_METRIC}
+    found = {}
+    for line in text.splitlines():
+        parsed = _parse_metric_line(line.strip())
+        if parsed is None:
+            continue
+        name, actual, value = parsed
+        if name not in wanted or any(actual.get(key) != val for key, val in (labels or {}).items()):
+            continue
+        if name in found or value < 0:
+            return None
+        found[name] = value
+    if set(found) != wanted:
+        return None
+    return {"running": found[VLLM_RUNNING_METRIC], "waiting": found[VLLM_WAITING_METRIC]}
 
 
 def parse_sglang_diffusion_metrics(

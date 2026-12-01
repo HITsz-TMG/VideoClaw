@@ -276,6 +276,22 @@ def commit_sandbox_record(
             return dict(row)
 
 
+def delete_sandbox_cascade_in_transaction(
+    cur: Any,
+    record_id: str,
+    owner: str,
+    before_delete: Optional[Callable[[Any], Any]] = None,
+) -> bool:
+    cur.execute("SELECT owner FROM sandbox_records WHERE record_id = %s FOR UPDATE", (record_id,))
+    row = cur.fetchone()
+    if row is None or str(row["owner"]) != owner:
+        return False
+    if before_delete is not None:
+        before_delete(cur)
+    cur.execute("DELETE FROM sandbox_records WHERE record_id = %s", (record_id,))
+    return cur.rowcount > 0
+
+
 def delete_sandbox_cascade(
     record_id: str,
     owner: str,
@@ -283,14 +299,7 @@ def delete_sandbox_cascade(
 ) -> bool:
     with transaction() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT owner FROM sandbox_records WHERE record_id = %s FOR UPDATE", (record_id,))
-            row = cur.fetchone()
-            if row is None or str(row["owner"]) != owner:
-                return False
-            if before_delete is not None:
-                before_delete(cur)
-            cur.execute("DELETE FROM sandbox_records WHERE record_id = %s", (record_id,))
-            return cur.rowcount > 0
+            return delete_sandbox_cascade_in_transaction(cur, record_id, owner, before_delete)
 
 
 # ── Saved copies ───────────────────────────────────────────────
@@ -357,6 +366,7 @@ __all__ = [
     "create_task_row",
     "delete_saved_cascade",
     "delete_sandbox_cascade",
+    "delete_sandbox_cascade_in_transaction",
     "delete_task_cascade",
     "finish_task_row",
     "merge_artifacts",

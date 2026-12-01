@@ -30,6 +30,7 @@ class DispatchRuntime:
         self._on_stop = on_stop
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._postprocess_thread: Optional[threading.Thread] = None
         self.scheduler = VideoDispatchScheduler()
         setter = getattr(service, "set_waker", None)
         if setter is not None:
@@ -38,7 +39,16 @@ class DispatchRuntime:
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
+        if self._postprocess_thread is not None and self._postprocess_thread.is_alive():
+            raise RuntimeError("旧后处理线程尚未退出，不能重开相同运行时")
         self._stop.clear()
+        setter = getattr(self.service, "set_postprocess_background", None)
+        if callable(setter):
+            setter(True)
+            self._postprocess_thread = threading.Thread(
+                target=self._run_postprocess, name="video-dispatch-postprocess", daemon=True
+            )
+            self._postprocess_thread.start()
         self._thread = threading.Thread(
             target=self._run, name="video-dispatch-runtime", daemon=True
         )
@@ -46,11 +56,18 @@ class DispatchRuntime:
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop.set()
+        stopper = getattr(self.service, "stop_background_postprocess", None)
+        if callable(stopper):
+            stopper()
         self.scheduler.notify()
         thread = self._thread
         if thread is not None:
             thread.join(timeout)
-        self._thread = None
+        self._thread = thread if thread is not None and thread.is_alive() else None
+        worker = self._postprocess_thread
+        if worker is not None:
+            worker.join(timeout)
+        self._postprocess_thread = worker if worker is not None and worker.is_alive() else None
         if self._on_stop is not None:
             try:
                 self._on_stop()
@@ -58,6 +75,15 @@ class DispatchRuntime:
                 logger.warning("dispatch runtime on_stop failed", exc_info=True)
         if get_dispatch_runtime() is self:
             set_dispatch_runtime(None)
+
+    def _run_postprocess(self) -> None:
+        """独立守护线程处理持久待办，网络下载不阻塞GPU派发循环。"""
+        while not self._stop.is_set():
+            try:
+                self.service.postprocess_once(self.transport_factory)
+            except Exception:  # noqa: BLE001 - 回执已持久，下一轮安全核对
+                logger.warning("dispatch postprocess failed", exc_info=True)
+            self._stop.wait(self.interval)
 
     def tick(self) -> None:
         try:

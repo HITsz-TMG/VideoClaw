@@ -314,11 +314,29 @@ def test_sandbox_managed_video_uses_bridge(isolated, monkeypatch, client):
     captured = {}
 
     def fake_bridge(**kwargs):
+        from core.resource_publisher import ResourcePublisher
+        from core.sandbox_records import publish_sandbox_record
+
         captured.update(kwargs)
         _write(kwargs["save_path"], b"managed-video")
-        return {"save_path": kwargs["save_path"]}
+        publisher = ResourcePublisher(
+            owner=OWNER, domain="sandbox", resource_id=kwargs["source_id"],
+            stage="sandbox", boot_id="test",
+        )
+        publish_sandbox_record(
+            publisher, tool="video", model=kwargs["model"],
+            input_data=kwargs["source_metadata"]["input"],
+            output_data={"video": {"save_path": kwargs["save_path"]}, "video_path": kwargs["save_path"]},
+            media=[(kwargs["save_path"], "video")],
+        )
+        publisher.cleanup_root()
+        return {
+            "job_id": "job-managed", "profile_id": "p1",
+            "handle": types.SimpleNamespace(job_ids={"video": "job-managed"}),
+        }
 
-    monkeypatch.setattr(sandbox_router, "managed_video_sync", fake_bridge)
+    monkeypatch.setattr(sandbox_router, "managed_video_submit", fake_bridge)
+    monkeypatch.setattr(sandbox_router, "_wait_managed_job", lambda *_args, **_kwargs: asyncio.sleep(0))
 
     def forbidden(self, **kwargs):
         raise AssertionError("managed sandbox must not call VideoClient")
@@ -333,7 +351,10 @@ def test_sandbox_managed_video_uses_bridge(isolated, monkeypatch, client):
     assert captured["model"] == "managed"
     assert captured["owner"] == OWNER
     assert captured["mode"] == "t2va"
-    assert captured["execution_id"].startswith("sandbox-")
+    assert captured["execution_id"] == body["record_id"]
+    assert captured["source_id"] == body["record_id"]
+    assert captured["source_kind"] == "sandbox"
+    assert captured["item_id"] == "video"
     assert body["video_path"].startswith("/code/result/_media/")
     assert FileRepo().get_by_public_path(body["video_path"]) is not None
 
@@ -344,7 +365,7 @@ def test_sandbox_non_managed_video_keeps_legacy_path(isolated, monkeypatch, clie
 
     monkeypatch.setattr(sandbox_router, "resolve_managed_instance", lambda model: None)
     monkeypatch.setattr(
-        sandbox_router, "managed_video_sync",
+        sandbox_router, "managed_video_submit",
         lambda **kwargs: (_ for _ in ()).throw(AssertionError("must not bridge")),
     )
     captured = {}
@@ -376,7 +397,7 @@ def test_sandbox_managed_disabled_returns_structured_error(isolated, monkeypatch
     def disabled(**kwargs):
         raise ManagedBridgeError("dispatch_disabled", "资源池调度已由运维停用")
 
-    monkeypatch.setattr(sandbox_router, "managed_video_sync", disabled)
+    monkeypatch.setattr(sandbox_router, "managed_video_submit", disabled)
     body = client.post(
         "/api/sandbox/video",
         headers=headers(),

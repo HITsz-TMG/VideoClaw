@@ -21,8 +21,10 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from core.video_send_gate import gated_write, guard_pool
+
 DISPATCH_MODES = ("first_frame", "start_end_frame", "reference")
-CONTRACT_MODES = DISPATCH_MODES
+CONTRACT_MODES = DISPATCH_MODES + ("t2va",)
 TASKS = ("t2va", "fl2va", "ref2va")
 ACCESS_MODES = ("exclusive", "shared")
 PROBE_KINDS = ("vllm_omni", "sglang_diffusion", "custom")
@@ -94,6 +96,7 @@ def last_good_snapshot(path: Path) -> Optional[VideoPoolSnapshot]:
     return _LAST_GOOD_SNAPSHOTS.get(str(Path(path)))
 
 
+@gated_write
 def _remember_snapshot(
     path: Path, snapshot: VideoPoolSnapshot, *, explicit_save: bool = False
 ) -> None:
@@ -109,6 +112,7 @@ def _remember_snapshot(
     """
     key = str(Path(path))
     previous = _LAST_GOOD_SNAPSHOTS.get(key)
+    guard_pool(previous.data if previous is not None else {}, snapshot.data)
     if (
         not explicit_save
         and previous is not None
@@ -394,6 +398,7 @@ def effective_pool_view(
     return result
 
 
+@gated_write
 def write_pool_config(
     path: Path,
     raw: Any,
@@ -417,6 +422,8 @@ def write_pool_config(
                 "池配置已被其他操作修改，请刷新后重试"
             )
 
+    previous = last_good_snapshot(file_path)
+    guard_pool(previous.data if previous is not None else {}, data)
     if not file_path.parent.exists():
         raise VideoPoolConfigError(f"池配置目录不存在：{file_path.parent}")
     payload = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
@@ -700,6 +707,12 @@ def _normalize_contracts(value: Any, where: str) -> dict[str, dict[str, Any]]:
         task = str(contract.get("task") or "").strip()
         if task not in TASKS:
             raise VideoPoolConfigError(f"{where}.contracts.{mode_key}.task 不合法：{task}")
+        expected_task = {"first_frame": "fl2va", "start_end_frame": "fl2va",
+                         "reference": "ref2va", "t2va": "t2va"}.get(mode_key)
+        if expected_task and task != expected_task:
+            raise VideoPoolConfigError(
+                f"{where}.contracts.{mode_key}.task 必须为 {expected_task}，当前为 {task}"
+            )
         duration = contract.get("duration")
         if not isinstance(duration, dict):
             raise VideoPoolConfigError(f"{where}.contracts.{mode_key}.duration 必须是映射")

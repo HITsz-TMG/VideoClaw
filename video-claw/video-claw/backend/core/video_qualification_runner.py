@@ -80,8 +80,10 @@ def build_qualification_test_runner(
             raise DispatchUnavailable("调度运行时未启用", error_code="dispatch_disabled")
         service = dispatch_runtime.service
 
-        job_id = f"qualify-{uuid.uuid4().hex}"
-        save_dir = os.path.join(str(Config.TEMP_DIR), "qualification_test", job_id)
+        request_key = f"qualify-{uuid.uuid4().hex}"
+        job_id = None
+        save_dir = os.path.join(str(Config.TEMP_DIR), "users", owner_key("system:qualification"),
+                                "qualification_test", request_key)
         os.makedirs(save_dir, exist_ok=True)
         save_path = os.path.join(save_dir, "result.mp4")
         image_path = None
@@ -95,11 +97,11 @@ def build_qualification_test_runner(
                 image_path = None
 
         job = {
-            "request_key": job_id,
+            "request_key": request_key,
             "item_id": "diagnostic",
             "source_kind": "qualification",
             "source_id": instance_id,
-            "execution_id": job_id,
+            "execution_id": request_key,
             "dispatch_mode": "auto",
             "profile_id": profile_id,
             "profile_revision": int(profile.get("revision") or 1),
@@ -109,6 +111,7 @@ def build_qualification_test_runner(
                 "members": [instance_id],
                 "enable_concurrency": False,
                 "max_concurrency_per_execution": 1,
+                "owner_login": "system:qualification",
                 "request": {
                     "prompt": "a small red dot slowly moving on white background",
                     "save_path": save_path,
@@ -121,13 +124,14 @@ def build_qualification_test_runner(
             },
         }
         try:
-            service.enqueue_batch(
+            accepted = service.enqueue_batch(
                 owner=owner_key("system:qualification"),
-                batch_id=job_id,
+                batch_id=request_key,
                 jobs=[job],
                 queue_timeout_seconds=3600,
                 max_queued_jobs=1000,
             )
+            job_id = str(accepted.jobs[0]["job_id"])
             deadline = time.monotonic() + max(0.001, float(timeout_seconds))
             while time.monotonic() < deadline:
                 current = service.get_job(job_id)
@@ -170,11 +174,15 @@ def build_qualification_test_runner(
                 "mode": mode,
             }
         finally:
-            if image_path:
-                try:
-                    os.unlink(image_path)
-                except OSError:
-                    pass
+            current = service.get_job(job_id) if job_id else None
+            safe_to_clean = current is not None and current.get("state") in ("succeeded", "cancelled")
+            if safe_to_clean:
+                for path in (image_path, save_path):
+                    if path:
+                        try:
+                            os.unlink(path)
+                        except OSError:
+                            pass
 
     return run
 

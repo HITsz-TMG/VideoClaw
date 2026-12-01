@@ -454,8 +454,8 @@ class WorkflowEngine:
         self._session_dir = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), '..', 'code', 'data', 'sessions'
         )
-        # 进程启动标识：一次性生成，作为跨进程陈旧 running 的归属判据（D1）。
-        self._boot_id = uuid.uuid4().hex
+        # 进程启动标识：与派发/发布/cleanup 共用 config 的单一进程身份（D1）。
+        self._boot_id = str(getattr(settings, "BOOT_ID", "") or "")
         # 提交/缓存服务与每会话提交互斥（短事务；不同会话并行）
         self._persist = PersistenceService(loader=load_committed)
         self._session_locks: Dict[str, threading.RLock] = {}

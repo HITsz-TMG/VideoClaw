@@ -31,11 +31,10 @@ def _registries() -> tuple[Dict[str, Any], Dict[str, Any]]:
 
 
 def build_dispatch_runtime() -> Optional[DispatchRuntime]:
-    """创建并恢复调度运行时；调用方负责 start/stop，禁用时返回 None。"""
-    if not bool(getattr(settings, "VIDEO_DISPATCH_ENABLED", True)):
-        set_dispatch_runtime(None)
-        logger.info("Video dispatch disabled by VC_VIDEO_DISPATCH__ENABLED")
-        return None
+    """始终恢复安全收尾；禁用只阻止新受理与派发，不移除运行时。"""
+    enabled = bool(getattr(settings, "VIDEO_DISPATCH_ENABLED", True))
+    if not enabled:
+        logger.info("Video dispatch disabled; restoring reconciliation-only runtime")
 
     path = Path(str(getattr(settings, "VIDEO_PROFILES_FILE", "") or ""))
 
@@ -50,6 +49,11 @@ def build_dispatch_runtime() -> Optional[DispatchRuntime]:
         prepare_dispatch_job,
         publish_dispatch_result,
     )
+    from core.sandbox_video_dispatch import (
+        cleanup_sandbox_video,
+        cleanup_terminal_sandbox_jobs,
+        recover_sandbox_publication,
+    )
 
     service = DispatchService(
         pool_loader=loader,
@@ -60,15 +64,20 @@ def build_dispatch_runtime() -> Optional[DispatchRuntime]:
         probe_service=probe,
         job_input_preparer=prepare_dispatch_job,
         result_publisher=publish_dispatch_result,
+        publication_recoverer=recover_sandbox_publication,
+        job_cleanup=cleanup_sandbox_video,
     )
     try:
+        cleanup_terminal_sandbox_jobs()
         from db.repositories.sessions import SessionRepo
 
         deleting = service.reconcile_pending_deletions(
             lambda sid: SessionRepo().get(sid) is not None
         )
         runtime_state = service.restore_runtime_state()
-        recovered = service.recover_startup(interrupt_queued=True)
+        recovered = service.recover_startup(interrupt_queued=enabled)
+        if not enabled:
+            service.stop_undispatched(error_code="dispatch_disabled")
     except Exception:
         probe.close()
         raise

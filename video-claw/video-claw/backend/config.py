@@ -1260,12 +1260,20 @@ class Config:
 
     @classmethod
     def update_config(cls, values: Dict[str, Any]) -> Dict[str, Any]:
+        from core.video_send_gate import SEND_GATE
+        with SEND_GATE:
+            return cls._update_config_locked(values)
+
+    @classmethod
+    def _update_config_locked(cls, values: Dict[str, Any]) -> Dict[str, Any]:
         global _FILE_CONFIG_VALUES, _FILE_RAW_PROVIDER_KEYS
 
         coerced = _coerce_config(values)
         effective, env_info = _apply_env_overrides(coerced, baseline=_FILE_CONFIG_VALUES)
         # 硬校验不通过时抛出 ValueError，由 API 层转换为 400（不落盘、不改内存状态）
         _validate_effective_config(effective)
+        from core.video_send_gate import guard_configuration
+        guard_configuration(cls.CONFIG, effective)
         # 文件视图：被 env 覆盖的字段恢复文件原值，env 引入的条目不写回文件
         file_view = _strip_env_overridden(coerced, env_info, _FILE_CONFIG_VALUES)
         # 不回写文件未声明的内置供应商（保护配置文件里“已注释/删除”的结构）

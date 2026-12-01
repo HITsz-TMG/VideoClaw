@@ -14,6 +14,7 @@ Business paths are NOT enabled. Run inside the existing backend container agains
 from __future__ import annotations
 
 import os
+import threading
 import time
 import types
 import uuid
@@ -257,7 +258,7 @@ def test_migration_runner_records_per_file_markers():
             names = [row["name"] for row in cur.fetchall()]
     assert "001_init.sql" in names and "002_core_storage.sql" in names
     assert len(names) == len(set(names))
-    assert database.schema_version() == "3"
+    assert database.schema_version() == "7"
 
 
 # ── 13.6 operation log state machine ──────────────────────
@@ -370,6 +371,45 @@ def test_saved_copy_deletion_is_registered_under_saved_scope():
             register_saved_delete(cur, owner="bob", saved=saved)
     op = ObjectOperationRepo().get(result["operation_id"])
     assert (op["domain"], op["resource_id"], op["state"]) == ("saved", saved["item_id"], "delete_pending")
+
+
+def test_cleanup_concurrent_with_current_process_publication_does_not_claim_prepared(monkeypatch):
+    manifest = _manifest(f"s-{uuid.uuid4().hex[:8]}")
+    manifest.add(_write_work(manifest, "concurrent.png"), kind="image")
+    entered = threading.Event()
+    release = threading.Event()
+    errors = []
+    results = []
+    registered = []
+    original_register = ObjectOperationRepo.register_prepared
+
+    def paused_register(self, **kwargs):
+        operation_id = original_register(self, **kwargs)
+        registered.append(operation_id)
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError("test did not release publication")
+        return operation_id
+
+    def publish_current():
+        try:
+            results.append(publish(manifest))
+        except BaseException as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(ObjectOperationRepo, "register_prepared", paused_register)
+    thread = threading.Thread(target=publish_current, daemon=True)
+    thread.start()
+    assert entered.wait(5)
+    counts = ObjectCleanupWorker(boot_id=settings.BOOT_ID).run_once()
+    assert counts["scanned"] == 0
+    operations = ObjectOperationRepo().list_by_ids(registered)
+    assert len(operations) == 1 and operations[0]["state"] == "prepared"
+    assert operations[0]["boot_id"] == settings.BOOT_ID
+    release.set()
+    thread.join(5)
+    assert not thread.is_alive() and errors == []
+    assert results and results[0]["operation_ids"] == [str(operations[0]["operation_id"])]
 
 
 def test_cleanup_deletes_orphan_prepared_from_previous_boot_only():

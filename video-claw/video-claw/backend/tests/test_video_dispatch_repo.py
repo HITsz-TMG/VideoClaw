@@ -7,13 +7,18 @@ import uuid
 import pytest
 from psycopg import errors
 
+from config import settings
+from core.identity import owner_key
+from core.object_operations import ObjectCleanupWorker
 from db import database
+from db.repositories.operations import ObjectOperationRepo
 from db.repositories.video_dispatch import (
     DispatchConflict,
     QueueFull,
     SlotBusy,
     VideoDispatchRepo,
 )
+from storage import get_storage
 
 
 @pytest.fixture(autouse=True)
@@ -122,6 +127,147 @@ def test_duplicate_item_key_rolls_back_before_insert(owner: str):
     with pytest.raises(ValueError):
         repo.enqueue_batch(owner=owner, batch_id="batch-1", jobs=duplicate)
     assert repo.count_queued() == 0
+
+
+def test_delete_waits_for_enqueue_lock_and_then_rejects_new_job(owner: str, monkeypatch):
+    """确定性交错：入队先持锁，DELETE 必须等待，随后看到新 job 并拒绝删除。"""
+    repo = VideoDispatchRepo()
+    record_id = f"record-{uuid.uuid4().hex[:8]}"
+    job = _job("req-delete-race", "video")
+    job.update({
+        "source_kind": "sandbox", "source_id": record_id, "execution_id": record_id,
+    })
+    enqueue_entered = threading.Event()
+    enqueue_release = threading.Event()
+    delete_started = threading.Event()
+    delete_done = threading.Event()
+    errors = []
+    delete_result = []
+    original_load = VideoDispatchRepo._load_existing
+
+    def paused_load(self, cur, owner_arg, prepared):
+        enqueue_entered.set()
+        if not enqueue_release.wait(5):
+            raise TimeoutError("test did not release enqueue lock")
+        return original_load(self, cur, owner_arg, prepared)
+
+    def enqueue():
+        try:
+            repo.enqueue_batch(owner=owner, batch_id="batch-delete-race", jobs=[job])
+        except BaseException as exc:  # 线程异常必须回传，不能静默假绿
+            errors.append(exc)
+
+    def delete():
+        delete_started.set()
+        try:
+            delete_result.append(repo.delete_sandbox_history_record(
+                record_id=record_id, owner_login="alice", owner_key=owner,
+                before_delete=lambda _cur: (_ for _ in ()).throw(
+                    AssertionError("in-progress job must not reach record deletion")
+                ),
+            ))
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            delete_done.set()
+
+    monkeypatch.setattr(VideoDispatchRepo, "_load_existing", paused_load)
+    enqueue_thread = threading.Thread(target=enqueue, daemon=True)
+    delete_thread = threading.Thread(target=delete, daemon=True)
+    enqueue_thread.start()
+    assert enqueue_entered.wait(5)
+    delete_thread.start()
+    assert delete_started.wait(5)
+    assert not delete_done.wait(0.25), "DELETE 未等待入队 advisory lock"
+    enqueue_release.set()
+    enqueue_thread.join(5)
+    delete_thread.join(5)
+    assert not enqueue_thread.is_alive() and not delete_thread.is_alive()
+    assert errors == []
+    assert delete_result == ["in_progress"]
+    assert repo.get_job(repo.list_queued()[0]["job_id"])["source_id"] == record_id
+
+
+@pytest.mark.parametrize("sibling_state", ["prepared", "retained"])
+def test_abandon_publication_operations_is_attempt_scoped_for_shared_execution(sibling_state):
+    repo = VideoDispatchRepo()
+    source_id = f"shared-{uuid.uuid4().hex[:8]}"
+    jobs = []
+    for item in ("one", "two"):
+        job = _job("req-shared", item)
+        job.update({"source_kind": "sandbox", "source_id": source_id, "execution_id": source_id})
+        jobs.append(job)
+    accepted = repo.enqueue_batch(owner="owner-key", batch_id="batch-shared", jobs=jobs)
+    attempts = [
+        repo.reserve(job_id=row["job_id"], resource_key=f"gpu-{index}", instance_id=f"i-{index}", boot_id="boot")
+        for index, row in enumerate(accepted.jobs)
+    ]
+    operations_repo = ObjectOperationRepo()
+    operation_ids = [
+        operations_repo.register_prepared(
+            owner="alice", target_kind="minio", bucket=settings.STORAGE_BUCKET,
+            object_key=f"tests-attempt/{uuid.uuid4().hex}.bin", domain="sandbox",
+            resource_id=source_id, execution_id=source_id, attempt_id=attempt["attempt_id"],
+            boot_id="boot", reason="publish",
+        )
+        for attempt in attempts
+    ]
+    first, second = operation_ids
+    if sibling_state == "retained":
+        with database.transaction() as conn:
+            with conn.cursor() as cur:
+                assert operations_repo.mark_retained([second], cur=cur) == 1
+    assert [row["operation_id"] for row in operations_repo.list_publication_operations(
+        attempt_id=str(attempts[0]["attempt_id"]),
+    )] == [first]
+    operations_repo.abandon_publication_operations(attempt_id=str(attempts[0]["attempt_id"]))
+    assert operations_repo.get(first)["state"] == "delete_pending"
+    assert operations_repo.get(second)["state"] == sibling_state
+
+
+def test_cleanup_recovery_guard_is_attempt_scoped_for_shared_execution(tmp_path):
+    repo = VideoDispatchRepo()
+    source_id = f"guard-{uuid.uuid4().hex[:8]}"
+    jobs = []
+    for item in ("one", "two"):
+        job = _job("req-guard", item)
+        job.update({"source_kind": "sandbox", "source_id": source_id, "execution_id": source_id})
+        jobs.append(job)
+    accepted = repo.enqueue_batch(owner=owner_key("alice"), batch_id="batch-guard", jobs=jobs)
+    attempts = [
+        repo.reserve(job_id=row["job_id"], resource_key=f"gpu-{index}", instance_id=f"i-{index}", boot_id="boot-old")
+        for index, row in enumerate(accepted.jobs)
+    ]
+    operations_repo = ObjectOperationRepo()
+    operation_ids = []
+    object_keys = []
+    for attempt in attempts:
+        key = f"tests-guard/{uuid.uuid4().hex}.bin"
+        source = tmp_path / f"{len(object_keys)}.bin"
+        source.write_bytes(b"guard")
+        get_storage().upload(str(source), key, "application/octet-stream", bucket=settings.STORAGE_BUCKET)
+        object_keys.append(key)
+        operation_ids.append(operations_repo.register_prepared(
+            owner="alice", target_kind="minio", bucket=settings.STORAGE_BUCKET, object_key=key,
+            domain="sandbox", resource_id=source_id, execution_id=source_id,
+            attempt_id=attempt["attempt_id"], boot_id="boot-old", reason="publish",
+        ))
+    with database.transaction() as conn:
+        conn.execute(
+            "UPDATE video_dispatch_attempts SET postprocess_state='publish_pending', "
+            "completion_json='{\"publication_intent\": true}'::jsonb WHERE attempt_id = %s",
+            (str(attempts[0]["attempt_id"]),),
+        )
+    eligible = operations_repo.list_eligible("boot-new", limit=100)
+    assert {str(item["operation_id"]) for item in eligible} >= set(operation_ids), [
+        operations_repo.get(operation_id) for operation_id in operation_ids
+    ]
+    counts = ObjectCleanupWorker(boot_id="boot-new").run_once()
+    assert counts["deferred"] >= 1 and counts["deleted"] >= 1, counts
+    assert operations_repo.get(operation_ids[0])["state"] == "prepared"
+    assert operations_repo.get(operation_ids[1])["state"] == "done"
+    assert get_storage().stat(object_keys[0], bucket=settings.STORAGE_BUCKET) is not None
+    assert get_storage().stat(object_keys[1], bucket=settings.STORAGE_BUCKET) is None
 
 
 def test_reserve_is_exclusive_and_old_token_cannot_release(owner: str):
@@ -283,11 +429,19 @@ def test_release_quarantine_single_winner_and_attempt_mismatch(owner: str):
     repo.quarantine_slot(
         resource_key="gpu-release", reason="submit_unknown", only_with_attempt=True
     )
+    with pytest.raises(Exception) as missing_state:
+        repo.release_quarantine(
+            resource_key="gpu-release",
+            released_by="admin",
+            expected_attempt_id=attempt["attempt_id"],
+        )
+    assert getattr(missing_state.value, "code", "") == "expected_submission_state_required"
     with pytest.raises(Exception) as mismatch:
         repo.release_quarantine(
             resource_key="gpu-release",
             released_by="admin",
             expected_attempt_id="not-the-attempt",
+            expected_submission_state="prepared",
         )
     assert getattr(mismatch.value, "code", "") == "attempt_mismatch"
     assert repo.count_inflight() == 1

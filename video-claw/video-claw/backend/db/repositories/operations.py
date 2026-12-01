@@ -34,7 +34,7 @@ LOCAL_BUCKET = "_local"
 STAGING_REASON = "staging"
 CLAIM_LEASE_MS = 10 * 60 * 1000
 DELETE_DOMAINS = ("sessions", "tasks", "sandbox", "saved")
-_IDENTITY_FIELDS = ("owner", "target_kind", "domain", "resource_id", "stage", "execution_id", "file_id")
+_IDENTITY_FIELDS = ("owner", "target_kind", "domain", "resource_id", "stage", "execution_id", "attempt_id", "file_id")
 
 
 class ObjectTargetConflict(RuntimeError):
@@ -92,6 +92,7 @@ class ObjectOperationRepo:
         resource_id: str = "",
         stage: str = "",
         execution_id: str = "",
+        attempt_id: str = "",
         boot_id: str = "",
         file_id: str = "",
         public_path: str = "",
@@ -113,22 +114,22 @@ class ObjectOperationRepo:
         identity = {
             "owner": owner, "target_kind": target_kind, "domain": domain,
             "resource_id": resource_id, "stage": stage, "execution_id": execution_id,
-            "file_id": file_id,
+            "attempt_id": attempt_id, "file_id": file_id,
         }
 
         def run(cursor: Any) -> str:
             cursor.execute(
                 """
                 INSERT INTO object_operations
-                  (operation_id, owner, domain, resource_id, stage, execution_id, boot_id,
+                  (operation_id, owner, domain, resource_id, stage, execution_id, attempt_id, boot_id,
                    file_id, target_kind, bucket, object_key, public_path, local_paths_json,
                    state, reason, attempts, next_retry_at, created_at, updated_at)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'prepared',%s,0,%s,%s,%s)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'prepared',%s,0,%s,%s,%s)
                 ON CONFLICT (bucket, object_key) DO NOTHING
                 RETURNING operation_id
                 """,
                 (
-                    operation_id, owner, domain, resource_id, stage, execution_id, boot_id,
+                    operation_id, owner, domain, resource_id, stage, execution_id, str(attempt_id or ""), boot_id,
                     file_id, target_kind, bucket, object_key, public_path, jsonb_list(paths),
                     reason, int(not_before if not_before is not None else ts), ts, ts,
                 ),
@@ -197,10 +198,10 @@ class ObjectOperationRepo:
             cur.execute(
                 """
                 INSERT INTO object_operations
-                  (operation_id, owner, domain, resource_id, stage, execution_id, boot_id,
+                  (operation_id, owner, domain, resource_id, stage, execution_id, attempt_id, boot_id,
                    file_id, target_kind, bucket, object_key, public_path, local_paths_json,
                    state, reason, attempts, next_retry_at, created_at, updated_at)
-                VALUES (%s,%s,%s,%s,%s,'','',%s,%s,%s,%s,%s,%s,'delete_pending',%s,0,%s,%s,%s)
+                VALUES (%s,%s,%s,%s,%s,'','','',%s,%s,%s,%s,%s,%s,'delete_pending',%s,0,%s,%s,%s)
                 """,
                 (
                     operation_id, owner, domain, resource_id, stage, file_id, target_kind,
@@ -352,6 +353,98 @@ class ObjectOperationRepo:
             (bucket, object_key),
         ), c.fetchone())[1])
 
+    def list_by_ids(self, operation_ids: Iterable[str]) -> List[Dict[str, Any]]:
+        ids = list(dict.fromkeys(str(item) for item in operation_ids if str(item)))
+        if not ids:
+            return []
+        return _run(None, lambda c: (c.execute(
+            "SELECT * FROM object_operations WHERE operation_id = ANY(%s) ORDER BY operation_id",
+            (ids,),
+        ), c.fetchall())[1])
+
+    def list_publication_operations(self, *, attempt_id: str) -> List[Dict[str, Any]]:
+        """只返回当前 attempt 的发布操作；禁止按 execution 扩散到兄弟作业。"""
+        if not str(attempt_id or ""):
+            return []
+        return _run(None, lambda c: (c.execute(
+            "SELECT * FROM object_operations WHERE attempt_id = %s "
+            "AND reason IN ('publish', 'dispatch_abandoned', 'dispatch_discarded') ORDER BY operation_id",
+            (str(attempt_id),),
+        ), c.fetchall())[1])
+
+    def has_unbound_publication_operations(
+        self, *, domain: str, resource_id: str, execution_id: str, owner: str = "",
+    ) -> bool:
+        """仅用于识别 007 之前的 legacy 行；发现时 fail-closed，绝不按 execution 清理。"""
+        def run(cursor: Any) -> bool:
+            cursor.execute(
+                """SELECT EXISTS(
+                       SELECT 1 FROM object_operations
+                        WHERE attempt_id IS NULL AND (%s = '' OR owner = %s) AND domain = %s
+                          AND resource_id = %s AND execution_id = %s
+                          AND reason IN ('publish', 'dispatch_abandoned', 'dispatch_discarded')
+                   ) AS present""",
+                (str(owner or ""), str(owner or ""), str(domain), str(resource_id), str(execution_id)),
+            )
+            return bool((cursor.fetchone() or {}).get("present"))
+
+        return _run(None, run)
+
+    def abandon_publication_operations(
+        self, *, attempt_id: str, reason: str = "dispatch_abandoned",
+    ) -> List[Dict[str, Any]]:
+        """管理员放弃：只把当前 attempt 尚未提交的发布 prepared 转为 delete_pending。"""
+        ts = now_ms()
+
+        def run(cursor: Any) -> List[Dict[str, Any]]:
+            cursor.execute(
+                """SELECT * FROM object_operations
+                   WHERE attempt_id = %s AND reason = 'publish' AND state = 'prepared'
+                   ORDER BY operation_id FOR UPDATE""",
+                (str(attempt_id),),
+            )
+            rows = list(cursor.fetchall())
+            ids = [str(row["operation_id"]) for row in rows]
+            if ids:
+                cursor.execute(
+                    """UPDATE object_operations
+                       SET state = 'delete_pending', reason = %s, next_retry_at = %s, updated_at = %s
+                       WHERE operation_id = ANY(%s) AND state = 'prepared'""",
+                    (str(reason), ts, ts, ids),
+                )
+            return rows
+
+        return _run(None, run)
+
+    def abandon_publication_operations_by_ids(
+        self, operation_ids: Iterable[str], *, reason: str = "dispatch_abandoned",
+    ) -> List[Dict[str, Any]]:
+        """legacy receipt 只有 operation IDs 时，也严格按 ID 放弃，不按 execution 扩散。"""
+        ids = list(dict.fromkeys(str(item) for item in operation_ids if str(item)))
+        if not ids:
+            return []
+        ts = now_ms()
+
+        def run(cursor: Any) -> List[Dict[str, Any]]:
+            cursor.execute(
+                """SELECT * FROM object_operations
+                   WHERE operation_id = ANY(%s) AND reason = 'publish' AND state = 'prepared'
+                   ORDER BY operation_id FOR UPDATE""",
+                (ids,),
+            )
+            rows = list(cursor.fetchall())
+            found = [str(row["operation_id"]) for row in rows]
+            if found:
+                cursor.execute(
+                    """UPDATE object_operations
+                       SET state = 'delete_pending', reason = %s, next_retry_at = %s, updated_at = %s
+                       WHERE operation_id = ANY(%s) AND state = 'prepared'""",
+                    (str(reason), ts, ts, found),
+                )
+            return rows
+
+        return _run(None, run)
+
     def list_eligible(self, boot_id: str, now: Optional[int] = None, limit: int = 100) -> List[Dict[str, Any]]:
         """到期且具备资格的行（在 LIMIT 之前过滤，避免永久跳过项占据队首）。
 
@@ -374,6 +467,36 @@ class ObjectOperationRepo:
                 (ts, ts, boot_id, STAGING_REASON, int(limit)),
             )
             return list(cursor.fetchall())
+
+        return _run(None, run)
+
+    def has_recoverable_publication(
+        self, *, owner_key: str, source_kind: str, source_id: str, execution_id: str,
+        attempt_id: str = "",
+    ) -> bool:
+        """对应受管执行是否仍有持久发布意图，禁止 cleanup 提前删除 prepared。"""
+        if not owner_key or not source_kind or not source_id or not execution_id:
+            return False
+
+        def run(cursor: Any) -> bool:
+            cursor.execute(
+                """SELECT EXISTS(
+                       SELECT 1
+                         FROM video_dispatch_attempts a
+                         JOIN video_dispatch_jobs j ON j.job_id = a.job_id
+                        WHERE j.owner = %s
+                          AND j.source_kind = %s
+                          AND j.source_id = %s
+                          AND j.execution_id = %s
+                          AND (%s = '' OR a.attempt_id = %s)
+                          AND a.postprocess_state IN ('download_pending', 'publish_pending', 'needs_review', 'abandoning')
+                          AND a.completion_json->>'publication_intent' = 'true'
+                   ) AS protected""",
+                (str(owner_key), str(source_kind), str(source_id), str(execution_id),
+                 str(attempt_id or ""), str(attempt_id or "")),
+            )
+            row = cursor.fetchone()
+            return bool((row or {}).get("protected"))
 
         return _run(None, run)
 

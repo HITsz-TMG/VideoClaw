@@ -10,6 +10,10 @@ from typing import Any, Dict, List
 
 import pytest
 
+from config import Config, settings
+from core.identity import owner_key
+from core.video_dispatch_media import prepare_dispatch_job
+from core.video_dispatch_transport import build_custom_video_transport
 from core.agents.video_agent import VideoDirectorAgent
 from core.video_dispatch_runtime import DispatchRuntime, set_dispatch_runtime
 from core.video_managed_bridge import ManagedBridgeError, managed_video_sync
@@ -139,8 +143,7 @@ class FakeTransport:
 
 
 def _input(tmp_path, count: int, session_id: str) -> Dict[str, Any]:
-    image = tmp_path / "input.png"
-    image.write_bytes(b"png")
+    image = _owned_input("owner-auto")
     segments = []
     scenes = []
     for index in range(count):
@@ -374,6 +377,7 @@ def test_auto_unknown_submit_returns_failure_and_keeps_slot(tmp_path):
     assert repo.count_queued() == 0
 
 def test_managed_bridge_shares_slot_with_workflow(tmp_path, monkeypatch):
+    image = _owned_input("alice")
     data = _pool_data()
     data["video_profiles"] = [_profile(["i1"])]
     data["video_instances"] = [_instance("i1", "gpu-1")]
@@ -412,7 +416,7 @@ def test_managed_bridge_shares_slot_with_workflow(tmp_path, monkeypatch):
             session_id=name,
             execution_id=name,
             mode="first_frame",
-            image_path=str(tmp_path / "input.png"),
+            image_path=image,
         )
 
     first = threading.Thread(target=call, args=("first",), daemon=True)
@@ -576,3 +580,240 @@ def test_next_clip_version_does_not_overwrite_previous_output(tmp_path):
         handle.write(b"second")
     assert open(first, "rb").read() == b"first"
     assert open(second, "rb").read() == b"second"
+
+
+@pytest.mark.parametrize("value", [24.5, True, "abc"])
+def test_video_agent_optional_int_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="parameter_invalid"):
+        VideoDirectorAgent._optional_int(value)
+
+
+def test_video_agent_optional_int_accepts_integer_string():
+    assert VideoDirectorAgent._optional_int("24") == 24
+
+
+@pytest.mark.parametrize("digits", [4301, 5000])
+def test_video_agent_optional_int_rejects_overlong_string(digits):
+    with pytest.raises(ValueError, match="parameter_invalid"):
+        VideoDirectorAgent._optional_int("9" * digits)
+
+
+def _owned_input(owner: str) -> str:
+    path = os.path.join(settings.TEMP_DIR, "users", owner_key(owner), uuid.uuid4().hex, "input.png")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(b"image-fixture")
+    return path
+
+
+def test_managed_t2va_contract_reaches_real_bridge_and_fake_post(tmp_path, monkeypatch):
+    import httpx
+    import json
+    import yaml
+    from email.parser import BytesParser
+    from email.policy import default
+
+    data = _pool_data()
+    profile = _profile(["i1"])
+    profile.update({
+        "model_family": "fixture", "artifact_revision": "fixture-v1",
+        "prompt_contract_revision": "fixture-v1", "sampling_contract_revision": "fixture-v1",
+        "contracts": {"t2va": {"task": "t2va", "resolutions": ["720P"], "short_edge": 720,
+                               "ratios": ["16:9"], "duration": {"min": 1, "max": 10}, "fps": [24]}},
+    })
+    data["video_profiles"] = [profile]
+    data["video_instances"] = [_instance("i1", "gpu-1")]
+    pool_file = tmp_path / "pool-t2va.yaml"
+    pool_file.write_text(yaml.safe_dump(data), encoding="utf-8")
+    monkeypatch.setattr(Config, "VIDEO_PROFILES_FILE", str(pool_file))
+    monkeypatch.setattr(Config, "CONFIG", {
+        "api_providers": {"fixture": {"protocol": "vllm-omni", "base_url": "http://127.0.0.1:9876", "api_key": ""}},
+        "custom_models": [{"id": "model-i1", "provider": "fixture", "model": "fixture-video",
+                           "types": ["video"], "capabilities": {"tasks": ["t2va"], "fps": [24],
+                                                              "short_edge": 720, "ratios": ["16:9"],
+                                                              "resolutions": ["720P"]}}],
+    })
+    repo = VideoDispatchRepo()
+    _qualify(repo, data)
+    service = DispatchService(
+        pool_loader=lambda: (data, compute_revision(data)), repo=repo, boot_id="boot-auto",
+        job_input_preparer=prepare_dispatch_job, clock=time.time,
+        blocked_models_provider=lambda _data: set(),
+    )
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if request.method == "POST":
+            body = request.read()
+            message = BytesParser(policy=default).parsebytes(
+                f"Content-Type: {request.headers['content-type']}\r\nMIME-Version: 1.0\r\n\r\n".encode() + body
+            )
+            fields = {
+                part.get_param("name", header="content-disposition"):
+                    (part.get_payload(decode=True) or b"").decode(errors="replace")
+                for part in message.iter_parts()
+                if part.get_param("name", header="content-disposition") and not part.get_filename()
+            }
+            assert json.loads(fields["extra_params"])["task"] == "t2va"
+            assert fields["short_edge"] == "720"
+            assert fields["fps"] == "24"
+            assert "input_reference" not in fields and "input_references" not in fields
+            return httpx.Response(200, json={"id": "remote-t2va", "status": "queued"})
+        if request.url.path.endswith("/content"):
+            return httpx.Response(200, content=b"video-t2va", headers={"content-type": "video/mp4"})
+        return httpx.Response(200, json={"id": "remote-t2va", "status": "completed"})
+
+    monkeypatch.setattr("models.custom_video.make_http_client", lambda **kwargs: httpx.Client(
+        transport=httpx.MockTransport(handler), base_url=kwargs["base_url"],
+    ))
+    runtime = DispatchRuntime(service, build_custom_video_transport, interval=0.01)
+    set_dispatch_runtime(runtime)
+    runtime.start()
+    try:
+        output = tmp_path / "t2va.mp4"
+        result = managed_video_sync(
+            model="model-i1", prompt="text only", save_path=str(output), owner="alice",
+            session_id="src-t2va", source_id="src-t2va", execution_id="exec-t2va",
+            source_kind="pipeline", item_id="video", request_key="request-t2va", mode="t2va",
+            image_path=None, resolution=None, fps=None, short_edge=None, wait_timeout=5,
+        )
+        row = repo.get_job(result["job_id"])
+        assert row["state"] == "succeeded"
+        assert row["snapshot_json"]["mode"] == "t2va"
+        assert row["snapshot_json"]["request"]["resolution"] == "720P"
+        assert row["snapshot_json"]["request"]["fps"] == 24
+        assert output.read_bytes() == b"video-t2va"
+        assert sum(request.method == "POST" for request in requests) == 1
+    finally:
+        runtime.stop()
+
+
+@pytest.mark.parametrize("source_kind", ["sandbox", "pipeline", "model_test", "workflow"])
+def test_real_bridge_preparer_transport_keeps_source_and_identity(tmp_path, monkeypatch, source_kind):
+    """A1：只替换HTTP响应，真实身份、提交、物化、授权、传输及DB仍在链路中。"""
+    import httpx
+    import yaml
+
+    data = _pool_data()
+    profile = _profile(["i1"])
+    profile.update({
+        "model_family": "fixture", "artifact_revision": "fixture-v1",
+        "prompt_contract_revision": "fixture-v1", "sampling_contract_revision": "fixture-v1",
+    })
+    data["video_profiles"] = [profile]
+    data["video_instances"] = [_instance("i1", "gpu-1")]
+    pool_file = tmp_path / "pool.yaml"
+    pool_file.write_text(yaml.safe_dump(data), encoding="utf-8")
+    monkeypatch.setattr(Config, "VIDEO_PROFILES_FILE", str(pool_file))
+    monkeypatch.setattr(Config, "CONFIG", {
+        "api_providers": {"fixture": {"protocol": "vllm-omni", "base_url": "http://127.0.0.1:9876", "api_key": ""}},
+        "custom_models": [{
+            "id": "model-i1", "provider": "fixture", "model": "fixture-video",
+            "types": ["video"], "capabilities": {
+                "tasks": ["fl2va"], "fps": [24], "short_edge": 720,
+                "ratios": ["16:9"], "resolutions": ["720P"],
+            },
+        }],
+    })
+    repo = VideoDispatchRepo()
+    _qualify(repo, data)
+    service = DispatchService(
+        pool_loader=lambda: (data, compute_revision(data)), repo=repo, boot_id="boot-auto",
+        job_input_preparer=prepare_dispatch_job, clock=time.time,
+        blocked_models_provider=lambda _data: set(),
+    )
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if request.method == "POST":
+            from email.parser import BytesParser
+            from email.policy import default
+
+            body = request.read()
+            message = BytesParser(policy=default).parsebytes(
+                f"Content-Type: {request.headers['content-type']}\r\nMIME-Version: 1.0\r\n\r\n".encode() + body
+            )
+            fields = {
+                part.get_param("name", header="content-disposition"):
+                    (part.get_payload(decode=True) or b"").decode(errors="replace")
+                for part in message.iter_parts()
+                if part.get_param("name", header="content-disposition") and not part.get_filename()
+            }
+            assert b"image-fixture" in body
+            assert fields["short_edge"] == "720"
+            assert fields["aspect_ratio"] == "16:9"
+            assert fields["fps"] == "24"
+            return httpx.Response(200, json={"id": "remote-fixture", "status": "queued"})
+        if request.url.path.endswith("/content"):
+            return httpx.Response(200, content=b"video-fixture", headers={"content-type": "video/mp4"})
+        return httpx.Response(200, json={"id": "remote-fixture", "status": "completed"})
+
+    monkeypatch.setattr("models.custom_video.make_http_client", lambda **kwargs: httpx.Client(
+        transport=httpx.MockTransport(handler), base_url=kwargs["base_url"],
+    ))
+    runtime = DispatchRuntime(service, build_custom_video_transport, interval=0.01)
+    set_dispatch_runtime(runtime)
+    runtime.start()
+    try:
+        if source_kind == "workflow":
+            agent = VideoDirectorAgent()
+            agent.execution_root = str(tmp_path / "agent-execution")
+            payload = _input(tmp_path, 1, "manual-session")
+            payload["_session_owner"] = "alice"
+            payload["_session_meta"] = {"video_dispatch_mode": "manual"}
+            payload["video_dispatch_mode"] = "manual"
+            payload["video_first_frame_model"] = "model-i1"
+            image = _owned_input("alice")
+            scene = payload["_session_artifacts"]["reference_generation"]["scenes"][0]
+            scene.update({"selected": image, "versions": [image]})
+            first = asyncio.run(agent.process(payload))
+            clip = first["payload"]["clips"][0]
+            assert clip["status"] == "done", clip
+            assert open(clip["selected"], "rb").read() == b"video-fixture"
+            second = asyncio.run(agent.process(payload, {"regenerate_clips": ["seg-0"]}))
+            assert second["payload"]["clips"][0]["status"] == "done"
+            assert len(second["payload"]["clips"][0]["versions"]) == 2
+            mixed = _input(tmp_path, 2, "manual-session")
+            mixed.update({
+                "_session_owner": "alice", "_session_meta": {"video_dispatch_mode": "manual"},
+                "video_dispatch_mode": "manual", "video_first_frame_model": "model-i1",
+            })
+            for scene in mixed["_session_artifacts"]["reference_generation"]["scenes"]:
+                scene.update({"selected": image, "versions": [image]})
+            third = asyncio.run(agent.process(mixed))
+            assert all(clip["status"] == "done" for clip in third["payload"]["clips"])
+            assert sum(request.method == "POST" for request in requests) == 3
+            with database.get_pool().connection() as conn:
+                rows = conn.execute("SELECT * FROM video_dispatch_jobs WHERE source_id = %s", ("manual-session",)).fetchall()
+            assert len(rows) == 3
+            assert all(row["dispatch_mode"] == "manual" and row["source_kind"] == "workflow" for row in rows)
+            assert all(row["snapshot_json"]["request"]["resolution"] == "720P" for row in rows)
+            assert all(row["snapshot_json"]["request"]["fps"] == 24 for row in rows)
+            assert all(row["snapshot_json"]["request"]["short_edge"] == 720 for row in rows)
+            return
+        output = tmp_path / f"{source_kind}.mp4"
+        result = managed_video_sync(
+            model="model-i1", prompt="fixture", save_path=str(output), owner="alice",
+            session_id=f"src-{source_kind}", source_id=f"src-{source_kind}",
+            execution_id=f"exec-{source_kind}", source_kind=source_kind,
+            item_id="video", request_key=f"request-{source_kind}", mode="first_frame",
+            image_path=_owned_input("alice"), wait_timeout=5,
+        )
+        row = repo.get_job(result["job_id"])
+        assert row["state"] == "succeeded"
+        assert row["source_kind"] == source_kind
+        assert row["source_id"] == f"src-{source_kind}"
+        assert row["owner"] == owner_key("alice")
+        assert row["dispatch_mode"] == "manual"
+        assert row["snapshot_json"]["owner_login"] == "alice"
+        assert row["snapshot_json"]["canonical_media"]["image_path"].startswith(f"users/{owner_key('alice')}/")
+        assert row["snapshot_json"]["request"]["image_path"] == row["snapshot_json"]["canonical_media"]["image_path"]
+        assert row["snapshot_json"]["request"]["resolution"] == "720P"
+        assert row["snapshot_json"]["request"]["fps"] == 24
+        assert row["snapshot_json"]["request"]["short_edge"] == 720
+        assert output.read_bytes() == b"video-fixture"
+        assert sum(request.method == "POST" for request in requests) == 1
+    finally:
+        runtime.stop()

@@ -5,8 +5,9 @@
 #   - 11 种画幅：21:9, 16:9, 3:2, 4:3, 5:4, 1:1, 4:5, 3:4, 2:3, 9:16, 9:21
 #   - 请求时长 5–15 秒
 #
-# probe.labels 必须与 /metrics 实际标签完全一致。Pika-H3-Flex 实测为
-# role=monolithic、replica=tcp://127.0.0.1:5595；不要填对外端口 30050/30051/30052。
+# probe.labels.role 必须与 /metrics 实际标签一致；replica 可填精确值、通配符
+# （如 tcp://127.0.0.1:*）或 '*'。Pika-H3-Flex 的 replica 是内部地址，端口每次
+# 部署可能变化，因此本文件使用 '*'；若同一 role 下出现多个 replica，探针会按歧义拒绝。
 #
 # 资源池契约的 short_edge 已支持两种写法：
 #   - 单个整数（兼容旧配置）
@@ -132,7 +133,7 @@ video_instances:
     metrics_url: http://53.192.56.195:30050/metrics
     labels:
       role: monolithic
-      replica: 'tcp://127.0.0.1:5595'
+      replica: '*'
 - instance_id: pika-sglang-02
   model_id: pika-h3-flex-30051
   resource_key: pika-h3-flex-sgalng-dev-1127-02
@@ -145,7 +146,7 @@ video_instances:
     metrics_url: http://53.192.56.195:30051/metrics
     labels:
       role: monolithic
-      replica: 'tcp://127.0.0.1:5595'
+      replica: '*'
 - instance_id: pika-sglang-03
   model_id: pika-h3-flex-30052
   resource_key: pika-h3-flex-sgalng-dev-1127-03
@@ -158,4 +159,4 @@ video_instances:
     metrics_url: http://53.192.29.2:30052/metrics
     labels:
       role: monolithic
-      replica: 'tcp://127.0.0.1:5595'
+      replica: '*'

@@ -229,10 +229,16 @@ video_instances:
     metrics_url: ''
     labels:
       role: monolithic
-      replica: 'tcp://127.0.0.1:5595'
+      replica: '*'
 ```
 
-`probe.labels` 必须与 `/metrics` 输出的实际标签完全一致。Pika-H3-Flex 实测 `replica` 是内部地址 `tcp://127.0.0.1:5595`，不是对外端口 `30050/30051/30052`；填错时探针会返回 `metrics_unavailable`，资格检查失败。
+`probe.labels.role` 必须与 `/metrics` 实际标签一致；`replica` 支持三种写法：
+
+- 精确值，例如 `tcp://127.0.0.1:5595`；
+- 通配符，例如 `tcp://127.0.0.1:*`；
+- `'*'` 或留空，按 role 匹配。
+
+Pika-H3-Flex 的 `replica` 是内部地址，端口每次部署可能变化，因此建议使用 `'*'`。如果同一 role 下匹配到多个 replica，探针会按歧义拒绝，不能把多个副本的计数混在一起。
 
 保存后重新加载资源池，点击「资格检查」并在确认框中选择“确认独占实例”。如果 `access_mode` 仍是 `shared`，即使使用同一个确认框也不会跳过 metrics 检查。
 

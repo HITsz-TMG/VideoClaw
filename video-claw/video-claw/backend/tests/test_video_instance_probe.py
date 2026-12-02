@@ -202,3 +202,38 @@ def test_observe_sglang_metrics_distinguishes_busy_idle_and_unreachable():
 
     malformed = observe_sglang_metrics(200, "<html>bad</html>", role="monolithic", replica="0")
     assert malformed.state == "unknown"
+
+
+def test_sglang_replica_supports_wildcard_and_empty_unique_match():
+    text = (
+        'sglang:diffusion_num_running_reqs'
+        '{role="monolithic",replica="tcp://127.0.0.1:5595"} 0\n'
+        'sglang:diffusion_num_queue_reqs'
+        '{role="monolithic",replica="tcp://127.0.0.1:5595"} 0\n'
+    )
+    for replica in ("tcp://127.0.0.1:*", "*", ""):
+        assert parse_sglang_diffusion_metrics(
+            text, role="monolithic", replica=replica
+        ) == {"running": 0.0, "queued": 0.0}
+    assert parse_sglang_diffusion_metrics(
+        text, role="monolithic", replica="tcp://127.0.0.1:5596"
+    ) is None
+
+
+def test_sglang_replica_wildcard_rejects_ambiguous_multi_replica():
+    text = (
+        'sglang:diffusion_num_running_reqs'
+        '{role="monolithic",replica="tcp://127.0.0.1:5595"} 0\n'
+        'sglang:diffusion_num_queue_reqs'
+        '{role="monolithic",replica="tcp://127.0.0.1:5595"} 0\n'
+        'sglang:diffusion_num_running_reqs'
+        '{role="monolithic",replica="tcp://127.0.0.1:5596"} 1\n'
+        'sglang:diffusion_num_queue_reqs'
+        '{role="monolithic",replica="tcp://127.0.0.1:5596"} 0\n'
+    )
+    assert parse_sglang_diffusion_metrics(
+        text, role="monolithic", replica="*"
+    ) is None
+    assert parse_sglang_diffusion_metrics(
+        text, role="monolithic", replica="tcp://127.0.0.1:5596"
+    ) == {"running": 1.0, "queued": 0.0}

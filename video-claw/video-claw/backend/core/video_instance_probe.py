@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.video_instance_admission import ObservationSample
@@ -295,18 +296,33 @@ def parse_vllm_load_metrics(text: str, labels: Optional[Dict[str, str]] = None) 
     return {"running": found[VLLM_RUNNING_METRIC], "waiting": found[VLLM_WAITING_METRIC]}
 
 
+def _sglang_replica_matches(configured: str, actual: str) -> bool:
+    """replica 支持精确值、* / ? 通配符；留空表示按 role 唯一匹配。"""
+    expected = str(configured or "").strip()
+    if not expected or expected == "*":
+        return True
+    if "*" in expected or "?" in expected:
+        return fnmatchcase(str(actual or ""), expected)
+    return str(actual or "") == expected
+
+
 def parse_sglang_diffusion_metrics(
     text: str,
     *,
     role: str,
     replica: str,
 ) -> Optional[Dict[str, float]]:
-    """解析 diffusion running/queue；缺序列、重复、NaN、负值或标签不符返回 None。"""
+    """解析 diffusion running/queue；缺序列、重复、NaN、负值或标签不符返回 None。
+
+    replica 可填精确值、通配符（如 tcp://127.0.0.1:*）或留空。通配/留空时，
+    每个指标必须只命中一个 replica；多个序列会按歧义拒绝，不能把多个副本
+    的计数混在一起或误判为空闲。
+    """
     if not isinstance(text, str) or not text.strip() or text.lstrip().startswith("<"):
         return None
     wanted = {SGLANG_RUNNING_METRIC, SGLANG_QUEUE_METRIC}
     found: Dict[str, float] = {}
-    seen: set[str] = set()
+    matched: Dict[str, int] = {}
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -318,11 +334,13 @@ def parse_sglang_diffusion_metrics(
         name, labels, value = parsed
         if name not in wanted:
             continue
-        if labels.get("role") != role or labels.get("replica") != replica:
+        if labels.get("role") != role:
             continue
-        if name in seen:
+        if not _sglang_replica_matches(replica, str(labels.get("replica") or "")):
+            continue
+        matched[name] = matched.get(name, 0) + 1
+        if matched[name] > 1:
             return None
-        seen.add(name)
         found[name] = value
 
     if set(found) != wanted:

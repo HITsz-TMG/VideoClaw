@@ -56,6 +56,46 @@ GET /api/video/profiles
 - `state=busy`：所有合格实例都有活动槽；
 - `state=not_ready`：没有资格有效实例，或池被排空。
 
+### 资源池配置切换被 `InFlightConfigConflict` 拒绝
+
+现象：
+
+- 后端日志出现 `InFlightConfigConflict: 受管实例仍有在途或未完成收尾，必须先排空`；
+- 前端读取资源池失败，`GET /api/video/profiles` 返回 409；
+- 甚至把 `video_profiles.yaml` 换回旧版本后仍然失败。
+
+这不是 YAML 语法或 `short_edge` 映射错误。`load_pool_config` 已经完成解析，失败发生在写入新快照前的 `guard_pool`：只要数据库里还有受保护的 attempt，并且新池中对应实例的 `model_id / resource_key / driver / access_mode` 与旧快照不同，或实例被移除，就会拒绝替换。
+
+典型场景：
+
+- 从旧 H3 配置切换到 Pika 实例，旧 attempt 的 `endpoint_snapshot.instance_config.model_id` 与新实例不一致；
+- 新池删除了某个实例，但旧 attempt 仍绑定该实例；
+- 新池新增了 `pika-sglang-03`，但当前恢复的是只有 01/02 的旧池，03 上的 attempt 找不到实例。
+
+处理顺序：
+
+1. 先查 `GET /api/video/resources/diagnostics`，并确认 `active_slots` / `quarantined` 中的 attempt。
+2. 需要保留旧任务时：停止新派发并排空资源池，等待 `inflight=0` 后再切换配置。
+3. 旧任务可以放弃时：按本文 §3.8 强制释放所有运行任务，再恢复新的三实例池。
+4. 只释放单个隔离槽时，按 §2 的 `quarantine/release` 逐条执行；不要用批量 `release-safe` 处理 `unknown`，它只会释放 `prepared`。
+5. 配置成功加载后，再执行 `undrain` / `dispatch/resume`。
+
+排查受保护 attempt 的 SQL：
+
+```sql
+SELECT a.attempt_id,
+       a.instance_id,
+       a.postprocess_state,
+       a.endpoint_snapshot->'instance_config' AS old_instance_config,
+       s.active_attempt_id
+  FROM video_dispatch_attempts a
+  LEFT JOIN video_resource_slots s
+    ON s.active_attempt_id = a.attempt_id
+ WHERE s.active_attempt_id IS NOT NULL
+    OR a.postprocess_state IN
+       ('download_pending', 'publish_pending', 'needs_review', 'abandoning');
+```
+
 ## 2. 常用管理接口
 
 除 `cancel` 外，所有写接口都需要管理员身份；`cancel` 允许作业 owner 或管理员调用。
@@ -154,6 +194,47 @@ curl -sS -X POST \
 ```
 
 取消接口允许作业 owner 或管理员调用。当前路由不消费 `reason` body；需要审计原因时，请在工单/操作记录中留存。取消是尽力请求远端，槽位只在确认远端终结或管理员核对后才释放。
+
+### 独占 / 共享实例与 metrics
+
+`video_instances[].access_mode` 支持：
+
+- `exclusive`：调度器认为该实例只由本系统使用，依据本地独占账本放行；
+- `shared`：实例可能被外部使用，必须有可用的 idle 观测，不能只凭本地空槽派发。
+
+两种模式都可以加入同一个资源池，不需要单独的“共享池”类型；改 `video_instances[].access_mode` 即可。
+
+资格检查的差异：
+
+- `shared` 必须通过 SGLang metrics 的 idle/queue 观测，没有 metrics 时返回 `readonly_check_failed`（缺 `metrics` / `sync_coverage`），禁止共享派发。
+- `exclusive` 在真正的独占实例上允许管理员显式声明 `exclusive_declaration=true` 后，没有可用 metrics 也完成只读资格检查；资格证据的 `unverified` 会记录 `metrics`。这不是把 unknown 当成 idle，而是接受独占账本 + 管理员声明。
+- 前端「资格检查」按钮只对 `access_mode=exclusive` 弹出“是否独占实例”的确认；确认后才会发送 `exclusive_declaration=true`。`shared` 不弹该确认，仍按 metrics 检查，因此不要用共享实例去点“确认独占”。
+- 如果远程 Pika/SGLang 没有 metrics，请把实例声明为 `exclusive`，且只用于确认由本系统独占的 GPU；不要为了通过检查，把仍被其他系统使用的实例声明为 exclusive。
+
+SGLang Cookbook 主要提供 `POST /v1/videos`、`GET /v1/videos/{id}`、`GET /v1/videos/{id}/content` 等视频接口，并不保证存在 metrics 或完整 jobs 列表。没有 metrics 时，shared 模式不能安全判定外部 idle；exclusive 模式是当前支持的无 metrics 路径。
+
+无 metrics 的独占实例配置示例：
+
+```yaml
+video_instances:
+- instance_id: pika-sglang-01
+  model_id: pika-h3-flex-30050
+  resource_key: pika-h3-flex-sgalng-dev-1127-01
+  access_mode: exclusive
+  enabled: true
+  driver: sglang_async
+  probe:
+    kind: sglang_diffusion
+    jobs_url: http://53.192.56.195:30050/v1/videos
+    metrics_url: ''
+    labels:
+      role: monolithic
+      replica: 'tcp://127.0.0.1:5595'
+```
+
+`probe.labels` 必须与 `/metrics` 输出的实际标签完全一致。Pika-H3-Flex 实测 `replica` 是内部地址 `tcp://127.0.0.1:5595`，不是对外端口 `30050/30051/30052`；填错时探针会返回 `metrics_unavailable`，资格检查失败。
+
+保存后重新加载资源池，点击「资格检查」并在确认框中选择“确认独占实例”。如果 `access_mode` 仍是 `shared`，即使使用同一个确认框也不会跳过 metrics 检查。
 
 ## 3. 手工 SQL runbook
 
@@ -349,13 +430,91 @@ SELECT key, value
 
 不要对生产库执行整表 `TRUNCATE`、整桶删除或 `DELETE FROM video_dispatch_jobs`。这些操作会破坏槽位账本和审计链。需要清理时先导出相关 job/attempt/slot 行，再按业务对象删除。
 
+### 3.8 强制释放全部运行任务（仅迁移/废弃环境）
+
+> **高风险**：本节会把所有未终态 attempt 标为 `terminal`，把所有未成功/未取消 job 标为 `failed`，并清空所有活动槽和隔离标记。远端 Pika 任务可能仍在运行并继续占用 GPU；本操作不会取消远端任务。仅在迁移、测试或已确认旧任务可丢弃时使用，执行前先备份三张表。
+
+1. 先停止新派发：
+
+```bash
+curl -sS -X POST \
+  'http://127.0.0.1:8500/api/video/dispatch/stop' \
+  -H 'X-User-Login-Name: <管理员登录名>'
+```
+
+2. 备份数据库（示例）：
+
+```bash
+docker exec -it video-claw-postgres \
+  pg_dump -U videoclaw -d videoclaw \
+  -t video_dispatch_jobs \
+  -t video_dispatch_attempts \
+  -t video_resource_slots \
+  > /tmp/video-dispatch-before-force-release.sql
+```
+
+3. 在一个事务中强制收口所有受保护 attempt、未终态 job 和槽位：
+
+```sql
+BEGIN;
+
+LOCK TABLE video_resource_slots, video_dispatch_attempts, video_dispatch_jobs
+  IN EXCLUSIVE MODE;
+
+CREATE TEMP TABLE vc_force_release_attempts ON COMMIT DROP AS
+SELECT a.attempt_id, a.job_id
+  FROM video_dispatch_attempts a
+ WHERE a.submission_state NOT IN ('terminal', 'cancelled')
+    OR a.postprocess_state IN
+       ('download_pending', 'publish_pending', 'needs_review', 'abandoning');
+
+UPDATE video_dispatch_attempts a
+   SET submission_state = 'terminal',
+       finished_at = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint,
+       postprocess_state = 'discarded',
+       error_json = '{"reason":"admin_force_release_all"}'::jsonb
+ WHERE a.attempt_id IN (SELECT attempt_id FROM vc_force_release_attempts);
+
+UPDATE video_dispatch_jobs j
+   SET state = 'failed',
+       error_json = '{"error_code":"admin_force_release_all","reason":"管理员强制释放全部运行任务"}'::jsonb
+ WHERE j.job_id IN (SELECT job_id FROM vc_force_release_attempts)
+   AND j.state NOT IN ('succeeded', 'cancelled');
+
+UPDATE video_resource_slots
+   SET active_attempt_id = NULL,
+       token = NULL,
+       boot_id = NULL,
+       heartbeat_at = NULL,
+       quarantine_reason = NULL
+ WHERE active_attempt_id IS NOT NULL
+    OR quarantine_reason IS NOT NULL;
+
+COMMIT;
+```
+
+4. 重启后端，清除进程内的派发状态，再恢复开关：
+
+```bash
+docker compose restart backend
+
+curl -sS -X POST \
+  'http://127.0.0.1:8500/api/video/dispatch/resume' \
+  -H 'X-User-Login-Name: <管理员登录名>'
+```
+
+如果之前排空过池或实例，还需要调用 `undrain`。随后重新加载 `video_profiles.yaml`，确认 `GET /api/video/resources/diagnostics` 的 `inflight=0`，且 `GET /api/video/profiles` 返回 200。
+
+不要用 `DELETE FROM video_dispatch_jobs` 或删除 attempt 行代替本节；保留 job/attempt 行和错误原因，便于审计与后续排查。
+
 ## 4. 推荐处理顺序
 
 1. `GET /api/video/resources/diagnostics`；
 2. 对 `remote_job_id=null` 的失败隔离槽确认 Pika 无任务；
 3. `prepared` 使用批量 `release-safe`；`unknown` 使用单槽 `release` 逐条确认；
-4. 再查 `GET /api/video/profiles`，确认 `state=ready`；
-5. 如果仍有 `busy`，不要删除池，先看 `active_slots` 是否还被真实作业占用。
+4. 如果 `/api/video/profiles` 仍因池配置切换返回 409，按 §1 的受保护 attempt 查询确认冲突；旧任务可放弃时按 §3.8 强制释放；
+5. 再查 `GET /api/video/profiles`，确认 `state=ready`；
+6. 如果仍有 `busy`，不要删除池，先看 `active_slots` 是否还被真实作业占用。
 
 ## 5. 安全边界
 

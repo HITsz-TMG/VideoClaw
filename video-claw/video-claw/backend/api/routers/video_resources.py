@@ -633,12 +633,35 @@ async def qualify_video_instance(
                                                     "reason": str(exc)[:300]}) from exc
     detail = observation.detail if isinstance(observation.detail, dict) else {}
     protocol = str(meta.get("protocol") or "")
-    checks = {"config": True, "probe": observation.state in ("idle", "busy")}
+    probe_config = instance.get("probe") if isinstance(instance.get("probe"), dict) else {}
+    metrics_url = str(probe_config.get("metrics_url") or "").strip()
+    metrics_unavailable = (
+        not metrics_url
+        or str(detail.get("reason") or "") in {
+            "placeholder_or_missing_url",
+            "metrics_unavailable",
+            "http_404",
+            "http_405",
+            "http_501",
+        }
+    )
+    # 独占实例不依赖共享 idle 证据：管理员显式声明独占后，允许在没有可用 metrics
+    # 端点的情况下只做配置检查。shared 仍必须有 metrics，不能靠声明绕过。
+    exclusive_without_metrics = (
+        protocol == "sglang"
+        and str(instance.get("access_mode") or "") == "exclusive"
+        and bool(req.exclusive_declaration)
+        and metrics_unavailable
+    )
+    checks = {
+        "config": True,
+        "probe": observation.state in ("idle", "busy") or exclusive_without_metrics,
+    }
     if protocol == "vllm-omni":
         checks["jobs"] = bool(detail.get("jobs_complete"))
         checks["metrics"] = bool(detail.get("sync_coverage"))
     else:
-        checks["metrics"] = observation.coverage == "complete"
+        checks["metrics"] = observation.coverage == "complete" or exclusive_without_metrics
     required = [name for name, passed in checks.items() if not passed]
     if instance.get("access_mode") == "shared" and not checks.get("metrics"):
         required.append("sync_coverage")
@@ -700,7 +723,7 @@ async def qualify_video_instance(
             confirmed=True,
             checked_at=time.time(),
             coverage=observation.coverage,
-            unverified=["download"],
+            unverified=["download"] + (["metrics"] if exclusive_without_metrics else []),
             exclusive_declaration=bool(req.exclusive_declaration),
         )
     except ValueError as exc:

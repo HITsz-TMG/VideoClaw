@@ -853,3 +853,44 @@ def test_profiles_aggregate_real_probe_observation(client, monkeypatch, tmp_path
     assert observation["state"] == "busy"
     assert observation["coverage"] == "complete"
     assert observation["stale"] is False
+
+
+def test_exclusive_sglang_can_qualify_without_metrics_but_shared_cannot(
+    client, monkeypatch, tmp_path
+):
+    path = _install(monkeypatch, tmp_path)
+    values = load_pool_config(path).data
+    values["video_instances"][0]["probe"]["metrics_url"] = (
+        "http://video-01.internal:30010/metrics"
+    )
+    write_pool_config(path, values)
+    _qualification_probe(
+        monkeypatch, state="unreachable", coverage="none", detail={"reason": "http_404"}
+    )
+    admin = {"X-User-Login-Name": "admin"}
+    try:
+        exclusive = client.post(
+            "/api/video/instances/sglang-01/qualify",
+            json={"exclusive_declaration": True},
+            headers=admin,
+        )
+        assert exclusive.status_code == 200, exclusive.text
+        assert exclusive.json()["evidence"]["checks"] == {
+            "config": True,
+            "probe": True,
+            "metrics": True,
+        }
+        assert "metrics" in exclusive.json()["evidence"]["unverified"]
+
+        values["video_instances"][0]["access_mode"] = "shared"
+        write_pool_config(path, values)
+        shared = client.post(
+            "/api/video/instances/sglang-01/qualify",
+            json={"exclusive_declaration": True},
+            headers=admin,
+        )
+        assert shared.status_code == 409
+        assert shared.json()["detail"]["error_code"] == "readonly_check_failed"
+        assert "metrics" in shared.json()["detail"]["missing"]
+    finally:
+        _clear_resource_state()

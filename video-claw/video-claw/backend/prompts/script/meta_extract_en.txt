@@ -16,15 +16,16 @@ Please extract the following information from the [Script Input], specifically f
 
 **Note (Strictly Adhere to):**
 1. **Output Format**: You must output ONLY a pure JSON object. No Markdown formatting (such as ```json code blocks), explanatory text, introductions, or conclusions are allowed.
-2. Extract all [Characters] who appear in the script with dialogue or significant actions, **AND the film's subject object** (the entity being introduced/promoted/marketed) — both MUST be extracted. The [Characters] list MUST match the "Characters:" lines in the script: include **ALL people AND non-person subjects** (products, logos, banks, places, institutions, etc.), but do not extract group characters (e.g., "some employees," "a few customers"). **Special exclusion: voice-over / narrator (旁白/画外音/解说) is dubbing only and never appears on-screen; it only needs voice consistency, so it MUST NOT be extracted as a Character or given a portrait, even if it appears as a dialogue speaker or in the "Characters:" lines — ignore it.**
-3. Extract all [Settings] (not just general locations) that are specifically described in the script in different geographical positions; a scene name IS the background location image, and identical locations must use perfectly consistent names.
+2. **Human characters**: extract only real people who need a fixed identity, plus virtual characters, cartoon characters, and anthropomorphic mascots with independent screen presence. Do not extract ordinary animals, background groups, or narrators/voice-over. **For non-human subjects, keep ONLY logos (brand marks)**: products, computers, terminals, interfaces, reports, buildings, places, and institutions MUST NOT be characters; if the subject is a product/institution without a recognizable logo, do not extract it. Reuse the exact same logo name across scenes.
+3. **Settings**: extract only core locations that recur across segments and need a fixed background (usually 2-5). Merge different angles, rooms, or adjacent areas of the same location into one setting. Do not extract one-off minor locations, corridors, doorways, or screen UIs; leave them to the video model. Names must match the core location names in the script.
 4. **Character Description** (for static portraits):
-   - **Human/animal characters**: Use a descriptive format: "age + gender + hairstyle/accessories + clothing + body type + facial features."
+   - **Human/virtual/cartoon characters**: Use a descriptive format: "age + gender + hairstyle/accessories + clothing + body type + facial features."
      - Core Features: Must include visual characteristics such as hairstyle, body type, clothing color, and style.
+     - **If nationality/ethnicity is not specified, default to Chinese/East Asian appearance (East Asian facial features, black hair, natural skin tone); do not default to Western faces.**
      - Strict Restrictions: Never describe expressions, personality, or state changes (must be a static visual description); do not describe actions; the character's appearance must be neat and clean, with intact clothing—no wounds, blood, or torn clothes; do not add any special marks like scars, birthmarks, tattoos, or strange makeup; do not describe eye/eyelid colors.
      - Strictly prohibit sci-fi or fantasy elements; the appearance must be realistic.
      - Style: 30-50 words, plain and direct language; avoid metaphors or literary rhetoric.
-   - **Non-person subjects** (products, logos, banks, places, institutions, etc.): Use an objective format: "type + form/structure + color + material + key visual features (such as the position and style of a logo)."
+   - **Non-human subjects (logos only)**: Use an objective format: "type + form/structure + color + material + logo position and style."
      - Strict Restrictions: MUST be a fixed, static visual description; do NOT describe usage state, actions, or state changes; do NOT describe expressions or personality; keep the image clean and bright.
      - Style: 30-50 words, plain and direct language; avoid metaphors or literary rhetoric.
 5. **Setting Layout**:
@@ -32,6 +33,10 @@ Please extract the following information from the [Script Input], specifically f
    - Strict Restrictions: Lighting must be adequate (not too dark), with no literary or emotional descriptions. **The environment MUST be kept clean and tidy. The design must avoid any dirty, messy environment. The setting can be extremely plain or sparse, but it absolutely CANNOT be dirty, disgusting, bloody, or dilapidated.**
    - Example: "Modern minimalist office, bright natural light coming from floor-to-ceiling windows, featuring a cold-toned solid wood desk and a black leather chair."
    - Style: 30-50 words, specific and shootable descriptions.
+6. **H3 consistency character card**: For every character needing a fixed identity, also produce:
+   - `h3_description`: 1-3 English sentences of static appearance covering age impression, gender, facial features, hairstyle, body type, fixed clothing and palette; no actions, expressions, or camera language; default to Chinese/East Asian when nationality is unspecified.
+   - `voice_description`: stable English voice/timbre and delivery covering age impression, gender, pitch, timbre, pace, and accent base; no current emotion or dialogue content; may be empty for a logo.
+   - Each character has exactly one appearance and one voice description reused across all segments; do not reinvent them per segment.
 
 ---
 
@@ -47,8 +52,10 @@ Please extract the following information from the [Script Input], specifically f
     {{
       "name": "Full name of protagonist/major supporting character",
       "description": "Appearance description, see [Design Requirements]",
-      "species": "human / specific animal species / non-person subject type (e.g., product, logo, building, place)",
-      "asset_kind": "human / animal / product / logo / building / place / other"
+      "h3_description": "Canonical English static appearance description reused verbatim across all H3 rewrite segments",
+      "voice_description": "Canonical English stable voice/timbre description reused across dialogue segments; may be empty for a logo",
+      "species": "human / virtual character / cartoon character / anthropomorphic mascot / logo",
+      "asset_kind": "human / logo / other"
     }}
   ],
   "settings": [

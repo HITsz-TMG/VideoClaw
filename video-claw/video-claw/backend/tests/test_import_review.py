@@ -416,3 +416,20 @@ def test_planning_hint_filters_issues_by_episode_range():
     })
     assert "本集问题" in hint
     assert "别集问题" not in hint, "多集时不得把别集问题注入本集提示词"
+
+
+def test_merge_characters_preserves_h3_sheet_fields_from_inferred_cast():
+    from core.script_import import merge_characters
+
+    merged = merge_characters(
+        [],
+        [{
+            "name": "小陈",
+            "description": "三十岁客户经理",
+            "h3_description": "A 30-year-old Chinese bank manager.",
+            "voice_description": "A calm mid-pitched Chinese male voice.",
+            "asset_kind": "human",
+        }],
+    )
+    assert merged[0]["h3_description"].startswith("A 30-year-old Chinese")
+    assert merged[0]["voice_description"].startswith("A calm mid-pitched")

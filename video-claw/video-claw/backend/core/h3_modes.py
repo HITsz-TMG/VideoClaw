@@ -171,6 +171,8 @@ def authority_facts(segment: Optional[Dict[str, Any]],
             "id": entry.get("id"),
             "name": entry.get("name") or name,
             "description": entry.get("description"),
+            "h3_description": entry.get("h3_description"),
+            "voice_description": entry.get("voice_description"),
             "species": entry.get("species"),
         })
     location = str(segment.get("location") or "").strip()

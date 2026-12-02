@@ -218,11 +218,19 @@ def sanitize_script_patch(
             if existing is None:
                 item.pop(id_key, None)
                 item.pop("id", None)
+            description_changed = (
+                "description" in incoming
+                and (existing is None or incoming.get("description") != existing.get("description"))
+            )
             for key, value in incoming.items():
                 if key in writable:
                     item[key] = copy.deepcopy(value)
                 else:
                     ignored.append(f"{container}[{index}].{key}")
+            if description_changed:
+                # 描述改变后旧 H3 角色卡失效；下次角色阶段/改写会重新生成或回退
+                item.pop("h3_description", None)
+                item.pop("voice_description", None)
             _stamp_description_owner(existing, item)
             items.append(item)
         cleaned[container] = ensure_item_ids(current_items, items, id_key, prefix)
@@ -439,6 +447,7 @@ _INTERNAL_CAST_FIELDS = {
     "characters": {
         "character_id", "id", "name", "description", "species", "description_source",
         "description_owner", "asset_kind", "selected", "versions", "status",
+        "h3_description", "voice_description",
     },
     "settings": {
         "setting_id", "id", "name", "description", "mood", "description_source",
@@ -446,7 +455,7 @@ _INTERNAL_CAST_FIELDS = {
     },
 }
 _MODEL_CAST_FIELDS = {
-    "characters": {"name", "description", "species", "asset_kind"},
+    "characters": {"name", "description", "h3_description", "voice_description", "species", "asset_kind"},
     "settings": {"name", "description", "mood", "asset_kind", "aliases"},
 }
 

@@ -119,3 +119,20 @@ def test_first_frame_call_sites_use_helper():
     source = Path(mod.__file__).read_text(encoding="utf-8-sig")
     assert 'original_text=script_json.get(' not in source
     assert source.count("original_text=self._script_original_text(script_json)") == 2
+
+
+def test_authoritative_context_reuses_canonical_h3_appearance_and_voice():
+    artifact = {
+        "characters": [{
+            "id": "c1",
+            "name": "小陈",
+            "description": "旧中文描述",
+            "h3_description": "A 30-year-old Chinese bank manager with short black hair.",
+            "voice_description": "A calm mid-pitched Chinese male voice at a measured pace.",
+        }],
+        "settings": [],
+    }
+    text = PromptRewriteAgent._authoritative_context({"characters": ["小陈"], "location": ""}, artifact)
+    assert "A 30-year-old Chinese bank manager" in text
+    assert "A calm mid-pitched Chinese male voice" in text
+    assert "旧中文描述" not in text

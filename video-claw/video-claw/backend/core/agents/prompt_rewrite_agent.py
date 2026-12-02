@@ -621,7 +621,17 @@ class PromptRewriteAgent(AgentInterface):
                 None,
             )
             desc = str(entry.get("description") or "").strip() if entry else ""
-            lines.append(f"- {name}：{desc}" if desc else f"- {name}")
+            h3_desc = str((entry or {}).get("h3_description") or desc).strip()
+            voice = str((entry or {}).get("voice_description") or "").strip()
+            if h3_desc:
+                line = f"- {name}：{h3_desc}"
+                if voice:
+                    line += f"；声音：{voice}"
+                else:
+                    line += "；声音：全片保持同一自然音色，不随片段变化"
+                lines.append(line)
+            else:
+                lines.append(f"- {name}")
         location = str(segment.get("location") or "").strip()
         if location:
             scene_desc = PromptRewriteAgent._setting_description(location, settings)

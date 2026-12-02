@@ -804,6 +804,10 @@ def merge_characters(
             "description_source": "uploaded",
             "description_owner": "user",
         }
+        for key in ("h3_description", "voice_description"):
+            value = item.get(key) or extra.get(key)
+            if value:
+                record[key] = value
         kind = item.get("asset_kind") or extra.get("asset_kind") or ""
         if kind:
             record["asset_kind"] = kind
@@ -820,6 +824,10 @@ def merge_characters(
             "description_source": "inferred",
             "description_owner": "model",
         }
+        for key in ("h3_description", "voice_description"):
+            value = item.get(key)
+            if value:
+                record[key] = value
         if item.get("asset_kind"):
             record["asset_kind"] = item["asset_kind"]
         merged.append(record)

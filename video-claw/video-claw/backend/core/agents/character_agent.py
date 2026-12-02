@@ -175,13 +175,14 @@ class CharacterDesignerAgent(AgentInterface):
     def _build_asset_info(self, sid: str, asset_type: str,
                           asset_id: str, name: str, desc: str,
                           selected_path: str = "", species: str = "",
-                          asset_kind: str = "", description_owner: str = "model") -> dict:
+                          asset_kind: str = "", description_owner: str = "model",
+                          h3_description: str = "", voice_description: str = "") -> dict:
         """构建单个素材的信息（含所有历史版本）"""
         versions = self._list_versions(sid, asset_type, asset_id)
         if not selected_path and versions:
             selected_path = versions[-1]
         status = asset_status(versions, selected_path, stage_completed=True)
-        return {
+        item = {
             "id": asset_id,
             "name": name,
             "description": desc,
@@ -194,6 +195,11 @@ class CharacterDesignerAgent(AgentInterface):
             "asset_kind": asset_kind_for(asset_kind or species, container=asset_type),
             **({"species": species} if str(species or "").strip() else {}),
         }
+        if str(h3_description or "").strip():
+            item["h3_description"] = str(h3_description).strip()
+        if str(voice_description or "").strip():
+            item["voice_description"] = str(voice_description).strip()
+        return item
 
     @staticmethod
     def _collect_rewrite_results(artifact: dict) -> dict:
@@ -259,6 +265,10 @@ class CharacterDesignerAgent(AgentInterface):
                 "versions": existing,
                 "status": asset_status(existing),
                 "asset_kind": item_asset_kind(info, "characters"),
+                **({"h3_description": str(info.get("h3_description") or "").strip()}
+                   if str(info.get("h3_description") or "").strip() else {}),
+                **({"voice_description": str(info.get("voice_description") or "").strip()}
+                   if str(info.get("voice_description") or "").strip() else {}),
             })
         for asset_id, info in sets_desc.items():
             existing = self._list_versions(sid, 'settings', asset_id)
@@ -276,6 +286,100 @@ class CharacterDesignerAgent(AgentInterface):
                 "asset_kind": item_asset_kind(info, "settings"),
             })
         return preview
+
+    @staticmethod
+    def _extract_json_object(raw: str) -> Optional[dict]:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        try:
+            value = json.loads(text)
+            return value if isinstance(value, dict) else None
+        except (TypeError, ValueError):
+            pass
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if not match:
+            return None
+        try:
+            value = json.loads(match.group())
+            return value if isinstance(value, dict) else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _merge_existing_character_sheets(existing_artifact: dict, chars_desc: dict) -> None:
+        """把已保存的 H3 角色卡补回本轮描述，避免重跑丢失。"""
+        existing = {}
+        for item in (existing_artifact or {}).get("characters") or []:
+            if isinstance(item, dict) and str(item.get("name") or "").strip():
+                existing[str(item["name"]).strip()] = item
+        for info in (chars_desc or {}).values():
+            if not isinstance(info, dict):
+                continue
+            old = existing.get(str(info.get("name") or "").strip())
+            if not old:
+                continue
+            if (
+                str(info.get("description") or "").strip()
+                and str(old.get("description") or "").strip()
+                and str(info.get("description") or "").strip()
+                != str(old.get("description") or "").strip()
+            ):
+                continue
+            for key in ("h3_description", "voice_description"):
+                if not str(info.get(key) or "").strip() and str(old.get(key) or "").strip():
+                    info[key] = str(old[key]).strip()
+
+    async def _generate_character_sheets(self, chars_desc: dict, llm_model: str) -> dict:
+        """生成全片复用的 H3 角色外观/音色卡；失败时返回空，不阻塞生图。"""
+        if not str(llm_model or "").strip() or not chars_desc:
+            return {}
+        payload = []
+        for asset_id, info in chars_desc.items():
+            if not isinstance(info, dict):
+                continue
+            payload.append({
+                "name": str(info.get("name") or "").strip(),
+                "description": str(info.get("description") or "").strip(),
+                "species": str(info.get("species") or "").strip(),
+                "asset_kind": str(info.get("asset_kind") or "").strip(),
+                "id": str(asset_id),
+            })
+        if not payload:
+            return {}
+        try:
+            from models.llm_client import LLM
+            template = load_prompt("character", "h3_sheet", "zh")
+            prompt = template.format(characters_json=json.dumps(payload, ensure_ascii=False))
+            raw = await asyncio.to_thread(
+                LLM().query, prompt, model=llm_model, safe_content=False,
+            )
+            parsed = self._extract_json_object(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception as exc:  # noqa: BLE001 - 角色卡是增强项，不阻塞主流程
+            logger.warning("角色 H3 一致性描述生成失败，回退原始描述: %s", exc)
+            return {}
+
+    @staticmethod
+    def _apply_character_sheets(chars_desc: dict, sheet_payload: dict) -> None:
+        rows = (sheet_payload or {}).get("characters") if isinstance(sheet_payload, dict) else None
+        if not isinstance(rows, list):
+            return
+        by_name = {
+            str(row.get("name") or "").strip(): row
+            for row in rows
+            if isinstance(row, dict) and str(row.get("name") or "").strip()
+        }
+        for info in (chars_desc or {}).values():
+            if not isinstance(info, dict):
+                continue
+            row = by_name.get(str(info.get("name") or "").strip())
+            if not row:
+                continue
+            for key in ("h3_description", "voice_description"):
+                value = str(row.get(key) or "").strip()
+                if value:
+                    info[key] = value
 
     def _generate_one(self, img_client, asset_id: str, name: str, desc: str,
                       asset_type: str, style: str, species: str, asset_kind: str,
@@ -602,6 +706,8 @@ class CharacterDesignerAgent(AgentInterface):
                     "species": c.get("species", ""),
                     "asset_kind": c.get("asset_kind", ""),
                     "description_owner": script_revision.resolve_description_owner(c),
+                    "h3_description": c.get("h3_description", ""),
+                    "voice_description": c.get("voice_description", ""),
                 }
 
         sets = {}
@@ -684,6 +790,8 @@ class CharacterDesignerAgent(AgentInterface):
                             "species": c.get("species", ""),
                             "asset_kind": c.get("asset_kind", ""),
                             "description_owner": script_revision.resolve_description_owner(c),
+                            "h3_description": c.get("h3_description", ""),
+                            "voice_description": c.get("voice_description", ""),
                         }
             elif isinstance(input_chars, dict):
                 chars_desc = input_chars
@@ -719,6 +827,9 @@ class CharacterDesignerAgent(AgentInterface):
                             if "name" in info:
                                 chars_desc[asset_id]["name"] = info["name"]
                             if "description" in info:
+                                if info["description"] != chars_desc[asset_id].get("description"):
+                                    chars_desc[asset_id].pop("h3_description", None)
+                                    chars_desc[asset_id].pop("voice_description", None)
                                 chars_desc[asset_id]["description"] = info["description"]
                                 chars_desc[asset_id]["description_owner"] = "user"
                             if "species" in info:
@@ -727,6 +838,9 @@ class CharacterDesignerAgent(AgentInterface):
                                 chars_desc[asset_id]["asset_kind"] = info["asset_kind"]
                         else:
                             # 简单字符串格式：直接更新 description
+                            if str(info) != chars_desc[asset_id].get("description"):
+                                chars_desc[asset_id].pop("h3_description", None)
+                                chars_desc[asset_id].pop("voice_description", None)
                             chars_desc[asset_id]["description"] = str(info)
                             chars_desc[asset_id]["description_owner"] = "user"
 
@@ -820,8 +934,13 @@ class CharacterDesignerAgent(AgentInterface):
                                     "asset_complete": asset_complete
                                 })
 
-                loop = asyncio.get_running_loop()
                 await asyncio.to_thread(regen_run)
+
+            if update_descriptions:
+                self._apply_character_sheets(
+                    chars_desc,
+                    await self._generate_character_sheets(chars_desc, llm_model),
+                )
 
             self._report_progress("角色设计", "完成", 100)
             return self._build_payload(
@@ -863,9 +982,16 @@ class CharacterDesignerAgent(AgentInterface):
             "settings": self._existing_evaluations(existing_cd, "settings"),
         }
 
+        # 已保存的 H3 角色卡先补回，避免重跑/单资产重生成时丢失全片一致性描述
+        self._merge_existing_character_sheets(existing_cd, chars_desc)
         # 发送素材预览（含所有素材和当前状态）——与 payload 同一选中口径
         preview = self._build_preview(sid, chars_desc, sets_desc, selected_map)
         self._report_progress("角色设计", "加载素材列表", 8, data={"assets_preview": preview})
+
+        # H3 角色卡与图片生成并发；失败只回退原始描述，不影响生图
+        sheet_task = asyncio.create_task(
+            self._generate_character_sheets(chars_desc, llm_model)
+        )
 
         def run():
             all_tasks = []
@@ -961,8 +1087,10 @@ class CharacterDesignerAgent(AgentInterface):
 
             self._report_progress("角色设计", "完成", 100)
 
-        loop = asyncio.get_running_loop()
-        await asyncio.to_thread(run)
+        try:
+            await asyncio.to_thread(run)
+        finally:
+            self._apply_character_sheets(chars_desc, await sheet_task)
 
         return self._build_payload(
             sid, chars_desc, sets_desc,
@@ -1017,6 +1145,8 @@ class CharacterDesignerAgent(AgentInterface):
                 sid, 'characters', asset_id, name, desc, sel,
                 species=str(info.get("species") or ""), asset_kind=str(info.get("asset_kind") or ""),
                 description_owner=script_revision.resolve_description_owner(info),
+                h3_description=str(info.get("h3_description") or ""),
+                voice_description=str(info.get("voice_description") or ""),
             )
             if rewrite_results.get("characters", {}).get(asset_id):
                 item["rewrite_result"] = rewrite_results["characters"][asset_id]

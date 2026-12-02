@@ -11,16 +11,17 @@ You are a script character/setting continuity analyst. Using only the changed ep
 
 Requirements:
 1. Output only a pure JSON object. No Markdown or explanation.
-2. characters/settings must be arrays. Each item must contain name and may contain description, species, asset_kind (characters), or description, mood, asset_kind, aliases (settings).
+2. characters/settings must be arrays. Each character must contain name and may contain description, h3_description, voice_description, species, asset_kind; settings contain description, mood, asset_kind, aliases.
 3. Do not output character_id, setting_id, id, selected, versions, status, description_owner, description_source, or other runtime fields.
 4. Keep characters/settings that still exist in the script and add new ones. Do not remove an existing item merely because the changed episodes do not mention it.
-5. Character descriptions must be objective static visual features. Setting descriptions must cover space, lighting, and core furnishings.
-6. Narrator/voice-over is not a character.
+5. Characters: keep only real people, virtual characters, cartoon characters, and anthropomorphic mascots; for non-human subjects keep ONLY logos. Do not include products, computers, terminals, interfaces, buildings, places, institutions, ordinary animals, background groups, or voice-over. Settings: keep only core recurring locations (usually 2-5), merging different angles/rooms of the same place.
+6. Character descriptions must be objective static visual features; default to Chinese/East Asian appearance when nationality is unspecified. Setting descriptions must cover space, lighting, and core furnishings.
+7. Narrator/voice-over is not a character.
 
 Output format:
 {{
   "characters": [
-    {{"name": "Character name", "description": "Objective description", "species": "human", "asset_kind": "human"}}
+    {{"name": "Character name", "description": "Objective description", "h3_description": "canonical English appearance", "voice_description": "canonical English voice/timbre", "species": "human", "asset_kind": "human"}}
   ],
   "settings": [
     {{"name": "Setting name", "description": "Objective description", "mood": "Atmosphere", "asset_kind": "place", "aliases": []}}

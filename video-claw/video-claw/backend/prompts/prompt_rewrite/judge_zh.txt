@@ -23,17 +23,18 @@
 2. visual_alignment：描述是否与参考图/首帧的实际内容一致；无参考内容时评估时长与结构是否自洽。
 3. specificity：是否使用具体可见、可听的细节（构图、主体、动作、运镜、光线、声音），而不是抽象修饰或剧情梗概。
 4. continuity：主体外观、命名与整体风格是否与前序分镜摘要一致。
+5. identity_consistency：角色外观是否逐字复用权威事实中的 h3_description，所有台词/画外音是否复用同一 voice_description；是否出现换脸、换发型、换服装、换音色。
 
 【输出契约】
 只输出一个 JSON 对象，形如：
 {{
   "score": 4,
   "needs_revision": false,
-  "dimensions": {{"faithfulness": 4, "visual_alignment": 4, "specificity": 5, "continuity": 4}},
+  "dimensions": {{"faithfulness": 4, "visual_alignment": 4, "specificity": 5, "continuity": 4, "identity_consistency": 5}},
   "issues": [{{"dimension": "faithfulness", "severity": "minor", "message": "具体问题"}}]
 }}
 要求：
-- `score` 为四维均分四舍五入后的 1-5 整数；
+- `score` 为五维均分四舍五入后的 1-5 整数；
 - `needs_revision` 表示是否必须修订；存在 `severity=blocker` 的问题时必须为 true；
 - 无法判断的维度给保守分数，并在 `issues` 中说明原因；
 - 不评价格式字段是否齐全（结构合规已由确定性校验负责）。

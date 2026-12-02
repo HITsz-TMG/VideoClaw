@@ -196,7 +196,7 @@ class ReferenceGeneratorAgent(AgentInterface):
             if cid:
                 for c in character_json.get('characters', []):
                     if (c.get('id') or c.get('character_id')) == cid:
-                        desc = c.get('description', '')
+                        desc = c.get('h3_description') or c.get('description', '')
                         if desc:
                             char_descs.append(f"{cn}: {desc}")
                         break

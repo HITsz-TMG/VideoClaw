@@ -24,6 +24,9 @@ ASSET_KIND_VALUES = (
 _ALIASES = {
     "human": ASSET_KIND_HUMAN, "person": ASSET_KIND_HUMAN, "people": ASSET_KIND_HUMAN,
     "人类": ASSET_KIND_HUMAN, "人物": ASSET_KIND_HUMAN, "角色": ASSET_KIND_HUMAN,
+    "virtual_character": ASSET_KIND_HUMAN, "virtual character": ASSET_KIND_HUMAN,
+    "虚拟角色": ASSET_KIND_HUMAN, "卡通人物": ASSET_KIND_HUMAN, "cartoon character": ASSET_KIND_HUMAN,
+    "cartoon": ASSET_KIND_HUMAN, "mascot": ASSET_KIND_HUMAN, "拟人吉祥物": ASSET_KIND_HUMAN,
     "animal": ASSET_KIND_ANIMAL, "动物": ASSET_KIND_ANIMAL,
     "product": ASSET_KIND_PRODUCT, "产品": ASSET_KIND_PRODUCT, "商品": ASSET_KIND_PRODUCT,
     "logo": ASSET_KIND_LOGO, "标识": ASSET_KIND_LOGO, "标志": ASSET_KIND_LOGO,

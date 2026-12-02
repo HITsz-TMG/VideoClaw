@@ -528,3 +528,36 @@ def test_process_events_carry_whitelisted_evaluation(monkeypatch):
     evaluation = done[-1]["evaluation"]
     assert evaluation == {"evaluated": True, "eval_status": "ok", "score": 7}
     assert "issues" not in evaluation and "suggestion" not in evaluation
+
+
+def test_build_payload_preserves_h3_character_sheet(monkeypatch):
+    agent = CharacterDesignerAgent()
+    monkeypatch.setattr(agent, "_list_versions", lambda sid, atype, aid: ["v1.png"])
+    payload = agent._build_payload(
+        "sid",
+        {"c1": {
+            "name": "小陈",
+            "description": "三十岁客户经理",
+            "h3_description": "A 30-year-old Chinese bank manager with short black hair.",
+            "voice_description": "A calm mid-pitched Chinese male voice.",
+        }},
+        {},
+    )
+    char = payload["payload"]["characters"][0]
+    assert char["h3_description"].startswith("A 30-year-old Chinese")
+    assert char["voice_description"].startswith("A calm mid-pitched")
+
+
+def test_character_sheet_merge_and_apply_by_name():
+    chars = {"c1": {"name": "小陈", "description": "旧描述"}}
+    CharacterDesignerAgent._merge_existing_character_sheets(
+        {"characters": [{"name": "小陈", "h3_description": "old appearance", "voice_description": "old voice"}]},
+        chars,
+    )
+    assert chars["c1"]["h3_description"] == "old appearance"
+    CharacterDesignerAgent._apply_character_sheets(
+        chars,
+        {"characters": [{"name": "小陈", "h3_description": "new appearance", "voice_description": "new voice"}]},
+    )
+    assert chars["c1"]["h3_description"] == "new appearance"
+    assert chars["c1"]["voice_description"] == "new voice"

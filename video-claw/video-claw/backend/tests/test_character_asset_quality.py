@@ -559,5 +559,33 @@ def test_character_sheet_merge_and_apply_by_name():
         chars,
         {"characters": [{"name": "小陈", "h3_description": "new appearance", "voice_description": "new voice"}]},
     )
+    # 已有角色卡不被覆盖，避免后生成的低质量描述覆盖剧本提取结果
+    assert chars["c1"]["h3_description"] == "old appearance"
+    assert chars["c1"]["voice_description"] == "old voice"
+
+    chars["c1"].pop("h3_description")
+    CharacterDesignerAgent._apply_character_sheets(
+        chars,
+        {"characters": [{"name": "小陈", "h3_description": "new appearance", "voice_description": "new voice"}]},
+    )
     assert chars["c1"]["h3_description"] == "new appearance"
-    assert chars["c1"]["voice_description"] == "new voice"
+    assert chars["c1"]["voice_description"] == "old voice"
+
+
+def test_character_sheet_generation_skips_complete_cards(monkeypatch):
+    agent = CharacterDesignerAgent()
+    chars = {
+        "c1": {
+            "name": "小陈",
+            "description": "描述",
+            "h3_description": "existing appearance",
+            "voice_description": "existing voice",
+        },
+        "c2": {
+            "name": "Logo",
+            "description": "标识",
+            "asset_kind": "logo",
+            "h3_description": "existing logo",
+        },
+    }
+    assert asyncio.run(agent._generate_character_sheets(chars, "unused-model")) == {}

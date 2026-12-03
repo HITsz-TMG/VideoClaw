@@ -625,10 +625,12 @@ class PromptRewriteAgent(AgentInterface):
             voice = str((entry or {}).get("voice_description") or "").strip()
             if h3_desc:
                 line = f"- {name}：{h3_desc}"
+                if desc and desc != h3_desc:
+                    line += f"\n  原始设定（补充；H3 未覆盖的特征以此为准）：{desc}"
                 if voice:
-                    line += f"；声音：{voice}"
+                    line += f"\n  声音：{voice}"
                 else:
-                    line += "；声音：全片保持同一自然音色，不随片段变化"
+                    line += "\n  声音：全片保持同一自然音色，不随片段变化"
                 lines.append(line)
             else:
                 lines.append(f"- {name}")

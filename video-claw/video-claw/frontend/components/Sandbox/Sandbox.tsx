@@ -9,6 +9,11 @@ import { DIRECT_API_BASE, fetchSandboxTask, fetchSandboxTasks, uploadMedia, type
 import { VideoCancelFence, VideoPollCoordinator } from '@/lib/sandboxVideoPolling.mjs';
 import { resolveSandboxDeepLink } from '@/lib/sandboxDeepLink.mjs';
 import { fetchModelGroupsByType, fetchVideoModelGroupsByAbility } from '@/lib/modelRegistry';
+import {
+  ImageUploadErrorDialog,
+  ImageUploadSpecHint,
+  validateImageFile,
+} from '@/components/ImageUploadRules';
 
 import { apiFetch } from "@/lib/identityGuard";
 import { mediaUrl } from "@/lib/basePath";
@@ -150,6 +155,7 @@ function ImageUploader({
 }) {
   const [isDragging, setIsDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [inputMode, setInputMode] = useState<'url' | 'file'>('file');
   const [previewUrl, setPreviewUrl] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -189,7 +195,14 @@ function ImageUploader({
 
   const uploadFile = async (file: File) => {
     if (!file.type.startsWith('image/')) {
-      alert('请选择图片文件');
+      setUploadError('请选择图片文件');
+      return;
+    }
+    setUploadError(null);
+    try {
+      await validateImageFile(file);
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : '图片不符合上传要求');
       return;
     }
 
@@ -202,7 +215,7 @@ function ImageUploader({
       });
       onChange(result.file_path);
     } catch (e) {
-      alert(e instanceof Error ? e.message : '上传失败');
+      setUploadError(e instanceof Error ? e.message : '上传失败');
     } finally {
       setUploading(false);
     }
@@ -302,7 +315,7 @@ function ImageUploader({
               onDragLeave={handleDragLeave}
               onDrop={handleDrop}
               onClick={() => fileInputRef.current?.click()}
-              className={`border-2 border-dashed rounded-lg p-8 text-center cursor-pointer transition-colors ${
+              className={`relative group border-2 border-dashed rounded-lg p-8 text-center cursor-pointer transition-colors ${
                 isDragging ? 'border-indigo-500 bg-indigo-50' : 'border-gray-300 hover:border-gray-400'
               }`}
             >
@@ -322,9 +335,13 @@ function ImageUploader({
                 拖拽图片到此处，或 <span className="text-indigo-600">点击选择文件</span>
               </p>
               <p className="text-xs text-gray-400 mt-1">支持 PNG、JPG、WebP 等格式</p>
+              <ImageUploadSpecHint align="left" />
             </div>
           )}
         </>
+      )}
+      {uploadError && (
+        <ImageUploadErrorDialog message={uploadError} onClose={() => setUploadError(null)} />
       )}
     </div>
   );

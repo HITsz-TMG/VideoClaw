@@ -22,6 +22,10 @@ from core.asset_quality import (
     evaluation_payload,
     existing_evaluations,
 )
+from core.image_generation_defaults import (
+    GENERATION_IMAGE_RATIO,
+    GENERATION_IMAGE_RESOLUTION,
+)
 from prompts.loader import load_prompt
 
 from .base_agent import AgentInterface
@@ -331,6 +335,9 @@ class ReferenceGeneratorAgent(AgentInterface):
         最多生成 max_versions 个版本，如果所有版本都没有达到硬性合格标准，
         使用 VLM 选择最好的一张作为最终参考图；评分关闭时首次成功生成后直接采纳。
         """
+        # 生产参考图/首帧严格固定 16:9 / 2K（2560*1440）；调用方传入值仅保留兼容。
+        video_ratio = GENERATION_IMAGE_RATIO
+        resolution = GENERATION_IMAGE_RESOLUTION
         if vlm_eval_enabled is None:
             from config import settings
 
@@ -747,8 +754,8 @@ class ReferenceGeneratorAgent(AgentInterface):
             }
 
         style = input_data.get("style", "anime")
-        video_ratio = input_data.get("video_ratio", "16:9")
-        resolution = input_data.get("resolution", "2K")
+        video_ratio = GENERATION_IMAGE_RATIO
+        resolution = GENERATION_IMAGE_RESOLUTION
         llm_model = self._require_input(input_data, "llm_model")
         t2i = self._require_input(input_data, "image_t2i_model")
         it2i = self._require_input(input_data, "image_it2i_model")

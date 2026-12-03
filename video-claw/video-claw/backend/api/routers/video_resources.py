@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -32,6 +33,8 @@ from core.video_qualification import (
     qualification_is_valid,
 )
 from db.repositories.video_dispatch import VideoDispatchRepo
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["VideoResources"])
 
@@ -653,6 +656,16 @@ async def qualify_video_instance(
         and bool(req.exclusive_declaration)
         and metrics_unavailable
     )
+    if exclusive_without_metrics:
+        logger.warning(
+            "video qualification: exclusive instance %s qualified without metrics; "
+            "checked_by=%s config_revision=%s metrics_url=%r reason=%s",
+            instance_id,
+            user.login,
+            snapshot.revision,
+            metrics_url,
+            str(detail.get("reason") or ""),
+        )
     checks = {
         "config": True,
         "probe": observation.state in ("idle", "busy") or exclusive_without_metrics,

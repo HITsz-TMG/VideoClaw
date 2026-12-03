@@ -46,7 +46,6 @@ video_profiles:
       resolutions:
       - 480P
       - 768P
-      # 单值契约：自动调度下会归一为此值；480P 的严格短边需扩展契约或走手动模型。
       short_edge:
         480P: 480
         768P: 768

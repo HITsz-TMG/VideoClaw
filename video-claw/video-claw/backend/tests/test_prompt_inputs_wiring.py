@@ -135,4 +135,6 @@ def test_authoritative_context_reuses_canonical_h3_appearance_and_voice():
     text = PromptRewriteAgent._authoritative_context({"characters": ["小陈"], "location": ""}, artifact)
     assert "A 30-year-old Chinese bank manager" in text
     assert "A calm mid-pitched Chinese male voice" in text
-    assert "旧中文描述" not in text
+    # H3 描述之外，原始设定作为补充保留，避免漏掉剧本明确特征
+    assert "原始设定" in text
+    assert "旧中文描述" in text

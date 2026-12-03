@@ -856,7 +856,7 @@ def test_profiles_aggregate_real_probe_observation(client, monkeypatch, tmp_path
 
 
 def test_exclusive_sglang_can_qualify_without_metrics_but_shared_cannot(
-    client, monkeypatch, tmp_path
+    client, monkeypatch, tmp_path, caplog
 ):
     path = _install(monkeypatch, tmp_path)
     values = load_pool_config(path).data
@@ -881,6 +881,7 @@ def test_exclusive_sglang_can_qualify_without_metrics_but_shared_cannot(
             "metrics": True,
         }
         assert "metrics" in exclusive.json()["evidence"]["unverified"]
+        assert "qualified without metrics" in caplog.text
 
         values["video_instances"][0]["access_mode"] = "shared"
         write_pool_config(path, values)

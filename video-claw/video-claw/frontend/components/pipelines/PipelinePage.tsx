@@ -26,6 +26,11 @@ import {
 } from 'lucide-react';
 import clsx from 'clsx';
 import {
+  ImageUploadErrorDialog,
+  ImageUploadSpecHint,
+  validateImageFile,
+} from '@/components/ImageUploadRules';
+import {
   fetchApiModels,
   fetchStandardTemplates,
   deletePipelineTask,
@@ -243,26 +248,42 @@ function MediaUploadField({
   const [uploading, setUploading] = useState(false);
   const [filename, setFilename] = useState('');
   const [error, setError] = useState('');
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const isImage = accept.startsWith('image');
 
   const handleUpload = async (file?: File) => {
     if (!file) return;
-    setUploading(true);
+    setUploadError(null);
     setError('');
+    if (isImage) {
+      try {
+        await validateImageFile(file);
+      } catch (validationError) {
+        setUploadError(
+          validationError instanceof Error ? validationError.message : '图片不符合上传要求',
+        );
+        return;
+      }
+    }
+    setUploading(true);
     try {
       const result = await uploadMedia(file);
       setFilename(result.filename);
       onChange(result.file_path);
     } catch (e: unknown) {
-      setError((e as Error | null)?.message || '上传失败');
+      const message = (e as Error | null)?.message || '上传失败';
+      setError(message);
+      setUploadError(message);
     } finally {
       setUploading(false);
     }
   };
 
   return (
-    <label className="flex flex-col gap-1.5 min-w-0">
-      <span className="text-xs font-medium text-gray-500">{label}{required ? ' *' : ''}</span>
-      <div className="flex gap-2">
+    <>
+      <label className="flex flex-col gap-1.5 min-w-0">
+        <span className="text-xs font-medium text-gray-500">{label}{required ? ' *' : ''}</span>
+        <div className="flex gap-2">
         <input
           value={value}
           onChange={e => {
@@ -272,7 +293,7 @@ function MediaUploadField({
           placeholder={placeholder}
           className="h-10 min-w-0 flex-1 rounded-lg border border-gray-200 bg-white px-3 text-sm text-gray-700 outline-none focus:border-blue-300"
         />
-        <div className="relative flex-shrink-0">
+        <div className="relative group flex-shrink-0">
           <input
             type="file"
             accept={accept}
@@ -292,6 +313,7 @@ function MediaUploadField({
           >
             {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
           </button>
+          {isImage && <ImageUploadSpecHint />}
         </div>
         {value && (
           <button
@@ -312,7 +334,11 @@ function MediaUploadField({
           {error || filename}
         </span>
       )}
-    </label>
+      </label>
+      {uploadError && (
+        <ImageUploadErrorDialog message={uploadError} onClose={() => setUploadError(null)} />
+      )}
+    </>
   );
 }
 
@@ -988,12 +1014,10 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
     ? task.video_job_ids
     : (task?.video_job_id ? [task.video_job_id] : []);
   const videoJobKey = videoJobIds.join(',');
+  const showDispatchPhase = Boolean(videoJobKey) && ['pending', 'running'].includes(task?.status || '');
 
   useEffect(() => {
-    if (!videoJobKey || !['pending', 'running'].includes(task?.status || '')) {
-      setDispatchPhase('');
-      return;
-    }
+    if (!showDispatchPhase) return;
     const jobIds = videoJobKey.split(',').filter(Boolean);
     let cancelled = false;
     const poll = () => {
@@ -1010,7 +1034,7 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
     poll();
     const timer = window.setInterval(poll, 2000);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [videoJobKey, task?.status]);
+  }, [videoJobKey, showDispatchPhase]);
 
   useEffect(() => {
     const taskId = searchParams.get('task');
@@ -1393,7 +1417,7 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
                 </>
               )}
               {error && <span className="text-xs text-red-500 truncate">{error}</span>}
-              {dispatchPhase && <span className="rounded bg-blue-50 px-2 py-0.5 text-[10px] text-blue-600">调度: {dispatchPhase}</span>}
+              {showDispatchPhase && dispatchPhase && <span className="rounded bg-blue-50 px-2 py-0.5 text-[10px] text-blue-600">调度: {dispatchPhase}</span>}
               <button
                 onClick={submit}
                 disabled={!canSubmit || running}
@@ -1501,7 +1525,7 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
             )}
           </section>
 
-          <TaskResult task={task} dispatchPhase={dispatchPhase} />
+          <TaskResult task={task} dispatchPhase={showDispatchPhase ? dispatchPhase : ''} />
         </div>
       </div>
 

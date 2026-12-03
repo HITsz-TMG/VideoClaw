@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from api.media_paths import resolve_uploaded_document
 from config import settings
 from core.identity import CurrentUser, get_current_user
+from core.image_upload_validation import validate_uploaded_image
 from models.file_reader import FileReader
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,13 @@ async def upload_media(file: UploadFile = File(...), user: CurrentUser = Depends
     ext = os.path.splitext(filename)[1].lower()
     if ext not in allowed_exts:
         raise HTTPException(status_code=400, detail=f"仅支持 {', '.join(allowed_exts)} 格式的媒体文件")
+
+    image_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+    if ext in image_exts:
+        try:
+            validate_uploaded_image(file.file)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     owner_dir = os.path.join(settings.TEMP_DIR, "users", user.owner_key)
     os.makedirs(owner_dir, exist_ok=True)

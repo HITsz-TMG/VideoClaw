@@ -49,6 +49,7 @@ def _start_body() -> dict:
         "video_first_frame_model": "user-first",
         "video_generation_mode": "start_end_frame",
         "video_dispatch_mode": "manual",
+        "video_short_edge": 720,
         "enable_concurrency": False,
     }
 
@@ -76,6 +77,8 @@ def test_non_admin_start_keeps_editable_generation_and_uses_global_models(client
     assert state.meta["video_fps"] == 24
     assert state.meta["video_dispatch_mode"] == "auto"
     assert state.meta["video_profile_id"] == "pool-a"
+    # 普通成员不能通过 API 覆盖 short_edge
+    assert state.meta.get("video_short_edge") is None
     # auto 不落具体视频模型
     assert not state.meta.get("video_model")
     # 剧集默认值收紧为 1（最大 2）
@@ -108,6 +111,7 @@ def test_admin_start_keeps_request_generation_config(client, monkeypatch):
     assert state.meta["video_generation_mode"] == "start_end_frame"
     assert state.meta["video_dispatch_mode"] == "manual"
     assert state.meta["video_first_frame_model"] == "user-first"
+    assert state.meta["video_short_edge"] == 720
 
 
 def test_non_admin_cannot_update_session_models(client):
@@ -162,6 +166,7 @@ def test_strip_generation_fields_keeps_non_generation_keys():
         "idea": "keep",
         "llm_model": "drop",
         "video_ratio": "drop",
+        "video_short_edge": 720,
         "video_generation_mode": "drop",
         "modifications": {"script": "keep"},
     }

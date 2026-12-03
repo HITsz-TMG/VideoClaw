@@ -11,6 +11,11 @@ import StageProgress from './StageProgress';
 import ImageLightbox from './ImageLightbox';
 import RewriteResultBadge, { type RewriteResult } from './RewriteResultBadge';
 import AssetEvaluationBadge, { type AssetEvaluation } from './AssetEvaluationBadge';
+import {
+  ImageUploadErrorDialog,
+  ImageUploadSpecHint,
+  validateImageFile,
+} from '@/components/ImageUploadRules';
 
 import { apiFetch } from "@/lib/identityGuard";
 /* ─── 类型 ─── */
@@ -295,33 +300,36 @@ function SceneRow({
           {/* 上传闸门按条目判定（openspec: running-stage-write-visibility D7）：
               本条正在调图时置灰（避免在注定要等的行上做无效动作）；
               同片段的其他行与已完成/失败行仍可用，运行中的写入可见性由后端读模型保证。 */}
-          <label
-            className={`ml-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-              !stagesReady
-                ? 'text-gray-400 bg-gray-100 cursor-not-allowed'
-                : isUploading
-                  ? 'text-gray-400 bg-gray-100 cursor-wait'
-                  : isRunning
-                    ? 'text-gray-400 bg-gray-100 cursor-not-allowed'
-                    : 'text-gray-600 bg-gray-100 hover:bg-gray-200 cursor-pointer'
-            }`}
-            aria-disabled={!stagesReady || isRunning || undefined}
-            title={!stagesReady ? '阶段列表加载中，执行入口已禁用' : isRunning ? '本片段正在生成图片，完成后可上传自有图片' : undefined}
-          >
-            {isUploading ? <Loader className="w-3 h-3 animate-spin" /> : <Upload className="w-3 h-3" />}
-            {isUploading ? '上传中...' : isRunning ? '本条生成中...' : '上传照片'}
-            <input
-              type="file"
-              accept="image/*"
-              className="hidden"
-              disabled={!stagesReady || isUploading || isRunning}
-              onChange={e => {
-                const file = e.target.files?.[0];
-                e.currentTarget.value = '';
-                if (file) onUploadImage(file);
-              }}
-            />
-          </label>
+          <div className="relative group ml-auto">
+            <label
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                !stagesReady
+                  ? 'text-gray-400 bg-gray-100 cursor-not-allowed'
+                  : isUploading
+                    ? 'text-gray-400 bg-gray-100 cursor-wait'
+                    : isRunning
+                      ? 'text-gray-400 bg-gray-100 cursor-not-allowed'
+                      : 'text-gray-600 bg-gray-100 hover:bg-gray-200 cursor-pointer'
+              }`}
+              aria-disabled={!stagesReady || isRunning || undefined}
+              title={!stagesReady ? '阶段列表加载中，执行入口已禁用' : isRunning ? '本片段正在生成图片，完成后可上传自有图片' : undefined}
+            >
+              {isUploading ? <Loader className="w-3 h-3 animate-spin" /> : <Upload className="w-3 h-3" />}
+              {isUploading ? '上传中...' : isRunning ? '本条生成中...' : '上传照片'}
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                disabled={!stagesReady || isUploading || isRunning}
+                onChange={e => {
+                  const file = e.target.files?.[0];
+                  e.currentTarget.value = '';
+                  if (file) onUploadImage(file);
+                }}
+              />
+            </label>
+            <ImageUploadSpecHint />
+          </div>
         </div>
       </div>
 
@@ -412,6 +420,7 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
   const [editingIds, setEditingIds] = useState<Set<string>>(new Set());
   const [savingIds, setSavingIds] = useState<Set<string>>(new Set());
   const [uploadingIds, setUploadingIds] = useState<Set<string>>(new Set());
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   // 提取剧集标题映射
   const episodeTitleMap = React.useMemo(() => {
@@ -572,6 +581,13 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
 
   const handleUploadImage = async (sceneId: string, file: File) => {
     if (!stagesReady) return;
+    setUploadError(null);
+    try {
+      await validateImageFile(file);
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : '图片不符合上传要求');
+      return;
+    }
     setUploadingIds(prev => new Set(prev).add(sceneId));
     try {
       const result = await uploadArtifactImage(sessionId, 'reference_generation', 'scenes', sceneId, file);
@@ -584,6 +600,7 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
       setSelectedVersions(prev => ({ ...prev, [sceneId]: result.path }));
     } catch (error) {
       console.error('上传图片失败:', error);
+      setUploadError(error instanceof Error ? error.message : '上传图片失败');
     } finally {
       setUploadingIds(prev => {
         const next = new Set(prev);
@@ -752,6 +769,10 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
         regenerateDisabled={!stagesReady}
         regenerateDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
       />
+
+      {uploadError && (
+        <ImageUploadErrorDialog message={uploadError} onClose={() => setUploadError(null)} />
+      )}
     </div>
   );
 }

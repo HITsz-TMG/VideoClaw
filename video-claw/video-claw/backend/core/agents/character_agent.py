@@ -26,6 +26,10 @@ from core.asset_kind import (
     asset_view_requirement,
     item_asset_kind,
 )
+from core.image_generation_defaults import (
+    GENERATION_IMAGE_RATIO,
+    GENERATION_IMAGE_RESOLUTION,
+)
 from core.asset_quality import (
     EVALUATION_KEYS,
     asset_status,
@@ -338,6 +342,14 @@ class CharacterDesignerAgent(AgentInterface):
         for asset_id, info in chars_desc.items():
             if not isinstance(info, dict):
                 continue
+            has_h3 = bool(str(info.get("h3_description") or "").strip())
+            has_voice = bool(str(info.get("voice_description") or "").strip())
+            kind = asset_kind_for(
+                info.get("asset_kind") or info.get("species"), container="characters"
+            )
+            # 已有完整角色卡不重复生成；Logo 没有音色，有外观即可跳过。
+            if has_h3 and (has_voice or kind == "logo"):
+                continue
             payload.append({
                 "name": str(info.get("name") or "").strip(),
                 "description": str(info.get("description") or "").strip(),
@@ -378,7 +390,7 @@ class CharacterDesignerAgent(AgentInterface):
                 continue
             for key in ("h3_description", "voice_description"):
                 value = str(row.get(key) or "").strip()
-                if value:
+                if value and not str(info.get(key) or "").strip():
                     info[key] = value
 
     def _generate_one(self, img_client, asset_id: str, name: str, desc: str,
@@ -407,8 +419,8 @@ class CharacterDesignerAgent(AgentInterface):
         else:
             base_prompt = self._setting_prompt(name, desc, style_prompt, asset_kind)
 
-        video_ratio = "16:9"
-        resolution = "2K"
+        video_ratio = GENERATION_IMAGE_RATIO
+        resolution = GENERATION_IMAGE_RESOLUTION
         current_prompt = base_prompt
         last_error = None
 

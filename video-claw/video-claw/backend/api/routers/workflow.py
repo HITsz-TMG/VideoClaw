@@ -775,7 +775,7 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
         "video_resolution": effective_values.get("video_resolution") or "768P",
         "video_duration": effective_values.get("video_duration"),
         "video_fps": effective_values.get("video_fps"),
-        "video_short_edge": req.video_short_edge,
+        "video_short_edge": effective_values.get("video_short_edge"),
         "audio_reference_url": req.audio_reference_url,
         "expand_idea": req.expand_idea if req.expand_idea is not None else True,
         "llm_model": effective_values.get("llm_model"),
@@ -990,6 +990,9 @@ async def upload_artifact_image(
 ):
     """Upload a user-provided image into a stage artifact and commit it."""
     try:
+        from core.image_upload_validation import validate_uploaded_image
+
+        validate_uploaded_image(file.file)
         return await _engine_call(
             workflow_engine.upload_artifact_image,
             session_id=session_id,

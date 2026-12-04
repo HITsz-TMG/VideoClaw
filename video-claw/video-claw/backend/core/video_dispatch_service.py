@@ -1507,11 +1507,18 @@ class DispatchService:
                         # 取消已确认但远端长期不终结：转隔离供管理员核对，不能无限静默占用。
                         self._quarantine_cancel_pending(attempt, report)
                 else:
-                    self._safe_state(
+                    previous = str(job.get("state") or "")
+                    updated = self._safe_state(
                         str(attempt["job_id"]),
                         "running",
                         expected=("remote_queued", "running", "submitting"),
                     )
+                    if updated and previous != "running":
+                        logger.info(
+                            "[video_generation][dispatch] item state job=%s attempt=%s instance=%s from=%s to=running",
+                            attempt["job_id"], attempt["attempt_id"],
+                            attempt.get("instance_id") or "", previous or "unknown",
+                        )
                 report.add("running", job_id=str(attempt["job_id"]))
                 continue
             if outcome.state == "success":
@@ -1568,6 +1575,11 @@ class DispatchService:
         transport_factory: Callable[[RuntimeInstance, Mapping[str, Any]], DispatchTransport],
         report: DispatchReport,
     ) -> None:
+        started = time.monotonic()
+        logger.debug(
+            "[video_generation][dispatch] completion start job=%s attempt=%s instance=%s",
+            job.get("job_id"), attempt.get("attempt_id"), instance.instance_id,
+        )
         source = (str(job.get("source_kind") or ""), str(job.get("source_id") or ""))
         try:
             source_deleted = (source in self._deleting_sources or self._repo.is_source_deleting(*source)
@@ -1588,6 +1600,11 @@ class DispatchService:
             report.add("stale_completion", job_id=str(job["job_id"]))
             return
         self._inject_crash("after_completion_receipt", job, updated)
+        logger.debug(
+            "[video_generation][dispatch] completion received job=%s attempt=%s instance=%s elapsed=%.1fs postprocess=%s",
+            job.get("job_id"), attempt.get("attempt_id"), instance.instance_id,
+            time.monotonic() - started, updated.get("postprocess_state") or "",
+        )
         if updated["postprocess_state"] == "discarded":
             report.add("late_result_discarded", job_id=str(job["job_id"]))
             self._cleanup_job(str(job["job_id"]))
@@ -2408,6 +2425,11 @@ class DispatchService:
             )
         except DB_ERRORS as exc:
             raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
+        logger.warning(
+            "[video_generation][dispatch] attempt quarantined job=%s attempt=%s instance=%s reason=%s",
+            attempt["job_id"], attempt["attempt_id"],
+            attempt.get("instance_id") or "", reason,
+        )
         report.quarantined += 1
         report.add("quarantined", attempt_id=str(attempt["attempt_id"]), reason=reason)
 
@@ -2903,6 +2925,12 @@ class DispatchService:
             ),
         )
         if updated:
+            log_level = logging.INFO if error_code in ("interrupted", "dispatch_disabled") else logging.WARNING
+            logger.log(
+                log_level,
+                "[video_generation][dispatch] job failed job=%s code=%s reason=%s instance=%s",
+                job_id, error_code, str(reason)[:300], str(source.get("instance_id") or ""),
+            )
             self._cleanup_job(job_id)
 
     def _cleanup_job(self, job_id: str) -> None:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import threading
 import time
@@ -817,3 +818,99 @@ def test_real_bridge_preparer_transport_keeps_source_and_identity(tmp_path, monk
         assert sum(request.method == "POST" for request in requests) == 1
     finally:
         runtime.stop()
+
+
+def test_auto_logs_lifecycle_without_duplicate_state(tmp_path, caplog):
+    data = _pool_data()
+    revision = compute_revision(data)
+    repo = VideoDispatchRepo()
+    _qualify(repo, data)
+    service = DispatchService(
+        pool_loader=lambda: (data, revision),
+        repo=repo,
+        boot_id="boot-auto",
+        clock=time.time,
+        sleep=lambda _seconds: None,
+        download_attempts=2,
+        max_safe_retries=1,
+        blocked_models_provider=lambda data: set(),
+    )
+    release = threading.Event()
+    submits: List[str] = []
+    runtime = DispatchRuntime(
+        service,
+        lambda instance, job: FakeTransport(release, submits),
+        interval=0.05,
+    )
+    runtime.start()
+    set_dispatch_runtime(runtime)
+    agent = VideoDirectorAgent()
+    agent.execution_root = str(tmp_path / "exec")
+    sid = f"s-{uuid.uuid4().hex[:8]}"
+    holder: Dict[str, Any] = {}
+
+    def run() -> None:
+        holder["result"] = asyncio.run(agent.process(_input(tmp_path, 1, sid)))
+
+    worker = threading.Thread(target=run, daemon=True)
+    try:
+        with caplog.at_level(logging.INFO):
+            worker.start()
+            deadline = time.monotonic() + 10
+            while not submits and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert len(submits) == 1, submits
+            time.sleep(0.2)
+            release.set()
+            worker.join(15)
+    finally:
+        runtime.stop()
+    assert not worker.is_alive()
+    text = caplog.text
+    assert "[video_generation] start dispatch=auto" in text
+    assert "pool selected session=" in text
+    assert "enqueue session=" in text
+    assert "item state" in text and "state=running" in text
+    assert "item done" in text
+    assert "finished session=" in text and "succeeded=1 failed=0 cancelled=0" in text
+    running_lines = [
+        line for line in text.splitlines()
+        if "item state" in line and "state=running" in line
+    ]
+    assert len(running_lines) == 1, running_lines
+
+
+def test_manual_managed_logs_item_done(tmp_path, monkeypatch, caplog):
+    import core.video_managed_bridge as bridge
+
+    monkeypatch.setattr(bridge, "is_managed_video_model", lambda model: True)
+    monkeypatch.setattr(
+        "core.agents.video_agent.resolve_effective_duration",
+        lambda duration, override, model: (duration, []),
+    )
+
+    def fake_sync(**kwargs):
+        with open(kwargs["save_path"], "wb") as handle:
+            handle.write(b"video")
+        return {"save_path": kwargs["save_path"]}
+
+    monkeypatch.setattr(bridge, "managed_video_sync", fake_sync)
+    agent = VideoDirectorAgent()
+    agent.execution_root = str(tmp_path / "exec")
+    agent._managed_owner = "alice"
+    agent._managed_execution = "exec-1"
+    image = _owned_input("alice")
+    with caplog.at_level(logging.INFO):
+        result = agent._generate_one(
+            "sid-managed", "seg-1", "prompt", image, "managed-model",
+            duration=5, video_generation_mode="first_frame",
+        )
+    assert result[1]
+    text = caplog.text
+    assert "item start session=sid-managed item=seg-1" in text
+    done_lines = [
+        line for line in text.splitlines()
+        if "item done session=sid-managed item=seg-1" in line
+    ]
+    assert len(done_lines) == 1
+    assert os.path.basename(result[1]) in done_lines[0]

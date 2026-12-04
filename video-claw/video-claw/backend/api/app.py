@@ -17,7 +17,7 @@ if _backend_dir not in sys.path:
     sys.path.insert(0, _backend_dir)
 
 from api.dependencies import workflow_engine  # noqa: E402 - sys.path 引导后导入
-from api.logging_config import setup_concurrent_logging  # noqa: E402 - sys.path 引导后导入
+from api.logging_config import setup_concurrent_logging, stop_concurrent_logging  # noqa: E402 - sys.path 引导后导入
 from config import settings  # noqa: E402 - sys.path 引导后导入
 from core.identity import UserIdentityMiddleware  # noqa: E402 - sys.path 引导后导入
 from core.media_refs import prune_refs  # noqa: E402 - sys.path 引导后导入
@@ -85,6 +85,7 @@ from api.routers import (  # noqa: E402 - sys.path 引导后导入
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    setup_concurrent_logging()
     logger.info("Starting Video-Claw API")
     logger.info("Result directory mounted at /code/result: %s", settings.RESULT_DIR)
     dsn = str(getattr(settings, "DATABASE_DSN", "") or "").strip()
@@ -171,6 +172,7 @@ async def lifespan(app: FastAPI):
         cleanup_stop.set()
     close_pool()
     logger.info("Video-Claw API shutdown complete")
+    stop_concurrent_logging()
 
 
 app = FastAPI(title="Video-Claw", version="2.0.0", lifespan=lifespan)

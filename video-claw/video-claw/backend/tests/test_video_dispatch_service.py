@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import logging
 import threading
 import time
 import uuid
@@ -2553,3 +2554,26 @@ def test_capacity_snapshot_counts_active_by_execution_not_batch():
     assert capacity.execution_active["exec-shared"] == 2
     assert capacity.per_execution_limits["exec-shared"] == 2
     assert capacity.free_for(service._capacity_job(queued[0])) == 0
+
+
+def test_pending_poll_while_unknown_does_not_log_fake_running(caplog):
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"])],
+    )
+    service = _service(data)
+    _qualify(service._repo, data)
+    result = _enqueue(
+        service, items=1, batch_id="batch-unknown-pending", snapshot=_snapshot(["i1"])
+    )
+    job_id = result.jobs[0]["job_id"]
+    remote = FakeRemote()
+    assert service.dispatch_once(remote.factory).posts == 1
+    remote.poll_state = "unknown"
+    service.reconcile_once(remote.factory)
+    assert service._repo.get_job(job_id)["state"] == "unknown"
+
+    remote.poll_state = "pending"
+    with caplog.at_level(logging.INFO):
+        service.dispatch_once(remote.factory)
+    assert "to=running" not in caplog.text

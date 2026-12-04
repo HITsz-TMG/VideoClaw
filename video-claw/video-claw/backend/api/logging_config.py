@@ -1,3 +1,4 @@
+import atexit
 import logging
 import queue
 import sys
@@ -6,6 +7,7 @@ from logging.handlers import QueueHandler, QueueListener
 from config import Config
 
 _listener = None
+_atexit_registered = False
 
 
 def apply_access_log_setting():
@@ -67,9 +69,21 @@ class AIGCFormatter(logging.Formatter):
         return super().format(record)
 
 
+def stop_concurrent_logging() -> None:
+    """Stop the queue listener after flushing pending records; safe to call repeatedly."""
+    global _listener
+    listener, _listener = _listener, None
+    if listener is None:
+        return
+    try:
+        listener.stop()
+    except Exception:  # noqa: BLE001 - 退出路径不得因日志收尾阻断进程
+        pass
+
+
 def setup_concurrent_logging():
     """Configure queue-based logging so worker threads do not interleave output."""
-    global _listener
+    global _listener, _atexit_registered
     if _listener is not None:
         return _listener
 
@@ -102,4 +116,7 @@ def setup_concurrent_logging():
     apply_access_log_setting()
 
     _listener = listener
+    if not _atexit_registered:
+        atexit.register(stop_concurrent_logging)
+        _atexit_registered = True
     return listener

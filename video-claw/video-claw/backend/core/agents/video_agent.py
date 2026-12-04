@@ -12,6 +12,7 @@ import contextvars
 import logging
 import os
 import re
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
@@ -148,7 +149,7 @@ class VideoDirectorAgent(AgentInterface):
         audio_reference_url 为会话级音频参考（未设置时行为与现状一致）。
         """
         if self.cancellation_check and self.cancellation_check():
-            logger.info(f"VideoDirectorAgent: {segment_id} 跳过（用户取消）")
+            logger.info("[video_generation] item cancelled session=%s item=%s", sid, segment_id)
             return segment_id, None, None, {"error_type": "cancelled", "error": "用户取消"}
 
         reference_image_paths = reference_image_paths or []
@@ -176,6 +177,11 @@ class VideoDirectorAgent(AgentInterface):
             for message in adjustments:
                 logger.info("VideoDirectorAgent: %s %s", segment_id, message)
         failure_marker: Optional[dict] = None
+        started = time.monotonic()
+        logger.info(
+            "[video_generation] item start session=%s item=%s model=%s mode=%s duration=%s",
+            sid, segment_id, video_model, video_generation_mode, duration,
+        )
         try:
             from core.video_managed_bridge import is_managed_video_model, managed_video_sync
             if is_managed_video_model(video_model):
@@ -204,6 +210,10 @@ class VideoDirectorAgent(AgentInterface):
                     canonical_audio_reference_url=runtime_map.get(str(audio_reference_url), audio_reference_url)
                     if audio_reference_url else None,
                     cancel_check=self.cancellation_check,
+                )
+                logger.info(
+                    "[video_generation] item done session=%s item=%s path=%s elapsed=%.1fs",
+                    sid, segment_id, os.path.basename(save_path), time.monotonic() - started,
                 )
                 return segment_id, save_path, None, None
             from models.video_client import VideoClient
@@ -236,9 +246,17 @@ class VideoDirectorAgent(AgentInterface):
                 short_edge=video_short_edge,
                 audio_reference_url=audio_reference_url,
             )
+            logger.info(
+                "[video_generation] item done session=%s item=%s path=%s elapsed=%.1fs",
+                sid, segment_id, os.path.basename(save_path), time.monotonic() - started,
+            )
             return segment_id, save_path, rewrite_result, None
         except Exception as e:
-            logger.error(f"Video gen failed for {segment_id}: {e}")
+            logger.error(
+                "[video_generation] item failed session=%s item=%s model=%s mode=%s error=%s",
+                sid, segment_id, video_model, video_generation_mode, str(e)[:300],
+                exc_info=True,
+            )
             if os.path.exists(save_path):
                 try:
                     os.remove(save_path)
@@ -666,6 +684,7 @@ class VideoDirectorAgent(AgentInterface):
 
     async def _process_auto(self, input_data: Dict, intervention: Optional[Dict]) -> Dict:
         """auto 路径：一次轻量入队整批片段，由统一调度器派发；不按单模型并发排队。"""
+        stage_started = time.monotonic()
         sid = input_data["session_id"]
         session_meta = self._session_meta(input_data)
         video_generation_mode = str(
@@ -699,9 +718,13 @@ class VideoDirectorAgent(AgentInterface):
         segments: List[dict] = []
         for episode in episodes:
             segments.extend(episode.get("segments", []))
+        video_clips = artifacts.get("video_generation", {}).get("clips", [])
+        logger.info(
+            "[video_generation] start dispatch=auto session=%s mode=%s owner=%s segments=%d existing_clips=%d",
+            sid, video_generation_mode, owner_login, len(segments), len(video_clips),
+        )
         if not segments:
             raise Exception("未找到分镜片段数据，请先完成阶段3")
-        video_clips = artifacts.get("video_generation", {}).get("clips", [])
         clip_map = {
             clip["id"]: clip for clip in video_clips if isinstance(clip, dict) and clip.get("id")
         }
@@ -718,6 +741,7 @@ class VideoDirectorAgent(AgentInterface):
 
         runtime = get_dispatch_runtime()
         if runtime is None:
+            logger.error("[video_generation] dispatch runtime unavailable session=%s", sid)
             raise RuntimeError("视频资源池调度尚未启动，不能执行 auto 生成")
         parameters = {
             "duration": video_duration,
@@ -733,6 +757,10 @@ class VideoDirectorAgent(AgentInterface):
             parameters=parameters,
         )
         if resolution.error:
+            logger.warning(
+                "[video_generation] pool resolve failed session=%s mode=%s explicit_profile=%s reason=%s",
+                sid, video_generation_mode, explicit_profile or "", resolution.error,
+            )
             raise RuntimeError(
                 f"video_dispatch_error:{resolution.error}: 无法为新执行选择兼容且就绪的资源池"
             )
@@ -746,6 +774,11 @@ class VideoDirectorAgent(AgentInterface):
         pool_runtime = runtime.service.runtime()
         profile = pool_runtime.profiles.get(str(resolution.contract.profile_id or ""))
         concurrency_cap = profile.max_concurrency_per_execution if profile else 8
+        logger.info(
+            "[video_generation] pool selected session=%s profile=%s revision=%s members=%s concurrency=%s",
+            sid, resolution.contract.profile_id, resolution.contract.revision,
+            ",".join(resolution.members) or "-", concurrency_cap,
+        )
         h3_segments = collect_segments(
             artifacts.get("storyboard", {}),
             model="",
@@ -767,6 +800,10 @@ class VideoDirectorAgent(AgentInterface):
                 continue
             seg_id = seg["segment_id"]
             if not regen_ids and self._list_versions(sid, seg_id):
+                logger.debug(
+                    "[video_generation] item skipped session=%s item=%s reason=already_generated",
+                    sid, seg_id,
+                )
                 continue
             clip = clip_map.get(seg_id)
             prompt_resolution = self._prompt_resolution(
@@ -802,6 +839,10 @@ class VideoDirectorAgent(AgentInterface):
                         "error_type": "missing_reference_images",
                         "error": "参考图缺失",
                     }
+                    logger.warning(
+                        "[video_generation] item skipped session=%s item=%s reason=missing_reference_images",
+                        sid, seg_id,
+                    )
                     continue
             else:
                 image_path = self._get_reference_image(sid, seg_id, scene_map)
@@ -810,6 +851,10 @@ class VideoDirectorAgent(AgentInterface):
                         "error_type": "missing_input_image",
                         "error": f"输入图缺失: {image_path}",
                     }
+                    logger.warning(
+                        "[video_generation] item skipped session=%s item=%s reason=missing_input_image image=%s",
+                        sid, seg_id, os.path.basename(image_path) if image_path else "",
+                    )
                     continue
             last_image_path = (
                 self._get_next_reference_image(sid, seg_index, segments, scene_map)
@@ -849,6 +894,10 @@ class VideoDirectorAgent(AgentInterface):
 
         clip_failures_map: Dict[str, dict] = dict(skipped_failures)
         if not items:
+            logger.info(
+                "[video_generation] nothing to enqueue session=%s targets=%d skipped=%d",
+                sid, len(targets), len(skipped_failures),
+            )
             self._report_progress("视频生成", "没有需要生成的片段", 95)
             return self._build_payload(
                 sid, segments, video_clips, {}, clip_failures_map
@@ -864,6 +913,10 @@ class VideoDirectorAgent(AgentInterface):
         publish_result = bool(self.execution_root) and os.path.realpath(
             self.execution_root
         ) == os.path.realpath(expected_root)
+        logger.info(
+            "[video_generation] enqueue session=%s items=%d profile=%s mode=%s",
+            sid, len(items), resolution.contract.profile_id, video_generation_mode,
+        )
         try:
             handle = runtime.generation.submit(
                 owner=owner,
@@ -884,8 +937,16 @@ class VideoDirectorAgent(AgentInterface):
             from core.video_dispatch_service import DispatchUnavailable
 
             if not isinstance(exc, DispatchUnavailable):
+                logger.exception(
+                    "[video_generation] enqueue failed session=%s items=%d",
+                    sid, len(items),
+                )
                 raise
             error_code = str(getattr(exc, "error_code", "queue_full"))
+            logger.warning(
+                "[video_generation] dispatch rejected session=%s code=%s items=%d reason=%s",
+                sid, error_code, len(items), str(exc)[:300],
+            )
             for item in items:
                 clip_failures_map[item.item_id] = {
                     "error_type": error_code,
@@ -904,18 +965,37 @@ class VideoDirectorAgent(AgentInterface):
                 sid, segments, video_clips, {}, clip_failures_map
             )
 
+        logger.info(
+            "[video_generation] dispatched session=%s batch=%s jobs=%s",
+            sid, handle.batch_id,
+            ",".join(f"{item_id}:{job_id}" for item_id, job_id in handle.job_ids.items()),
+        )
+
         done = 0
+        item_started: Dict[str, float] = {}
 
         def on_event(event: Dict) -> None:
             nonlocal done
             state = str(event.get("state") or "")
-            if state not in ("done", "failed"):
-                return
             seg_id = str(event.get("item_id") or "")
+            job_id = str(handle.job_ids.get(seg_id) or "")
+            if seg_id:
+                item_started.setdefault(seg_id, time.monotonic())
+            if state not in ("done", "failed"):
+                logger.info(
+                    "[video_generation] item state session=%s item=%s job=%s state=%s",
+                    sid, seg_id, job_id, state,
+                )
+                return
             done += 1
+            elapsed = time.monotonic() - item_started.get(seg_id, stage_started)
             percent = 5 + int(90 * done / max(1, len(items)))
             if state == "done":
                 save_path = str(event.get("save_path") or "")
+                logger.info(
+                    "[video_generation] item done session=%s item=%s job=%s elapsed=%.1fs path=%s",
+                    sid, seg_id, job_id, elapsed, os.path.basename(save_path),
+                )
                 versions = self._list_versions(sid, seg_id)
                 self._report_progress(
                     "视频生成",
@@ -938,6 +1018,12 @@ class VideoDirectorAgent(AgentInterface):
                 "error": str(error.get("reason") or error.get("error") or error)[:300],
             }
             clip_failures_map[seg_id] = marker
+            log = logger.info if marker["error_type"] == "cancelled" else logger.warning
+            log(
+                "[video_generation] item failed session=%s item=%s job=%s elapsed=%.1fs error_type=%s code=%s reason=%s",
+                sid, seg_id, job_id, elapsed, marker["error_type"],
+                str(error.get("error_code") or ""), marker["error"],
+            )
             self._report_progress(
                 "视频生成",
                 f"失败: {seg_id}",
@@ -959,12 +1045,31 @@ class VideoDirectorAgent(AgentInterface):
             + float(getattr(Config, "TIMEOUT_VIDEO", 10800) or 10800)
             + 600.0
         )
-        await run_in_threadpool(
-            runtime.generation.wait,
-            handle,
-            on_event=on_event,
-            cancel_check=self.cancellation_check,
-            timeout=wait_timeout,
+        logger.info(
+            "[video_generation] waiting session=%s items=%d timeout=%.0fs",
+            sid, len(items), wait_timeout,
+        )
+        try:
+            results = await run_in_threadpool(
+                runtime.generation.wait,
+                handle,
+                on_event=on_event,
+                cancel_check=self.cancellation_check,
+                timeout=wait_timeout,
+            )
+        except Exception:
+            logger.exception(
+                "[video_generation] wait aborted session=%s items=%d done=%d",
+                sid, len(items), done,
+            )
+            raise
+        states = [str((result or {}).get("state") or "") for result in (results or {}).values()]
+        succeeded = sum(1 for state in states if state == "succeeded")
+        cancelled = sum(1 for state in states if state == "cancelled")
+        failed = len(states) - succeeded - cancelled
+        logger.info(
+            "[video_generation] finished session=%s items=%d succeeded=%d failed=%d cancelled=%d elapsed=%.1fs",
+            sid, len(items), succeeded, failed, cancelled, time.monotonic() - stage_started,
         )
         self._report_progress("视频生成", "完成", 100)
         return self._build_payload(sid, segments, video_clips, {}, clip_failures_map)
@@ -1005,6 +1110,10 @@ class VideoDirectorAgent(AgentInterface):
         if dispatch_mode == "auto":
             return await self._process_auto(input_data, intervention)
         video_generation_mode, video_model = self._select_video_model(input_data, session_meta)
+        logger.info(
+            "[video_generation] start dispatch=manual session=%s mode=%s model=%s",
+            sid, video_generation_mode, video_model,
+        )
         self._managed_owner = str(input_data.get("_session_owner") or session_meta.get("owner") or "")
         self._managed_execution = str(current_call_context().get("execution_id") or f"{sid}-{uuid.uuid4().hex}")
         self._managed_runtime_map = dict(input_data.get("_runtime_map") or {})

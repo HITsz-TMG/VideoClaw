@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import logging
 import time
+from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -77,6 +79,92 @@ _qualification_test_runner = None
 def configure_qualification_test_runner(runner) -> None:
     global _qualification_test_runner
     _qualification_test_runner = runner
+
+
+def _admin_actor(user: Any) -> str:
+    return str(getattr(user, "login", "") or "unknown")
+
+
+def _log_pool_admin(
+    action: str,
+    user: Any,
+    target: str,
+    result: str = "ok",
+    *,
+    level: int = logging.INFO,
+    **fields: Any,
+) -> None:
+    parts = [
+        f"action={action}",
+        f"actor={_admin_actor(user)}",
+        f"target={target}",
+        f"result={result}",
+    ]
+    for key, value in fields.items():
+        if value is None:
+            continue
+        text = str(value)
+        if key == "reason":
+            text = text[:300]
+        parts.append(f"{key}={text}")
+    logger.log(level, "[video_pool_admin] %s", " ".join(parts))
+
+
+@contextmanager
+def _admin_action(action: str, user: Any, target: str):
+    try:
+        yield
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        missing = detail.get("missing") or detail.get("models") or []
+        reason = (
+            detail.get("reason")
+            or detail.get("message")
+            or (exc.detail if isinstance(exc.detail, str) else "")
+        )
+        _log_pool_admin(
+            action,
+            user,
+            target,
+            "rejected",
+            level=logging.WARNING,
+            error_code=detail.get("error_code") or detail.get("code") or exc.status_code,
+            reason=reason,
+            missing=",".join(str(item) for item in missing) or None,
+        )
+        raise
+    except Exception:
+        logger.exception(
+            "[video_pool_admin] action=%s actor=%s target=%s result=error",
+            action, _admin_actor(user), target,
+        )
+        raise
+
+
+def _reason_histogram(rows: List[dict]) -> str:
+    counts: Dict[str, int] = {}
+    for row in rows:
+        reason = str((row or {}).get("reason") or "unknown")
+        counts[reason] = counts.get(reason, 0) + 1
+    return ",".join(f"{reason}:{count}" for reason, count in sorted(counts.items()))
+
+
+def _pool_admin(action: str, target_key: Optional[str] = None, target: str = "-"):
+    """Wrap an admin endpoint so rejections and unexpected errors leave an audit line."""
+
+    def decorator(fn):
+        @wraps(fn)
+        async def wrapper(*args, **kwargs):
+            user = kwargs.get("user")
+            if user is None:
+                user = next((arg for arg in args if isinstance(arg, CurrentUser)), None)
+            resolved = kwargs.get(target_key) if target_key else target
+            with _admin_action(action, user, str(resolved or "-")):
+                return await fn(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
 
 
 def _pool_path() -> Path:
@@ -390,16 +478,21 @@ async def get_video_resource_diagnostics(
 
 @router.post("/api/video/resources/deleting/reconcile")
 async def reconcile_deleting_sources(
-    _: CurrentUser = Depends(require_admin),
+    user: CurrentUser = Depends(require_admin),
 ):
     from db.repositories.sessions import SessionRepo
 
     runtime = _dispatch_runtime()
-    result = await run_in_threadpool(
-        runtime.service.reconcile_pending_deletions,
-        lambda sid: SessionRepo().get(sid) is not None,
-    )
-    return result
+    with _admin_action("reconcile_deleting", user, "resources"):
+        result = await run_in_threadpool(
+            runtime.service.reconcile_pending_deletions,
+            lambda sid: SessionRepo().get(sid) is not None,
+        )
+        _log_pool_admin(
+            "reconcile_deleting", user, "resources",
+            restored=result.get("restored", 0), tombstoned=result.get("tombstoned", 0),
+        )
+        return result
 
 
 @router.post("/api/video/resources/quarantine/release")
@@ -409,28 +502,33 @@ async def release_video_quarantine(
 ):
     from db.repositories.video_dispatch import QuarantineReleaseConflict
 
-    try:
-        released = VideoDispatchRepo().release_quarantine(
-            resource_key=req.resource_key,
-            released_by=str(user.login),
-            reason=req.reason,
-            expected_attempt_id=req.expected_attempt_id,
-            expected_remote_job_id=req.expected_remote_job_id,
-            expected_submission_state=req.expected_submission_state,
-            force=bool(req.force),
+    with _admin_action("release_quarantine", user, req.resource_key):
+        try:
+            released = VideoDispatchRepo().release_quarantine(
+                resource_key=req.resource_key,
+                released_by=str(user.login),
+                reason=req.reason,
+                expected_attempt_id=req.expected_attempt_id,
+                expected_remote_job_id=req.expected_remote_job_id,
+                expected_submission_state=req.expected_submission_state,
+                force=bool(req.force),
+            )
+        except QuarantineReleaseConflict as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "quarantine_release_conflict",
+                    "error_code": exc.code,
+                    "reason": exc.reason,
+                },
+            ) from exc
+        if released is None:
+            raise HTTPException(status_code=404, detail="quarantined resource not found")
+        _log_pool_admin(
+            "release_quarantine", user, req.resource_key,
+            attempt_id=req.expected_attempt_id or "", force=bool(req.force),
         )
-    except QuarantineReleaseConflict as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "quarantine_release_conflict",
-                "error_code": exc.code,
-                "reason": exc.reason,
-            },
-        ) from exc
-    if released is None:
-        raise HTTPException(status_code=404, detail="quarantined resource not found")
-    return released
+        return released
 
 
 @router.post("/api/video/resources/quarantine/release-safe")
@@ -439,45 +537,51 @@ async def release_safe_quarantine(
     user: CurrentUser = Depends(require_admin),
 ):
     """批量只释放确定未 POST 的 prepared 隔离槽。"""
-    if not req.confirmed:
-        raise HTTPException(
-            status_code=400,
-            detail={"code": "confirmation_required", "reason": "批量释放必须显式确认"},
-        )
     from db.repositories.video_dispatch import QuarantineReleaseConflict
 
-    repo = VideoDispatchRepo()
-    released = []
-    skipped = []
-    for row in repo.list_quarantined():
-        if row.get("remote_job_id"):
-            skipped.append({"resource_key": row.get("resource_key"), "reason": "remote_job_id_present"})
-            continue
-        if str(row.get("submission_state") or "") != "prepared":
-            skipped.append({
-                "resource_key": row.get("resource_key"),
-                "reason": "not_prepared",
-                "submission_state": row.get("submission_state"),
-            })
-            continue
-        try:
-            result = repo.release_quarantine(
-                resource_key=str(row.get("resource_key") or ""),
-                released_by=str(user.login),
-                reason=req.reason or "管理员批量释放无远端 ID 的 prepared 隔离槽",
-                expected_attempt_id=row.get("active_attempt_id"),
-                expected_remote_job_id=None,
-                expected_submission_state="prepared",
-                force=False,
+    with _admin_action("release_quarantine_safe", user, "quarantine"):
+        if not req.confirmed:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "confirmation_required", "reason": "批量释放必须显式确认"},
             )
-        except QuarantineReleaseConflict as exc:
-            skipped.append({"resource_key": row.get("resource_key"), "reason": exc.code})
-            continue
-        if result is None:
-            skipped.append({"resource_key": row.get("resource_key"), "reason": "not_found"})
-        else:
-            released.append(result)
-    return {"released": released, "skipped": skipped}
+        repo = VideoDispatchRepo()
+        released = []
+        skipped = []
+        for row in repo.list_quarantined():
+            if row.get("remote_job_id"):
+                skipped.append({"resource_key": row.get("resource_key"), "reason": "remote_job_id_present"})
+                continue
+            if str(row.get("submission_state") or "") != "prepared":
+                skipped.append({
+                    "resource_key": row.get("resource_key"),
+                    "reason": "not_prepared",
+                    "submission_state": row.get("submission_state"),
+                })
+                continue
+            try:
+                result = repo.release_quarantine(
+                    resource_key=str(row.get("resource_key") or ""),
+                    released_by=str(user.login),
+                    reason=req.reason or "管理员批量释放无远端 ID 的 prepared 隔离槽",
+                    expected_attempt_id=row.get("active_attempt_id"),
+                    expected_remote_job_id=None,
+                    expected_submission_state="prepared",
+                    force=False,
+                )
+            except QuarantineReleaseConflict as exc:
+                skipped.append({"resource_key": row.get("resource_key"), "reason": exc.code})
+                continue
+            if result is None:
+                skipped.append({"resource_key": row.get("resource_key"), "reason": "not_found"})
+            else:
+                released.append(result)
+        _log_pool_admin(
+            "release_quarantine_safe", user, "quarantine",
+            released=len(released), skipped=len(skipped),
+            skipped_reasons=_reason_histogram(skipped) or "-",
+        )
+        return {"released": released, "skipped": skipped}
 
 
 @router.get("/api/video/resources/summary")
@@ -504,58 +608,68 @@ async def get_video_resources(_: CurrentUser = Depends(get_current_user)):
 @router.put("/api/video/profiles")
 async def save_video_profiles(
     req: PoolSaveRequest,
-    _: CurrentUser = Depends(require_admin),
+    user: CurrentUser = Depends(require_admin),
 ):
-    if not req.expected_revision:
-        raise HTTPException(status_code=400, detail="expected_revision is required")
-    providers, models = _registries()
-    try:
-        previous = _snapshot()
-        snapshot = write_pool_config(
-            _pool_path(),
-            req.values,
-            expected_revision=req.expected_revision,
-            providers=providers,
-            models=models,
-        )
-    except InFlightConfigConflict as exc:
-        raise HTTPException(status_code=409, detail=exc.payload()) from exc
-    except PoolConfigConflict as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except VideoPoolConfigError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    disabled = [
-        str(row.get("id"))
-        for row in previous.data.get("video_profiles") or []
-        if row.get("enabled", True)
-        and any(
-            str(candidate.get("id")) == str(row.get("id")) and not candidate.get("enabled", True)
-            for candidate in snapshot.data.get("video_profiles") or []
-        )
-    ]
-    stopped_queued = {}
-    if disabled:
-        from core.video_dispatch_runtime import get_dispatch_runtime
+    with _admin_action("save_profiles", user, "profiles"):
+        if not req.expected_revision:
+            raise HTTPException(status_code=400, detail="expected_revision is required")
+        providers, models = _registries()
+        try:
+            previous = _snapshot()
+            snapshot = write_pool_config(
+                _pool_path(),
+                req.values,
+                expected_revision=req.expected_revision,
+                providers=providers,
+                models=models,
+            )
+        except InFlightConfigConflict as exc:
+            raise HTTPException(status_code=409, detail=exc.payload()) from exc
+        except PoolConfigConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except VideoPoolConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        disabled = [
+            str(row.get("id"))
+            for row in previous.data.get("video_profiles") or []
+            if row.get("enabled", True)
+            and any(
+                str(candidate.get("id")) == str(row.get("id")) and not candidate.get("enabled", True)
+                for candidate in snapshot.data.get("video_profiles") or []
+            )
+        ]
+        stopped_queued = {}
+        if disabled:
+            from core.video_dispatch_runtime import get_dispatch_runtime
 
-        runtime = get_dispatch_runtime()
-        if runtime is not None:
-            for profile_id in disabled:
-                stopped_queued[profile_id] = runtime.service.fail_profile_queued(profile_id)
-    return {"config_revision": snapshot.revision, "saved": True, "stopped_queued": stopped_queued}
+            runtime = get_dispatch_runtime()
+            if runtime is not None:
+                for profile_id in disabled:
+                    stopped_queued[profile_id] = runtime.service.fail_profile_queued(profile_id)
+        _log_pool_admin(
+            "save_profiles", user, "profiles",
+            revision=snapshot.revision,
+            disabled_profiles=",".join(disabled) or "-",
+            stopped_queued=sum(int(value or 0) for value in stopped_queued.values()),
+        )
+        return {"config_revision": snapshot.revision, "saved": True, "stopped_queued": stopped_queued}
 
 
 @router.post("/api/video/profiles/reload")
-async def reload_video_profiles(_: CurrentUser = Depends(require_admin)):
-    try:
-        snapshot = _snapshot()
-    except InFlightConfigConflict as exc:
-        raise HTTPException(status_code=409, detail=exc.payload()) from exc
-    except VideoPoolConfigError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"config_revision": snapshot.revision, "reloaded": True}
+async def reload_video_profiles(user: CurrentUser = Depends(require_admin)):
+    with _admin_action("reload_profiles", user, "profiles"):
+        try:
+            snapshot = _snapshot()
+        except InFlightConfigConflict as exc:
+            raise HTTPException(status_code=409, detail=exc.payload()) from exc
+        except VideoPoolConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _log_pool_admin("reload_profiles", user, "profiles", revision=snapshot.revision)
+        return {"config_revision": snapshot.revision, "reloaded": True}
 
 
 @router.post("/api/video/instances/{instance_id}/qualify")
+@_pool_admin("qualify_instance", "instance_id")
 async def qualify_video_instance(
     instance_id: str,
     req: QualifyRequest,
@@ -746,6 +860,14 @@ async def qualify_video_instance(
         resource_key=evidence.resource_key,
         evidence=evidence.to_dict(),
     )
+    _log_pool_admin(
+        "qualify_instance", user, instance_id,
+        revision=snapshot.revision,
+        checks=",".join(f"{name}:{'ok' if passed else 'fail'}" for name, passed in sorted(checks.items())),
+        coverage=observation.coverage,
+        generate_test=bool(req.generate_test),
+        exclusive_declaration=bool(req.exclusive_declaration),
+    )
     return {
         "instance_id": instance_id,
         "qualified": True,
@@ -773,9 +895,10 @@ async def get_async_impact(_: CurrentUser = Depends(require_admin)):
 
 
 @router.post("/api/video/models/async-impact/confirm")
+@_pool_admin("confirm_async_impact", target="models")
 async def confirm_async_impact(
     req: AsyncConfirmRequest,
-    _: CurrentUser = Depends(require_admin),
+    user: CurrentUser = Depends(require_admin),
 ):
     snapshot = _snapshot()
     providers, models = _registries()
@@ -806,6 +929,10 @@ async def confirm_async_impact(
         providers=providers,
         confirmed_models=set(updated),
     )
+    _log_pool_admin(
+        "confirm_async_impact", user, "models",
+        revision=snapshot.revision, models=len(updated),
+    )
     return {
         "config_revision": snapshot.revision,
         "confirmed_models": updated,
@@ -814,24 +941,34 @@ async def confirm_async_impact(
 
 
 @router.post("/api/video/profiles/{profile_id}/drain")
+@_pool_admin("drain_profile", "profile_id")
 async def drain_video_profile(
-    profile_id: str, _: CurrentUser = Depends(require_admin)
+    profile_id: str, user: CurrentUser = Depends(require_admin)
 ):
     runtime = _dispatch_runtime()
-    return await run_in_threadpool(runtime.service.drain_profile, profile_id)
+    result = await run_in_threadpool(runtime.service.drain_profile, profile_id)
+    _log_pool_admin(
+        "drain_profile", user, profile_id,
+        draining=result.get("draining"), stopped_queued=result.get("stopped_queued", 0),
+    )
+    return result
 
 
 @router.post("/api/video/profiles/{profile_id}/undrain")
+@_pool_admin("undrain_profile", "profile_id")
 async def undrain_video_profile(
-    profile_id: str, _: CurrentUser = Depends(require_admin)
+    profile_id: str, user: CurrentUser = Depends(require_admin)
 ):
     runtime = _dispatch_runtime()
-    return await run_in_threadpool(runtime.service.undrain_profile, profile_id)
+    result = await run_in_threadpool(runtime.service.undrain_profile, profile_id)
+    _log_pool_admin("undrain_profile", user, profile_id, draining=result.get("draining"))
+    return result
 
 
 @router.post("/api/video/instances/{instance_id}/drain")
+@_pool_admin("drain_instance", "instance_id")
 async def drain_video_instance(
-    instance_id: str, _: CurrentUser = Depends(require_admin)
+    instance_id: str, user: CurrentUser = Depends(require_admin)
 ):
     snapshot = _snapshot()
     profile_ids = [
@@ -844,15 +981,23 @@ async def drain_video_instance(
         runtime.service.drain_instance, instance_id, profile_ids
     )
     result["profile_ids"] = profile_ids
+    _log_pool_admin(
+        "drain_instance", user, instance_id,
+        profiles=",".join(profile_ids) or "-",
+        draining=result.get("draining"), stopped_queued=result.get("stopped_queued", 0),
+    )
     return result
 
 
 @router.post("/api/video/instances/{instance_id}/undrain")
+@_pool_admin("undrain_instance", "instance_id")
 async def undrain_video_instance(
-    instance_id: str, _: CurrentUser = Depends(require_admin)
+    instance_id: str, user: CurrentUser = Depends(require_admin)
 ):
     runtime = _dispatch_runtime()
-    return await run_in_threadpool(runtime.service.undrain_instance, instance_id)
+    result = await run_in_threadpool(runtime.service.undrain_instance, instance_id)
+    _log_pool_admin("undrain_instance", user, instance_id, draining=result.get("draining"))
+    return result
 
 
 @router.get("/api/video/postprocess/reviews")
@@ -865,6 +1010,7 @@ async def list_postprocess_reviews(
 
 
 @router.post("/api/video/postprocess/reviews/{attempt_id}/retry")
+@_pool_admin("postprocess_retry", "attempt_id")
 async def retry_postprocess_review(
     attempt_id: str, req: PostprocessReviewRequest, user: CurrentUser = Depends(require_admin),
 ):
@@ -872,10 +1018,15 @@ async def retry_postprocess_review(
 
     runtime = _dispatch_runtime()
     try:
-        return await run_in_threadpool(
+        result = await run_in_threadpool(
             runtime.service.retry_needs_review, attempt_id=attempt_id,
             actor=str(user.login), reason=req.reason.strip(),
         )
+        _log_pool_admin(
+            "postprocess_retry", user, attempt_id,
+            reason=req.reason.strip()[:300], result_state=result.get("postprocess_state", ""),
+        )
+        return result
     except PostprocessReviewError as exc:
         raise HTTPException(
             status_code=exc.status_code,
@@ -884,6 +1035,7 @@ async def retry_postprocess_review(
 
 
 @router.post("/api/video/postprocess/reviews/{attempt_id}/abandon")
+@_pool_admin("postprocess_abandon", "attempt_id")
 async def abandon_postprocess_review(
     attempt_id: str, req: PostprocessReviewRequest, user: CurrentUser = Depends(require_admin),
 ):
@@ -891,10 +1043,15 @@ async def abandon_postprocess_review(
 
     runtime = _dispatch_runtime()
     try:
-        return await run_in_threadpool(
+        result = await run_in_threadpool(
             runtime.service.abandon_needs_review, attempt_id=attempt_id,
             actor=str(user.login), reason=req.reason.strip(),
         )
+        _log_pool_admin(
+            "postprocess_abandon", user, attempt_id,
+            reason=req.reason.strip()[:300], result_state=result.get("postprocess_state", ""),
+        )
+        return result
     except PostprocessReviewError as exc:
         raise HTTPException(
             status_code=exc.status_code,
@@ -903,15 +1060,25 @@ async def abandon_postprocess_review(
 
 
 @router.post("/api/video/dispatch/stop")
-async def stop_video_dispatch(_: CurrentUser = Depends(require_admin)):
+@_pool_admin("dispatch_stop", target="dispatch")
+async def stop_video_dispatch(user: CurrentUser = Depends(require_admin)):
     runtime = _dispatch_runtime()
-    return await run_in_threadpool(runtime.service.stop_all)
+    result = await run_in_threadpool(runtime.service.stop_all)
+    _log_pool_admin(
+        "dispatch_stop", user, "dispatch",
+        dispatch_enabled=result.get("dispatch_enabled", False),
+        stopped_queued=result.get("stopped_queued", 0),
+    )
+    return result
 
 
 @router.post("/api/video/dispatch/resume")
-async def resume_video_dispatch(_: CurrentUser = Depends(require_admin)):
+@_pool_admin("dispatch_resume", target="dispatch")
+async def resume_video_dispatch(user: CurrentUser = Depends(require_admin)):
     runtime = _dispatch_runtime()
-    return await run_in_threadpool(runtime.service.resume_all)
+    result = await run_in_threadpool(runtime.service.resume_all)
+    _log_pool_admin("dispatch_resume", user, "dispatch", dispatch_enabled=result.get("dispatch_enabled"))
+    return result
 
 
 @router.post("/api/video/jobs/{job_id}/cancel")

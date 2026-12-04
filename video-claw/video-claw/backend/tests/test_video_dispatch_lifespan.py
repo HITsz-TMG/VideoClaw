@@ -1,6 +1,8 @@
 """4.11：应用 lifespan 启动/停止受管调度运行时。"""
 from __future__ import annotations
 
+import logging
+
 import pytest
 from config import settings
 from fastapi.testclient import TestClient
@@ -77,3 +79,12 @@ def test_lifespan_recovers_queued_jobs_before_start(monkeypatch, enabled):
         assert job is not None
         assert job["state"] == "failed"
         assert (job.get("error_json") or {}).get("error_code") == ("interrupted" if enabled else "dispatch_disabled")
+
+
+def test_logging_listener_survives_second_lifespan(capsys):
+    # lifespan 启动会重建 logging handler，caplog 的 handler 会被清掉，因此这里用 capsys 看真实 stdout。
+    with TestClient(app):
+        pass
+    with TestClient(app):
+        logging.getLogger("vc.lifecycle").info("second-lifespan-marker")
+    assert "second-lifespan-marker" in capsys.readouterr().out

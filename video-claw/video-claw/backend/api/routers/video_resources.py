@@ -868,10 +868,30 @@ async def qualify_video_instance(
         generate_test=bool(req.generate_test),
         exclusive_declaration=bool(req.exclusive_declaration),
     )
+    # 资格检查成功（ready）后自动恢复全局派发：管理员此前可能为维护停用过调度，
+    # 实例重新就绪后不应继续要求所有用户等待手动恢复。停止状态是持久化标志，
+    # 必须显式 resume_all 才能清除。失败不回滚资格，只记录日志待管理员重试。
+    dispatch_resumed = False
+    service = getattr(runtime, "service", None)
+    if getattr(service, "stopped", False):
+        try:
+            await run_in_threadpool(service.resume_all)
+            dispatch_resumed = True
+            _log_pool_admin(
+                "dispatch_resume", user, "dispatch",
+                trigger="qualify_instance", instance_id=instance_id,
+            )
+        except Exception:  # noqa: BLE001 - 资格已保存，恢复失败不反转本次结果
+            logger.warning(
+                "video qualification: auto resume dispatch failed; instance=%s",
+                instance_id,
+                exc_info=True,
+            )
     return {
         "instance_id": instance_id,
         "qualified": True,
         "config_revision": snapshot.revision,
+        "dispatch_resumed": dispatch_resumed,
         "evidence": evidence.to_dict(),
     }
 

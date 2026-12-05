@@ -37,6 +37,7 @@ import { assessPromptRewrite } from '@/lib/promptRewriteQuality';
 import ModelFallbackDialog from './ModelFallbackDialog';
 import HomePage, { type ProjectParams } from './HomePage';
 import { fetchVideoProfiles } from '@/lib/videoPools';
+import { buildWorkflowUrl } from '@/lib/workflowUrl.mjs';
 import { useIdentity } from '@/lib/identityGuard';
 import {
   ScriptStage,
@@ -346,6 +347,8 @@ export default function WorkflowPanel() {
   // 手动模式确认剧本前的站内提示；取消时不改变执行链状态。
   const [scriptConfirmStage, setScriptConfirmStage] = useState<string | null>(null);
   const [dispatchNotice, setDispatchNotice] = useState('');
+  // cast 后台重解析完成信号：角色/场景 artifact 不随 scriptControl 刷新，需要额外拉一次快照。
+  const [castReparseSettled, setCastReparseSettled] = useState(0);
   const [modelConfigError, setModelConfigError] = useState('');
   // 用于顶栏流程图状态判断
   const [currentStageFromSession, setCurrentStageFromSession] = useState<string | null>(null);
@@ -386,17 +389,32 @@ export default function WorkflowPanel() {
   }, [stageOrder, stageStates, referenceHealth]);
 
   useEffect(() => {
-    fetchVideoProfiles()
-      .then(payload => {
+    const refreshDispatchNotice = async () => {
+      try {
+        const payload = await fetchVideoProfiles();
         if (payload.dispatch_stopped || !payload.dispatch_enabled) {
-          setDispatchNotice('视频自动调度已停用；新执行需等待管理员恢复或改用手动模式。');
+          setDispatchNotice('视频资源拥堵，请稍后再试');
         } else if (!payload.profiles.some(p => p.dispatchable)) {
           setDispatchNotice('暂无就绪的视频资源池；自动模式会提示配置引导。');
         } else {
           setDispatchNotice('');
         }
-      })
-      .catch(() => setDispatchNotice(''));
+      } catch {
+        // 后端短暂不可达时保留上一条提示，避免提示在“有/无”之间闪烁。
+      }
+    };
+    void refreshDispatchNotice();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void refreshDispatchNotice();
+    };
+    const timer = window.setInterval(onVisible, 30000);
+    window.addEventListener('focus', onVisible);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onVisible);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, []);
   // 超时态“停止任务”失败反馈（后端不可达时保留横幅不静默清除，tasks 4.3）
   const [timeoutStopError, setTimeoutStopError] = useState<string | null>(null);
@@ -568,6 +586,7 @@ export default function WorkflowPanel() {
         const active = control.reparse && ['pending', 'running', 'superseded'].includes(control.reparse.status);
         if (!active) {
           pollRef.current.delete(key);
+          setCastReparseSettled(value => value + 1);
           return;
         }
       } catch {
@@ -650,6 +669,15 @@ export default function WorkflowPanel() {
     }
   }, [applyStatusMapToStages, commitSessionView, commitStageStates, owns, stageOrder, stagesReady, syncScriptControl]);
 
+  // cast 重解析完成后，人物/场景产物不会随 scriptControl 一起到达；主动取一次权威快照，
+  // 让角色/场景页自动显示新清单，无需用户手动刷新。
+  useEffect(() => {
+    if (!castReparseSettled) return;
+    const sid = sessionRef.current;
+    if (!sid) return;
+    void resyncSessionView(ownerRef.current, sid, { refreshArtifacts: true });
+  }, [castReparseSettled, resyncSessionView]);
+
   /**
    * 写入回调专用的同步入口：本回调在 `await` 之后才跑，它携带的 `token` 是发起写入那次
    * 渲染的归属快照（不现读 ref），因此“切走再切回同一会话”这种 sid 相同但 gen 已变的
@@ -687,6 +715,7 @@ export default function WorkflowPanel() {
     setModelConfigError('');
     setModelFallback(null);
     setScriptConfirmStage(null);
+    setCastReparseSettled(0);
     setActiveStage(null);
     setIsRunning(false);
     stoppedRef.current = false;
@@ -898,9 +927,8 @@ export default function WorkflowPanel() {
     const token = resetSessionView(sid);
     setSessionLoading(true);
     setSessionLoadError(null);
-    // 更新 URL 参数（包含阶段）
-    const stageParam = targetStage ? `&stage=${targetStage}` : '';
-    router.push(`/?session=${sid}${stageParam}`);
+    // 更新 URL 参数（包含阶段与外部 User 参数）
+    router.push(buildWorkflowUrl(searchParams.toString(), sid, targetStage));
     try {
       let status: ProjectStatusSnapshot;
       try {
@@ -918,9 +946,13 @@ export default function WorkflowPanel() {
       const allStatusStages = Object.keys(stMap);
       const currentStage = status.current_stage;
 
-      // 保存到 state 供顶栏流程图使用
-      const completedStages = allStatusStages.filter(k => ["completed", "session_completed"].includes(stMap[k]));
-      commitSessionView(token, { currentStage: currentStage || null, completedStages });
+      // 保存到 state 供顶栏流程图使用。current_stage/completed 里可能混有 init 等内部键，
+      // 必须先按已知工作流阶段过滤，否则新会话会被恢复成非法 activeStage（页面空白）。
+      const completedStages = allStatusStages.filter(
+        k => ALL_stageOrder.includes(k) && ["completed", "session_completed"].includes(stMap[k])
+      );
+      const knownCurrentStage = currentStage && ALL_stageOrder.includes(currentStage) ? currentStage : null;
+      commitSessionView(token, { currentStage: knownCurrentStage, completedStages });
 
       // 仅处理已知工作流阶段（按全量已知集合，覆盖尚未 resolve 的可选注入阶段；
       // status map 里的 init 等内部键不在 ALL_stageOrder 中，仍会被跳过避免无谓 404）
@@ -1014,16 +1046,24 @@ export default function WorkflowPanel() {
         });
       }
 
-      // 确定要显示的阶段（优先使用 URL 中的目标阶段）
+      // 确定要显示的阶段（优先使用 URL 中的目标阶段；current_stage 已过滤内部键）
       let finalStage = targetStage;
       if (!finalStage) {
-        finalStage = currentStage || (completedStages.length > 0 ? completedStages[completedStages.length - 1] : stageOrder[0]);
+        finalStage = knownCurrentStage || (completedStages.length > 0 ? completedStages[completedStages.length - 1] : stageOrder[0]);
       }
       commitSessionView(token, { activeStage: finalStage });
       // 整体替换：仅当确实换了会话才会走到这里（同 sid 已走上面的早退），
       // 它会把 SSE 驱动的进度打回后端快照值——属预期且已记入 design D7 的闪烁说明。
       commitStageStates(token, () => newStates);
       setSessionLoading(false);
+
+      // 载入完成后把目标阶段写回 URL：从历史/侧栏进入时 URL 只有 session，
+      // 这里补上 stage，使刷新与分享能恢复同一阶段。
+      if (finalStage && ALL_stageOrder.includes(finalStage)) {
+        if (searchParams.get('session') !== sid || searchParams.get('stage') !== finalStage) {
+          router.replace(buildWorkflowUrl(searchParams.toString(), sid, finalStage));
+        }
+      }
 
       // 轮询正在执行的阶段；后台单卡重生成时阶段可能不是 running，但 item 会是 running。
       // 遍历必须基于会话状态里实际出现的阶段（用 ALL_stageOrder 过滤 init 等内部键），
@@ -1050,7 +1090,7 @@ export default function WorkflowPanel() {
   const handleStageClick = (stage: string) => {
     setActiveStage(stage);
     if (sessionId) {
-      router.push(`/?session=${sessionId}&stage=${stage}`);
+      router.push(buildWorkflowUrl(searchParams.toString(), sessionId, stage));
     }
   };
 
@@ -1080,6 +1120,25 @@ export default function WorkflowPanel() {
     // 闭包隔代带来的陈旧 state 读取已由归属令牌接管：入口判定走 sessionRef，写入走 owns()。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
+
+  // 阶段自动推进/恢复后，把 URL 同步为当前会话 + 当前阶段；保留 User 等外部参数。
+  // 已一致时不写，避免 router.replace -> searchParams 变化 -> 再同步的循环。
+  useEffect(() => {
+    if (sessionLoading) return;
+    // sessionId 为空时不要清 URL 上的 session：初始载入的 session 参数尚未被
+    // handleResumeProject 接管，提前清掉会让它永远载不进来。首页跳转由
+    // handleGoHome 自己构造无 session 的 URL。
+    if (!sessionId) return;
+    const urlSession = searchParams.get('session');
+    // URL 没有 session（回首页）或指向另一个 session（切会话）时，导航意图优先：
+    // 这里只做“同一会话的 stage 补写”，否则会把刚清掉的 session 又写回去。
+    if (urlSession !== sessionId) return;
+    const urlStage = activeStage && ALL_stageOrder.includes(activeStage) ? activeStage : null;
+    const stageMismatch = Boolean(urlStage) && searchParams.get('stage') !== urlStage;
+    if (stageMismatch) {
+      router.replace(buildWorkflowUrl(searchParams.toString(), sessionId, urlStage));
+    }
+  }, [activeStage, router, searchParams, sessionId, sessionLoading]);
 
   // 页面加载时从后端获取历史记录
   useEffect(() => {
@@ -2245,6 +2304,9 @@ export default function WorkflowPanel() {
       } else if (stageStatus === 'completed' || stageStatus === 'session_completed') {
         commitStageState(token, stageId, { status: 'completed', progress: 100 });
       }
+      // 阶段执行结束后统一取一次权威快照：后台 cast 重解析/下游阶段可能已更新，
+      // 避免用户必须手动刷新才能看到新人物、场景或图片。
+      await resyncSessionView(token, sessionId, { refreshArtifacts: true });
     } catch (error: unknown) {
       if (isInterruptedError(error)) {
         await syncAfterStreamLoss(token, sessionId, stageId);
@@ -2340,6 +2402,7 @@ export default function WorkflowPanel() {
         commitStageState(token, stageId, { status: 'waiting' });
         commitSessionView(token, { activeStage: stageId });
       }
+      await resyncSessionView(token, sessionId, { refreshArtifacts: true });
     } catch (error: unknown) {
       if (isInterruptedError(error)) {
         await syncAfterStreamLoss(token, sessionId, stageId);
@@ -2361,9 +2424,9 @@ export default function WorkflowPanel() {
   }, [activeStage, handleRegenerate]);
 
   const handleGoHome = () => {
-    // 回主界面 MUST 走统一复位（tasks 2.2）：不清则顶栏仍按 hasSession 保留上一会话元素
+    // 回主界面 MUST 走统一复位（tasks 2.2）：不清则顶栏仍按 hasSession 保留上一会话元素。
     resetSessionView(null);
-    router.push('/');
+    router.push(buildWorkflowUrl(searchParams.toString(), null));
   };
 
   // 载入失败后的重试：失败态下 handleResumeProject 的同会话早退已被 sessionLoadError 跳过，

@@ -8,6 +8,7 @@ import { useEffect, useState, type CSSProperties } from 'react';
 import { clearTempCache, fetchPipelineTasks, fetchSandboxTasks, fetchSessions, type PipelineTask, type SandboxTask, type SessionSummary } from '@/lib/workflowApi';
 import { useIdentity } from '@/lib/identityGuard';
 import { PIPELINE_UNAVAILABLE_MESSAGE, isPipelineAvailable, isPipelineHidden } from '@/lib/pipelineAvailability';
+import { withPreservedUser } from '@/lib/workflowUrl.mjs';
 import { useEnabledStagesResult } from './TopBar';
 
 interface NavItem {
@@ -84,7 +85,7 @@ function projectTaskFromSession(session: SessionSummary, enabledStages: string[]
   const runningStage = Object.keys(statusMap).find(key => statusMap[key] === 'running');
   return {
     id: `project-${session.id || ''}`,
-    href: `/?session=${encodeURIComponent(session.id || '')}`,
+    href: `/?session=${encodeURIComponent(session.id || '')}${runningStage ? `&stage=${encodeURIComponent(runningStage)}` : ''}`,
     title: session.idea || session.id || '',
     scope: runningStage ? `主流程 · ${runningStage}` : '主流程',
     status: 'running',
@@ -301,7 +302,7 @@ function SidebarTaskPanels({ currentPath }: { currentPath: string }) {
   }, [dismissedCompleted]);
 
   const handleRunningClick = (task: RunningTaskItem) => {
-    router.push(task.href);
+    router.push(withPreservedUser(task.href, window.location.search));
   };
 
   const handleCompletedClick = (task: RunningTaskItem) => {
@@ -310,7 +311,7 @@ function SidebarTaskPanels({ currentPath }: { currentPath: string }) {
     saveDismissedCompletedTasks(next);
     setDismissedCompleted(next);
     setCompletedTasks(current => current.filter(item => item.id !== task.id));
-    router.push(task.href);
+    router.push(withPreservedUser(task.href, window.location.search));
   };
 
   return (
@@ -344,6 +345,16 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const [clearingCache, setClearingCache] = useState(false);
   const [unavailableFeature, setUnavailableFeature] = useState('');
   const { login, isAdmin } = useIdentity();
+  // 保留引导写入的 User 参数；延后到微任务避免 effect 内同步 setState 触发级联渲染。
+  // 不能只依赖 pathname：同页仅 query 变化（例如进入 session）也要刷新，否则会拿着旧 User。
+  const [externalSearch, setExternalSearch] = useState('');
+  useEffect(() => {
+    queueMicrotask(() => {
+      const next = window.location.search;
+      setExternalSearch(prev => (prev === next ? prev : next));
+    });
+  });
+  const withUser = (href: string) => withPreservedUser(href, externalSearch);
 
   useEffect(() => {
     // 延后到微任务执行：effect 体内同步 setState 会触发级联渲染（react-hooks/set-state-in-effect）
@@ -395,7 +406,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               return (
                 <Link
                   key={item.href}
-                  href={item.href}
+                  href={withUser(item.href)}
                   onClick={event => {
                     if (!unavailable) return;
                     event.preventDefault();
@@ -428,7 +439,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                           type="button"
                           onClick={() => {
                             setSettingsMenuOpen(false);
-                            router.push(SETTINGS_ITEM.href);
+                            router.push(withUser(SETTINGS_ITEM.href));
                           }}
                           className="flex h-10 w-full items-center gap-2 rounded-lg px-3 text-left text-sm font-medium text-gray-600 hover:bg-blue-50 hover:text-blue-600"
                         >

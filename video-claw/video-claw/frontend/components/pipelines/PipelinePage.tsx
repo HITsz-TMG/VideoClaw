@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
+import { withPreservedUser } from '@/lib/workflowUrl.mjs';
 import {
   AlertCircle,
   ArrowRight,
@@ -1129,7 +1130,7 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
             <h1 className="text-base font-semibold text-amber-900">{title}</h1>
             <p className="mt-2 text-sm text-amber-800">{PIPELINE_UNAVAILABLE_MESSAGE}</p>
             <Link
-              href="/"
+              href={withPreservedUser('/', searchParams.toString())}
               className="mt-5 inline-flex items-center gap-1.5 rounded-xl bg-blue-500 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-600"
             >
               返回首页

@@ -1683,7 +1683,25 @@ class ScriptWriterAgent(AgentInterface):
                         expected_numbers,
                         fallback_numbers,
                     )
-            
+
+            all_episodes, _ = script_revision.normalize_scene_character_lines(
+                all_episodes, all_characters
+            )
+            # meta.original_text 是分镜/参考图的正文基线，必须与分集正文用同一套
+            # 权威名归一化，否则页面显示李大海、下游仍读到李经理。
+            full_script_text, cast_line_changes = script_revision.normalize_script_text(
+                full_script_text, all_characters
+            )
+            if cast_line_changes.get("modified"):
+                logger.info(
+                    "[ScriptWriter] scene character lines normalized: scenes=%s removed=%s added=%s rewritten=%s unmatched_speakers=%s",
+                    cast_line_changes.get("scenes"),
+                    cast_line_changes.get("removed"),
+                    cast_line_changes.get("added"),
+                    cast_line_changes.get("rewritten"),
+                    cast_line_changes.get("unmatched_speakers"),
+                )
+
             final_json = {
                 "project_id": f"proj_{sid}",
                 "session_id": sid,

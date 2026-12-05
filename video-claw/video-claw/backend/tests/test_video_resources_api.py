@@ -286,6 +286,101 @@ def test_qualify_rejects_unconfirmed_async_model(client, monkeypatch, tmp_path):
         _clear_resource_state()
 
 
+def test_qualify_ready_auto_resumes_stopped_dispatch(client, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from core.video_instance_probe import ProbeObservation
+
+    _install_vllm(monkeypatch, tmp_path)
+    admin = {"X-User-Login-Name": "admin"}
+    confirmed = client.post(
+        "/api/video/models/async-impact/confirm",
+        json={"model_ids": ["vllm-model"]},
+        headers=admin,
+    )
+    assert confirmed.status_code == 200, confirmed.text
+
+    class FakeService:
+        def __init__(self):
+            self._stopped = True
+            self.resumed = 0
+
+        @property
+        def stopped(self):
+            return self._stopped
+
+        def resume_all(self):
+            self._stopped = False
+            self.resumed += 1
+            return {"dispatch_enabled": True}
+
+    service = FakeService()
+    service.probe_service = SimpleNamespace(
+        check=lambda instance: ProbeObservation(
+            "idle", "2026-12-05T00:00:00Z", "complete",
+            {"jobs_complete": True, "sync_coverage": True},
+        )
+    )
+    monkeypatch.setattr(
+        "core.video_dispatch_runtime.get_dispatch_runtime",
+        lambda: SimpleNamespace(service=service),
+    )
+    try:
+        response = client.post(
+            "/api/video/instances/sglang-01/qualify", json={}, headers=admin
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["qualified"] is True
+        assert response.json()["dispatch_resumed"] is True
+        assert service.resumed == 1
+        assert service.stopped is False
+    finally:
+        _clear_resource_state()
+
+
+def test_qualify_resume_failure_keeps_qualification(client, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from core.video_instance_probe import ProbeObservation
+
+    _install_vllm(monkeypatch, tmp_path)
+    admin = {"X-User-Login-Name": "admin"}
+    confirmed = client.post(
+        "/api/video/models/async-impact/confirm",
+        json={"model_ids": ["vllm-model"]},
+        headers=admin,
+    )
+    assert confirmed.status_code == 200, confirmed.text
+
+    class FailingService:
+        stopped = True
+
+        def __init__(self):
+            self.probe_service = SimpleNamespace(
+                check=lambda instance: ProbeObservation(
+                    "idle", "2026-12-05T00:00:00Z", "complete",
+                    {"jobs_complete": True, "sync_coverage": True},
+                )
+            )
+
+        def resume_all(self):
+            raise RuntimeError("dispatch db unavailable")
+
+    monkeypatch.setattr(
+        "core.video_dispatch_runtime.get_dispatch_runtime",
+        lambda: SimpleNamespace(service=FailingService()),
+    )
+    try:
+        response = client.post(
+            "/api/video/instances/sglang-01/qualify", json={}, headers=admin
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["qualified"] is True
+        assert response.json()["dispatch_resumed"] is False
+        # 恢复失败不得反转资格落库
+        assert VideoDispatchRepo().qualifications().get("sglang-01")
+    finally:
+        _clear_resource_state()
+
+
 def test_qualify_route_permissions_placeholder_and_generate_test(client, monkeypatch, tmp_path):
     from api.routers.video_resources import configure_qualification_test_runner
 

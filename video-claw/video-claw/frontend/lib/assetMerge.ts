@@ -8,6 +8,8 @@
  *   因此任何整体覆盖都不能把本地已收到的正文冲掉（preserveRewriteBodies）。
  */
 
+import { resolveMergedSelection } from './assetSelection.mjs';
+
 /** 改写阶段增量事件携带的正文类字段（后端 shell 不存这些字段，仅事件传递） */
 export const REWRITE_BODY_KEYS = [
   'rewritten_prompt', 'name', 'index', 'episode', 'original_prompt',
@@ -29,17 +31,19 @@ export function mergeAssetVersions(current?: string[], incoming?: string[]): str
 }
 
 export function mergeAssetUpdateItem(item: Record<string, unknown>, assetUpdate: Record<string, unknown>): Record<string, unknown> {
-  const hasExistingSelection = Boolean(item?.selected);
   const updateStatus = assetUpdate.status as string | undefined;
-  const nextStatus = hasExistingSelection && ['done', 'failed'].includes(updateStatus ?? '')
+  const nextStatus = item?.selected && ['done', 'failed'].includes(updateStatus ?? '')
     ? 'done'
     : (updateStatus ?? item.status);
+  const selected = resolveMergedSelection({
+    existingSelected: typeof item.selected === 'string' ? item.selected : '',
+    existingVersions: Array.isArray(item.versions) ? (item.versions as string[]) : [],
+    incomingSelected: typeof assetUpdate.selected === 'string' ? assetUpdate.selected : '',
+  });
   const merged: Record<string, unknown> = {
     ...item,
     status: nextStatus,
-    selected: hasExistingSelection
-      ? item.selected
-      : ((assetUpdate.selected as string) || (item.selected as string)),
+    selected: selected || item.selected,
     versions: assetUpdate.versions
       ? mergeAssetVersions(item.versions as string[], assetUpdate.versions as string[])
       : item.versions,

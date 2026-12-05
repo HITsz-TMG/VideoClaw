@@ -8,6 +8,7 @@
 import copy
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -35,6 +36,267 @@ def _normalize_name(name: str) -> str:
 
 # 公开别名：跨阶段重建需要同一套名称归一化规则
 normalize_name = _normalize_name
+
+# 场次人物清单行（中英文剧本）；只匹配行首标签，避免误伤台词里的“人物：”。
+_SCENE_CHARACTER_LINE_RE = re.compile(
+    r"^(\s*)(人物|角色|Characters)\s*[:：]\s*(.*?)\s*$", re.IGNORECASE
+)
+# 场次标题：中文要求“场 ”后跟空白；英文 Scene/INT/EXT 加单词边界，
+# 避免 `**Printer**` 之类加粗行被误判为场景标题。
+_SCENE_HEADING_RE = re.compile(
+    r"^\s*\*\*.*(?:场(?=\s|[:：\-—/*]|$)|\bScene\b|(?<![A-Za-z])INT\.?(?=[\s/]|$)|(?<![A-Za-z])EXT\.?(?=[\s/]|$)).*\*\*\s*$",
+    re.IGNORECASE,
+)
+_SCENE_NAME_SPLIT_RE = re.compile(r"\s*[,，、/／;；|]\s*")
+_NARRATION_PREFIXES = ("旁白", "画外音", "解说", "narrator", "voice-over", "voiceover", "vo")
+_ACTION_TAG_RE = re.compile(r"</?action>", re.IGNORECASE)
+# 台词头：角色名 + 可选情绪提示 + 冒号；用于把说话人同步成权威名。
+_SPEAKER_RE = re.compile(
+    r"^(?P<indent>\s*)(?P<name>[^（(：:]{1,20}?)(?P<tone>\s*[（(][^）)]*[）)])?\s*(?P<colon>[：:])"
+)
+
+
+def _canonical_character_index(
+    characters: Any,
+) -> Tuple[List[str], Dict[str, str], Dict[str, str]]:
+    """返回（权威名顺序、归一化名称→权威名、原始别名→权威名）。"""
+    names: List[str] = []
+    keys: Dict[str, str] = {}
+    aliases: Dict[str, str] = {}
+    for item in characters or []:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            alias_values: List[str] = []
+            for field in ("aliases", "alias"):
+                value = item.get(field)
+                if isinstance(value, str):
+                    alias_values.append(value)
+                elif isinstance(value, (list, tuple)):
+                    alias_values.extend(str(entry) for entry in value if str(entry).strip())
+        else:
+            name = str(item or "").strip()
+            alias_values = []
+        if not name:
+            continue
+        if name not in names:
+            names.append(name)
+        key = _normalize_name(name)
+        if key:
+            keys.setdefault(key, name)
+        for alias in alias_values:
+            raw = str(alias).strip()
+            if not raw:
+                continue
+            alias_key = _normalize_name(raw)
+            if alias_key:
+                keys.setdefault(alias_key, name)
+                aliases.setdefault(raw, name)
+    return names, keys, aliases
+
+
+def _match_canonical_character(name: str, name_keys: Dict[str, str]) -> Optional[str]:
+    """按归一化名称或显式别名精确映射；不做子串猜测，宁可漏配也不误配。"""
+    key = _normalize_name(name)
+    return name_keys.get(key) if key else None
+
+
+def _is_narration_line(line: str) -> bool:
+    stripped = line.strip()
+    lowered = stripped.lower()
+    return any(lowered.startswith(prefix) for prefix in _NARRATION_PREFIXES)
+
+
+def _replace_mentions(text: str, alias: str, canonical_name: str) -> Tuple[str, bool]:
+    """逐位置替换别名，但不改写“小明的爸爸”这类领属提及。"""
+    if not alias or alias == canonical_name:
+        return text, False
+    pieces: List[str] = []
+    start = 0
+    changed = False
+    while True:
+        index = text.find(alias, start)
+        if index < 0:
+            pieces.append(text[start:])
+            break
+        following = text[index + len(alias):index + len(alias) + 1]
+        if following == "的":
+            pieces.append(text[start:index + len(alias)])
+            start = index + len(alias)
+            continue
+        pieces.append(text[start:index])
+        pieces.append(canonical_name)
+        start = index + len(alias)
+        changed = True
+    return "".join(pieces), changed
+
+
+def _sync_line_names(
+    line: str, name_keys: Dict[str, str], scene_aliases: Dict[str, str]
+) -> Tuple[str, bool]:
+    """把 action 中的显式别名和台词说话人同步成权威名；旁白正文保持原样。"""
+    if _is_narration_line(line):
+        return line, False
+    original = line
+    changed = False
+    if "<action>" in line.lower():
+        for alias, canonical_name in scene_aliases.items():
+            line, replaced = _replace_mentions(line, alias, canonical_name)
+            changed = changed or replaced
+    speaker = _SPEAKER_RE.match(line)
+    if speaker:
+        canonical_name = _match_canonical_character(speaker.group("name"), name_keys)
+        if canonical_name and canonical_name != speaker.group("name").strip():
+            tone = speaker.group("tone") or ""
+            line = (
+                f"{speaker.group('indent')}{canonical_name}{tone}{speaker.group('colon')}"
+                + line[speaker.end():]
+            )
+            changed = True
+    return line, changed or line != original
+
+
+def _mentions_name(text: str, key: str) -> bool:
+    """中文无词边界：按出现位置判断，排除“小明的爸爸”这类领属提及。"""
+    if not key:
+        return False
+    start = 0
+    while True:
+        index = text.find(key, start)
+        if index < 0:
+            return False
+        following = text[index + len(key):index + len(key) + 1]
+        if following != "的":
+            return True
+        start = index + 1
+
+
+def _visible_scene_characters(
+    body_lines: List[str], canonical: List[str], name_keys: Dict[str, str], already: List[str]
+) -> List[str]:
+    """只从动作行和台词说话人识别本场出镜角色；旁白与台词正文提及不算出镜。"""
+    found: List[str] = list(already)
+
+    def add(name: Optional[str]) -> None:
+        if name and name not in found:
+            found.append(name)
+
+    for line in body_lines:
+        stripped = line.strip()
+        if not stripped or _is_narration_line(stripped):
+            continue
+        speaker = _SPEAKER_RE.match(line)
+        if speaker:
+            add(_match_canonical_character(speaker.group("name"), name_keys))
+        if "<action>" in stripped.lower():
+            action_text = _normalize_name(_ACTION_TAG_RE.sub("", stripped))
+            for candidate in canonical:
+                key = _normalize_name(candidate)
+                if _mentions_name(action_text, key):
+                    add(candidate)
+            # 显式别名也视为出镜证据（不用于改写正文，仅用于补人物行）
+            for key, canonical_name in name_keys.items():
+                if _mentions_name(action_text, key):
+                    add(canonical_name)
+    return found
+
+
+def normalize_scene_character_lines(
+    episodes: Any, characters: Any
+) -> Tuple[List[dict], Dict[str, Any]]:
+    """把每场 `人物：` 行归一到权威 characters 清单。
+
+    人物行只保留已解析出的角色/Logo；台词说话人和 action 中的显式别名同步成
+    权威名；本场实际出镜但漏列的角色从 action/说话人补回。解析清单为空时不做
+    任何改动。返回 (episodes, 变更摘要)，不修改入参。
+    """
+    canonical, name_keys, global_aliases = _canonical_character_index(characters)
+    source = [copy.deepcopy(item) for item in (episodes or []) if isinstance(item, dict)]
+    if not canonical:
+        return source, {
+            "modified": False, "scenes": 0, "removed": {}, "added": [],
+            "rewritten": 0, "unmatched_speakers": [],
+        }
+    removed: Dict[str, int] = {}
+    added: List[str] = []
+    unmatched: Set[str] = set()
+    scenes = 0
+    rewrites = 0
+    modified = False
+    for episode in source:
+        content = episode.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        lines = content.splitlines()
+        episode_changed = False
+        for index, line in enumerate(lines):
+            match = _SCENE_CHARACTER_LINE_RE.match(line)
+            if not match:
+                continue
+            indent, label, payload = match.group(1), match.group(2), match.group(3)
+            listed = [part.strip() for part in _SCENE_NAME_SPLIT_RE.split(payload) if part.strip()]
+            kept: List[str] = []
+            scene_aliases: Dict[str, str] = dict(global_aliases)
+            for name in listed:
+                canonical_name = _match_canonical_character(name, name_keys)
+                if canonical_name is None:
+                    removed[name] = removed.get(name, 0) + 1
+                    continue
+                if name != canonical_name:
+                    scene_aliases[name] = canonical_name
+                if canonical_name not in kept:
+                    kept.append(canonical_name)
+            end = len(lines)
+            for probe in range(index + 1, len(lines)):
+                if _SCENE_HEADING_RE.match(lines[probe]):
+                    end = probe
+                    break
+            for offset in range(index + 1, end):
+                body_line = lines[offset]
+                speaker = _SPEAKER_RE.match(body_line)
+                if speaker and not _is_narration_line(body_line):
+                    speaker_name = speaker.group("name").strip()
+                    if speaker_name and _match_canonical_character(speaker_name, name_keys) is None:
+                        unmatched.add(speaker_name)
+                synced, rewritten = _sync_line_names(body_line, name_keys, scene_aliases)
+                if rewritten:
+                    lines[offset] = synced
+                    rewrites += 1
+                    episode_changed = True
+            before = list(kept)
+            kept = _visible_scene_characters(lines[index + 1:end], canonical, name_keys, kept)
+            for name in kept:
+                if name not in before:
+                    added.append(name)
+            scenes += 1
+            prefix = "Characters: " if label.strip().lower() == "characters" else f"{label.strip()}："
+            new_line = f"{indent}{prefix}{', '.join(kept)}" if kept else ""
+            if new_line != line:
+                episode_changed = True
+            lines[index] = new_line
+        if episode_changed:
+            episode["content"] = "\n".join(lines).strip("\n")
+            modified = True
+    return source, {
+        "modified": modified,
+        "scenes": scenes,
+        "removed": removed,
+        "added": added,
+        "rewritten": rewrites,
+        "unmatched_speakers": sorted(unmatched),
+    }
+
+
+def normalize_script_text(text: str, characters: Any) -> Tuple[str, Dict[str, Any]]:
+    """按同一规则归一化完整剧本原文；用于 meta.original_text 与分集正文保持一致。"""
+    if not isinstance(text, str) or not text.strip():
+        return text, {
+            "modified": False, "scenes": 0, "removed": {}, "added": [],
+            "rewritten": 0, "unmatched_speakers": [],
+        }
+    result, changes = normalize_scene_character_lines(
+        [{"episode_number": 1, "content": text}], characters
+    )
+    return str(result[0].get("content") or ""), changes
 
 
 def _item_match_key(item: Any, id_key: str) -> str:
@@ -446,7 +708,7 @@ def ensure_item_ids(old_items: Any, new_items: Any, id_key: str, prefix: str) ->
 _INTERNAL_CAST_FIELDS = {
     "characters": {
         "character_id", "id", "name", "description", "species", "description_source",
-        "description_owner", "asset_kind", "selected", "versions", "status",
+        "description_owner", "asset_kind", "aliases", "selected", "versions", "status",
         "h3_description", "voice_description",
     },
     "settings": {
@@ -455,7 +717,7 @@ _INTERNAL_CAST_FIELDS = {
     },
 }
 _MODEL_CAST_FIELDS = {
-    "characters": {"name", "description", "h3_description", "voice_description", "species", "asset_kind"},
+    "characters": {"name", "description", "h3_description", "voice_description", "species", "asset_kind", "aliases"},
     "settings": {"name", "description", "mood", "asset_kind", "aliases"},
 }
 

@@ -16,7 +16,7 @@ Please extract the following information from the [Script Input], specifically f
 
 **Note (Strictly Adhere to):**
 1. **Output Format**: You must output ONLY a pure JSON object. No Markdown formatting (such as ```json code blocks), explanatory text, introductions, or conclusions are allowed.
-2. **Human characters**: extract only real people who need a fixed identity, plus virtual characters, cartoon characters, and anthropomorphic mascots with independent screen presence. Do not extract ordinary animals, background groups, or narrators/voice-over. **For non-human subjects, keep ONLY logos (brand marks)**: products, computers, terminals, interfaces, reports, buildings, places, and institutions MUST NOT be characters; if the subject is a product/institution without a recognizable logo, do not extract it. Reuse the exact same logo name across scenes.
+2. **Human characters**: extract only real people who need a fixed identity, plus virtual characters, cartoon characters, and anthropomorphic mascots with independent screen presence. Do not extract ordinary animals, background groups, or narrators/voice-over. **For non-human subjects, keep ONLY logos (brand marks)**: products, computers, terminals, interfaces, reports, buildings, places, and institutions MUST NOT be characters; if the subject is a product/institution without a recognizable logo, do not extract it. Reuse the exact same logo name across scenes. **Character names MUST exactly match the `Characters:` lines and dialogue speaker labels in the script; do not rename, merge, or introduce aliases.** If the script genuinely uses an alias (e.g. title + surname) for the same character, list it in `aliases` so later normalization can map it; never invent aliases.
 3. **Settings**: extract only core locations that recur across segments and need a fixed background (usually 2-5). Merge different angles, rooms, or adjacent areas of the same location into one setting. Do not extract one-off minor locations, corridors, doorways, or screen UIs; leave them to the video model. Names must match the core location names in the script.
 4. **Character Description** (for static portraits):
    - **Human/virtual/cartoon characters**: Use a descriptive format: "age + gender + hairstyle/accessories + clothing + body type + facial features."
@@ -55,7 +55,8 @@ Please extract the following information from the [Script Input], specifically f
       "h3_description": "Canonical English static appearance description reused verbatim across all H3 rewrite segments",
       "voice_description": "Canonical English stable voice/timbre description reused across dialogue segments; may be empty for a logo",
       "species": "human / virtual character / cartoon character / anthropomorphic mascot / logo",
-      "asset_kind": "human / logo / other"
+      "asset_kind": "human / logo / other",
+      "aliases": ["Other names actually used in the script for this same character (e.g. title + surname); empty array if none, never invent"]
     }}
   ],
   "settings": [

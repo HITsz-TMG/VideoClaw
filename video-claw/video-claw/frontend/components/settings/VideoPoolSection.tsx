@@ -233,7 +233,8 @@ export default function VideoPoolSection({ isAdmin }: { isAdmin: boolean }) {
                               generate_test: false,
                             }).then(result => {
                               if (result?.evidence) {
-                                setMessage(`资格已登记：${result.evidence.check_id}；未验证项 ${(result.evidence.unverified || []).join(', ') || '无'}`);
+                                const resumed = result.dispatch_resumed ? '；已自动恢复视频调度' : '';
+                                setMessage(`资格已登记：${result.evidence.check_id}；未验证项 ${(result.evidence.unverified || []).join(', ') || '无'}${resumed}`);
                               }
                             });
                           }}

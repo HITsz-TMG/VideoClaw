@@ -478,8 +478,20 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
     regenerationStartCounts.current[id] = asset?.versions?.length || 0;
     setRegeneratingIds(prev => new Set(prev).add(id));
     if (type === 'characters') {
+      // 清掉本地旧选择：重新生成完成后由后端新 selected 接管当前图，
+      // 否则 selectedChars 的旧路径会一直压住新生成的图片。
+      setSelectedChars(prev => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       onIntervene({ regenerate_characters: [id] });
     } else {
+      setSelectedSets(prev => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       onIntervene({ regenerate_settings: [id] });
     }
   };
@@ -508,8 +520,16 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
     }
   };
 
-  const getCharSelected = (asset: AssetVersion) => selectedChars[asset.id] || asset.selected;
-  const getSetSelected = (asset: AssetVersion) => selectedSets[asset.id] || asset.selected;
+  const getCharSelected = (asset: AssetVersion) => {
+    const local = selectedChars[asset.id];
+    // 阶段级重做会清空 versions；本地旧选择已不在新版本里时回落到后端 selected，
+    // 避免画廊显示了新图但主图仍指向已不存在的旧路径。
+    return local && asset.versions?.includes(local) ? local : asset.selected;
+  };
+  const getSetSelected = (asset: AssetVersion) => {
+    const local = selectedSets[asset.id];
+    return local && asset.versions?.includes(local) ? local : asset.selected;
+  };
 
   return (
     <div className="flex flex-col h-full">

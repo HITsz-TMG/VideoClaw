@@ -1534,6 +1534,9 @@ export default function WorkflowPanel() {
       });
       // 链启动点取一次令牌并贯穿整个阶段循环（design D9）
       const token = enterSession(result.session_id);
+      // 新项目也要把 session 写进地址栏：URL 同步 effect 只在“URL 已是本会话”时补 stage，
+      // 不会替新会话补 session；此处显式写入并保留 User 等外部参数，与恢复历史会话一致。
+      router.push(buildWorkflowUrl(searchParams.toString(), result.session_id));
       commitSessionView(token, { projectParams: params });
 
       // 添加到历史

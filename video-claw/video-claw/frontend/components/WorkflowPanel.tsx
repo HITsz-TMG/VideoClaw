@@ -1139,14 +1139,17 @@ export default function WorkflowPanel() {
     // 若 state 尚未水合，用 state 会误判为“无会话”而跳过 URL 写入，出现页面有内容但
     // 地址栏始终只有 User 的现象。首页跳转由 handleGoHome 自己构造无 session 的 URL。
     const sid = sessionRef.current;
+    // sessionRef 为空只可能是回首页（resetSessionView(null) 同步清空），此时导航意图优先，不回填。
     if (!sid) return;
+    // sessionRef 有会话就必须让地址栏带上它。旧代码用 `urlSession !== sid` 跳过，
+    // 会在“会话已载入但 URL 缺 session”（历史进入时 router.push 被后续导航覆盖）时
+    // 永远不补写，表现为页面有内容而地址栏只有 User。用 ref 判据后回首页已由上面挡住，
+    // 这里可以安全地补 session/stage 任一不一致。
     const urlSession = searchParams.get('session');
-    // URL 没有 session（回首页）或指向另一个 session（切会话）时，导航意图优先：
-    // 这里只做“同一会话的 stage 补写”，否则会把刚清掉的 session 又写回去。
-    if (urlSession !== sid) return;
     const urlStage = activeStage && ALL_stageOrder.includes(activeStage) ? activeStage : null;
+    const sessionMismatch = urlSession !== sid;
     const stageMismatch = Boolean(urlStage) && searchParams.get('stage') !== urlStage;
-    if (stageMismatch) {
+    if (sessionMismatch || stageMismatch) {
       router.replace(buildWorkflowUrl(searchParams.toString(), sid, urlStage));
     }
   }, [activeStage, router, searchParams, sessionId, sessionLoading]);

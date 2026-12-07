@@ -913,7 +913,14 @@ export default function WorkflowPanel() {
       const runningStage = stageOrder.find(s => stageStates[s]?.status === 'running');
       const waitingStage = stageOrder.find(s => stageStates[s]?.status === 'waiting');
       const lastCompleted = [...stageOrder].reverse().find(s => stageStates[s]?.status === 'completed');
-      setActiveStage(targetStage || runningStage || waitingStage || lastCompleted || stageOrder[0]);
+      const stage = targetStage || runningStage || waitingStage || lastCompleted || stageOrder[0];
+      setActiveStage(stage);
+      // 同会话快路径也要把 session/stage 写回地址栏：从历史卡片进入时若 sessionRef 已被
+      // enterSession 同步置位但 router.push 尚未生效，早退原本只改内存不写 URL，会让
+      // 页面有内容而地址栏无参数；此处补写并保留 User 等外部参数。
+      if (searchParams.get('session') !== sid || (stage && searchParams.get('stage') !== stage)) {
+        router.replace(buildWorkflowUrl(searchParams.toString(), sid, stage));
+      }
       // 这里 MUST NOT 清 sessionLoading：handleResumeProject 自己会 router.push 改变 searchParams，
       // 从而触发本 effect 第二次进入并命中此早退；若在此清标志，首次尚未完成的取数会被
       // "空阶段面板"提前顶掉载入态（实测：人为拖慢 20s 时，“正在载入”完全不出现）。
@@ -1089,8 +1096,11 @@ export default function WorkflowPanel() {
   // 处理阶段点击，更新 URL
   const handleStageClick = (stage: string) => {
     setActiveStage(stage);
-    if (sessionId) {
-      router.push(buildWorkflowUrl(searchParams.toString(), sessionId, stage));
+    // 判据用 sessionRef 而非 sessionId state：从历史进入时 state 可能因竞态尚未水合，
+    // 但 ref 在 enterSession 里同步写入，能保证阶段按钮始终把 session/stage 写回地址栏。
+    const sid = sessionRef.current;
+    if (sid) {
+      router.push(buildWorkflowUrl(searchParams.toString(), sid, stage));
     }
   };
 
@@ -1125,18 +1135,19 @@ export default function WorkflowPanel() {
   // 已一致时不写，避免 router.replace -> searchParams 变化 -> 再同步的循环。
   useEffect(() => {
     if (sessionLoading) return;
-    // sessionId 为空时不要清 URL 上的 session：初始载入的 session 参数尚未被
-    // handleResumeProject 接管，提前清掉会让它永远载不进来。首页跳转由
-    // handleGoHome 自己构造无 session 的 URL。
-    if (!sessionId) return;
+    // 判据用 sessionRef（enterSession 同步写入）而非 sessionId state：从历史/侧栏进入时
+    // 若 state 尚未水合，用 state 会误判为“无会话”而跳过 URL 写入，出现页面有内容但
+    // 地址栏始终只有 User 的现象。首页跳转由 handleGoHome 自己构造无 session 的 URL。
+    const sid = sessionRef.current;
+    if (!sid) return;
     const urlSession = searchParams.get('session');
     // URL 没有 session（回首页）或指向另一个 session（切会话）时，导航意图优先：
     // 这里只做“同一会话的 stage 补写”，否则会把刚清掉的 session 又写回去。
-    if (urlSession !== sessionId) return;
+    if (urlSession !== sid) return;
     const urlStage = activeStage && ALL_stageOrder.includes(activeStage) ? activeStage : null;
     const stageMismatch = Boolean(urlStage) && searchParams.get('stage') !== urlStage;
     if (stageMismatch) {
-      router.replace(buildWorkflowUrl(searchParams.toString(), sessionId, urlStage));
+      router.replace(buildWorkflowUrl(searchParams.toString(), sid, urlStage));
     }
   }, [activeStage, router, searchParams, sessionId, sessionLoading]);
 

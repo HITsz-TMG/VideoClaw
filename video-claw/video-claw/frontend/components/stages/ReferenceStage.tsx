@@ -109,7 +109,6 @@ function ImageGallery({
       <div
         ref={scrollRef}
         className="flex gap-3 overflow-x-auto scrollbar-hide py-1 px-1"
-        style={{ scrollbarWidth: 'none' }}
       >
         {versions.map((path, i) => {
           const isSelected = path === selected;

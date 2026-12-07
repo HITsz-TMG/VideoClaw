@@ -484,7 +484,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                       className="fixed inset-0 z-10" 
                       onClick={() => setShowEpisodesPanel(false)}
                     />
-                    <div className="absolute bottom-full left-0 mb-2 w-48 bg-white rounded-xl shadow-xl border border-gray-100 p-4 z-20 animate-in fade-in slide-in-from-bottom-2">
+                    <div className="absolute bottom-full left-0 mb-2 w-48 bg-white rounded-xl shadow-xl border border-gray-100 p-4 z-20 ds-pop-in">
                       <div className="flex flex-col gap-3">
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-semibold text-gray-700">设置总集数</span>
@@ -550,7 +550,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                       className="fixed inset-0 z-10"
                       onClick={() => setShowDurationPanel(false)}
                     />
-                    <div className="absolute bottom-full left-0 mb-2 w-60 bg-white rounded-xl shadow-xl border border-gray-100 p-4 z-20 animate-in fade-in slide-in-from-bottom-2">
+                    <div className="absolute bottom-full left-0 mb-2 w-60 bg-white rounded-xl shadow-xl border border-gray-100 p-4 z-20 ds-pop-in">
                       <div className="flex flex-col gap-2">
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-semibold text-gray-700">每集预估时长</span>

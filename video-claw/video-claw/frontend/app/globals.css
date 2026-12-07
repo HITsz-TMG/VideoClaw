@@ -22,6 +22,42 @@ body {
     color: var(--foreground);
 }
 
+/* 隐藏滚动条（版本缩略图横条等）。
+   scrollbar-width 只有 Chrome 121+ 认识，Chrome 108 只能靠 -webkit- 伪元素，
+   两者都要写；只写 scrollbar-width 会让 108 露出全局 6px 滚动条。 */
+.scrollbar-hide {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+}
+
+.scrollbar-hide::-webkit-scrollbar {
+    display: none;
+}
+
+/* 浮层入场动画（首页「剧集 / 每集时长」面板）。
+   项目没有安装 tailwindcss-animate，原先的 animate-in / fade-in / slide-in-from-bottom-2
+   是无效类，这里给一个最小等价实现。 */
+@keyframes ds-pop-in {
+    from {
+        opacity: 0;
+        transform: translateY(8px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+.ds-pop-in {
+    animation: ds-pop-in 140ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .ds-pop-in {
+        animation: none;
+    }
+}
+
 /* Custom Scrollbar */
 ::-webkit-scrollbar {
     width: 6px;

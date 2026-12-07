@@ -17,6 +17,16 @@ import {
   throwResponseError,
   type CastSuggestion,
 } from '@/lib/workflowApi';
+
+/* 时长提示条配色：显式写状态色，不用「currentColor + 透明度」工具类——Tailwind
+   对 currentColor 只能回退成实色，Chrome 108（不支持 color-mix）会把 20% 边框
+   渲染成 100% 实色。调色板颜色在 108 上有精确的 hex8 回退。 */
+const DURATION_TONE = {
+  over: { panel: 'border-red-200 bg-red-50 text-red-800', border: 'border-red-800/20', fill: 'bg-red-800/10' },
+  under: { panel: 'border-amber-200 bg-amber-50 text-amber-800', border: 'border-amber-800/20', fill: 'bg-amber-800/10' },
+  ok: { panel: 'border-emerald-200 bg-emerald-50 text-emerald-800', border: 'border-emerald-800/20', fill: 'bg-emerald-800/10' },
+} as const;
+
 /* ─── 类型 ─── */
 
 interface LoglineData {
@@ -252,6 +262,9 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
     estimate_seconds?: number;
     minimum_seconds?: number;
   } | null;
+  const durationTone = DURATION_TONE[
+    durationCheck?.status === 'over' ? 'over' : durationCheck?.status === 'under' ? 'under' : 'ok'
+  ];
   const importSummary = (data.meta?.import_summary || null) as {
     removed_lines?: number;
     removed?: Array<{ line?: number; text?: string; kind?: string; reason?: string }>;
@@ -700,13 +713,7 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
       <div className="flex-1 min-w-0 overflow-y-auto p-4 sm:p-6">
 
         {durationCheck && durationCheck.status && durationCheck.status !== 'unknown' && (
-          <div className={`mb-4 rounded-xl border px-4 py-3 text-xs ${
-            durationCheck.status === 'over'
-              ? 'border-red-200 bg-red-50 text-red-800'
-              : durationCheck.status === 'under'
-                ? 'border-amber-200 bg-amber-50 text-amber-800'
-                : 'border-emerald-200 bg-emerald-50 text-emerald-800'
-          }`}>
+          <div className={`mb-4 rounded-xl border px-4 py-3 text-xs ${durationTone.panel}`}>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
               <span className="font-bold">
                 目标 {targetOverride ?? durationCheck.target_seconds ?? '-'}s
@@ -734,7 +741,7 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
                 placeholder={String(durationCheck.target_seconds ?? 20)}
                 value={targetDraft}
                 onChange={(e) => setTargetDraft(e.target.value)}
-                className="w-20 rounded border border-current/20 bg-white/80 px-2 py-1 text-xs"
+                className={`w-20 rounded border ${durationTone.border} bg-white/80 px-2 py-1 text-xs`}
               />
               <button
                 onClick={async () => {
@@ -761,14 +768,14 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
                   }
                 }}
                 disabled={savingTarget}
-                className="rounded bg-current/10 px-2 py-1 font-bold disabled:opacity-50"
+                className={`rounded ${durationTone.fill} px-2 py-1 font-bold disabled:opacity-50`}
               >
                 调整目标
               </button>
               {importSummary && (importSummary.removed_lines || 0) > 0 && (
                 <button
                   onClick={() => setShowRemovedLines(!showRemovedLines)}
-                  className="rounded border border-current/20 px-2 py-1"
+                  className={`rounded border ${durationTone.border} px-2 py-1`}
                 >
                   查看被清理行（{importSummary.removed_lines}）
                 </button>
@@ -796,7 +803,7 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
                     }
                   }}
                   disabled={savingPolicy}
-                  className="rounded border border-current/20 px-2 py-1 disabled:opacity-50"
+                  className={`rounded border ${durationTone.border} px-2 py-1 disabled:opacity-50`}
                 >
                   {policy === 'keep' ? '保留内容' : policy === 'compress' ? '按目标压缩' : '补足到目标'}
                 </button>

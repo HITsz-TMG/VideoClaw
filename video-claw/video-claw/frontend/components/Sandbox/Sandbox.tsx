@@ -29,6 +29,24 @@ const toMediaUrl = (path: string) => {
   return mediaUrl(`/code/result/${path}`);
 };
 
+/** 兜底复制：非安全上下文（http 内网）或 clipboard 被拒（NotAllowedError）时使用。 */
+function copyWithExecCommand(text: string): boolean {
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  document.body.removeChild(textarea);
+  return ok;
+}
+
 async function readJsonResponse(resp: Response) {
   const text = await resp.text();
   if (!text.trim()) {
@@ -1154,13 +1172,23 @@ export default function SandboxPage() {
     }
   };
 
-  const copyResult = () => {
+  const copyResult = async () => {
     const copyText = result || JSON.stringify(currentOutput, null, 2);
-    if (copyText) {
-      navigator.clipboard.writeText(copyText);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+    if (!copyText) return;
+    let ok = false;
+    try {
+      // navigator.clipboard 只在安全上下文（https/localhost）存在；http 内网部署
+      // （含 Chrome 108）取不到。即使存在，也可能被权限拒（NotAllowedError）。
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(copyText);
+        ok = true;
+      }
+    } catch {
+      ok = false; // 落到下方的 execCommand 兜底
     }
+    if (!ok) ok = copyWithExecCommand(copyText);
+    setCopied(ok);
+    if (ok) setTimeout(() => setCopied(false), 2000);
   };
 
   // 获取工具名称

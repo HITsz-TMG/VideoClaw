@@ -4,10 +4,12 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "prebuild": "node scripts/check-build-env.mjs",
+    "prebuild": "node scripts/check-build-env.mjs && node scripts/check-chrome108.mjs",
     "build": "next build",
+    "postbuild": "node scripts/check-chrome108.mjs --dist",
     "start": "next start",
     "lint": "eslint",
+    "check:chrome108": "node scripts/check-chrome108.mjs --dist",
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
@@ -27,5 +29,14 @@
     "eslint-config-next": "16.2.3",
     "tailwindcss": "^4",
     "typescript": "^5"
+  },
+  "//browserslist": "生产基线包含 Chrome 108（内网最低内核）：让 Turbopack/SWC 按 108 降级，并让新用的 ES2023+ API 暴露为构建期可发现的缺口。Tailwind v4 的 CSS 目标在包内硬编码（chrome 111），改这里不会影响 CSS，CSS 侧见 scripts/check-chrome108.mjs。",
+  "browserslist": {
+    "production": [
+      "chrome >= 108"
+    ],
+    "development": [
+      "chrome >= 108"
+    ]
   }
 }

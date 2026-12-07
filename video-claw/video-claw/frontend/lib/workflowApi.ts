@@ -724,6 +724,26 @@ export async function updateModels(
   return { status: payload?.status || 'ok' };
 }
 
+/** 会话级偏好：自动运行、人工介入超时、精细估算开关、时长策略与目标。 */
+export async function updatePreferences(
+  sessionId: string,
+  preferences: Record<string, unknown>,
+): Promise<{ status: string; meta?: Record<string, unknown> }> {
+  const resp = await apiFetch(`/api/project/${sessionId}/preferences`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(preferences),
+  });
+  const payload = (await resp.json().catch(() => null)) as
+    | { status?: string; meta?: Record<string, unknown>; detail?: unknown }
+    | null;
+  if (!resp.ok) {
+    const detail = payload?.detail;
+    throw new Error(typeof detail === 'string' ? detail : '偏好保存失败');
+  }
+  return { status: payload?.status || 'ok', meta: payload?.meta };
+}
+
 export async function deleteSession(
   sessionId: string,
 ): Promise<{ status: string }> {

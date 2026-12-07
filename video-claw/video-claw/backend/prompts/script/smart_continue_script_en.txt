@@ -36,10 +36,10 @@ Continue for {episodes_to_add} episodes, starting from episode {start_episode_nu
    - **Never describe scene changes**, environmental changes, or visual effects. The script body should contain only character actions and dialogue. Never write unfilmable inner thoughts.
 6. **Vivid dialogue and synchronized monologue**: dialogue must fit each character's identity and emotion; put emotion/action cues in parentheses after the character name, e.g., `Lin Yichen (smiling): ...`
    * **Never describe on-screen text**: the script body must **never** contain shots aimed at text such as "the phone displays xxx" or "reads the note". All information must be conveyed through natural dialogue, spoken lines, or voice-over. Do not expect the audience to read on-screen text.
-7. **Duration**: each episode should be 1-2 minutes, roughly 25-30 actions or lines (i.e., 25-30 lines per episode). Control the length accordingly.
+7. **Duration**: each episode should be 0-2 minutes, roughly {min_lines}-{max_lines} actions or lines (i.e., {min_lines}-{max_lines} lines per episode). Control the length accordingly.
 
 [Output]
 Output only the body of the {episodes_to_add} continuation episodes; do not include any JSON or ``` fences.
 Clearly label each episode (e.g., "Episode {start_episode_num}") and strictly follow the scene-heading formatting rules above.
-Each episode should be 1-2 minutes, roughly 25-30 actions or lines (i.e., 25-30 lines per episode). Control the length.
+Each episode should be 0-2 minutes, roughly {min_lines}-{max_lines} actions or lines (i.e., {min_lines}-{max_lines} lines per episode). Control the length.
 Output only the script body, with no preface or summary.

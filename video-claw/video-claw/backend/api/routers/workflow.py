@@ -802,6 +802,10 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
         "web_search": req.web_search if req.web_search is not None else False,
         "episodes": req.episodes if req.episodes is not None else 1,
     }
+    # 每集目标时长：仅用户明确填写时落库；未填时由剧本阶段按 idea/剧本标注/默认值推导。
+    if req.target_duration_seconds is not None:
+        meta["target_duration_seconds"] = int(req.target_duration_seconds)
+        meta["target_duration_source"] = "user"
     if script_source == "upload":
         meta["file_path"] = req.file_path
     from core.language import resolve_language
@@ -853,6 +857,8 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
             "episodes": meta["episodes"],
             "video_ratio": meta["video_ratio"],
             "video_resolution": meta["video_resolution"],
+            "target_duration_seconds": meta.get("target_duration_seconds"),
+            "target_duration_source": meta.get("target_duration_source"),
         }
     }
 
@@ -972,11 +978,80 @@ async def update_models(
         "style",
         "enable_concurrency",
     )
-    # /models 的参数错误仍优先；模式冲突由 update_session_meta 仅在模式实际变化时判定。
+    # /models 的参数错误仍优先；模式冲突由 update_session_meta 仅在模式实际变化 时判定。
     _validate_video_parameter_values(body if isinstance(body, dict) else {})
     return await _engine_call(
         workflow_engine.update_session_meta, session_id, body if isinstance(body, dict) else {}, allowed_keys,
     )
+
+
+@router.patch("/api/project/{session_id}/preferences")
+async def update_preferences(
+    session_id: str, request: Request, user: CurrentUser = Depends(current_owner_session)
+):
+    """会话级偏好：时长策略与每集目标（会话所有者可用）。"""
+    try:
+        validate_upload_identifier(session_id, "session_id")
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, detail="偏好必须是对象")
+    updates: dict = {}
+    policy_changed = False
+    if "target_duration_seconds" in body:
+        try:
+            target = int(body["target_duration_seconds"])
+        except (TypeError, ValueError):
+            raise HTTPException(400, detail="target_duration_seconds 必须是整数")
+        if target < 5 or target > 120:
+            raise HTTPException(400, detail="target_duration_seconds 必须在 5-120 之间")
+        updates["target_duration_seconds"] = target
+        updates["target_duration_source"] = "user"
+    if "duration_policy" in body:
+        policy = body["duration_policy"]
+        if isinstance(policy, str):
+            policy = {"policy": policy}
+        if not isinstance(policy, dict) or str(policy.get("policy")) not in {"keep", "compress", "pad"}:
+            raise HTTPException(400, detail="duration_policy 必须是 keep/compress/pad")
+        # 偏好接口直接写入策略时，由后端补剧本正文指纹与目标（分镜靠它判定有效性）。
+        from core import script_revision
+
+        current_state = workflow_engine.get_state(session_id)
+        script_art = current_state.artifacts.get("script_generation") if current_state else {}
+        base_version = (
+            script_revision.structure_fingerprint(script_art, scope="body")
+            if isinstance(script_art, dict) else ""
+        )
+        script_meta = (
+            script_art.get("meta")
+            if isinstance(script_art, dict) and isinstance(script_art.get("meta"), dict) else {}
+        )
+        policy.setdefault("base_version", base_version)
+        policy.setdefault(
+            "target",
+            updates.get("target_duration_seconds") or script_meta.get("target_duration_seconds"),
+        )
+        policy.setdefault("decided_at", time.time())
+        existing_policy = (
+            current_state.meta.get("duration_policy")
+            if current_state is not None and isinstance(current_state.meta, dict) else None
+        )
+        # 重复提交同一策略时不标记「待重新确认」
+        policy_changed = not (
+            isinstance(existing_policy, dict)
+            and str(existing_policy.get("policy")) == str(policy["policy"])
+        )
+        updates["duration_policy"] = policy
+    if not updates:
+        raise HTTPException(400, detail="没有可更新的偏好字段")
+    result = await _engine_call(
+        workflow_engine.update_session_meta, session_id, updates, tuple(updates.keys()),
+    )
+    if ("duration_policy" in updates and policy_changed) or "target_duration_seconds" in updates:
+        # 策略实际变化或目标变化后，已有分镜需要重新生成（审核 A）。
+        await _engine_call(workflow_engine.mark_storyboard_reconfirm, session_id)
+    return result
 
 
 @router.post("/api/project/{session_id}/artifact/{stage}/upload_image")
@@ -1031,6 +1106,50 @@ async def intervene(
     if not user.is_admin:
         # 非管理员干预请求不得携带生成配置；沿用会话 meta 快照。
         modifications = strip_generation_fields(modifications)
+    # 分镜时长策略：先写入会话 meta（绑定当前剧本正文指纹），再执行分镜。
+    if req.stage == "storyboard" and isinstance(modifications, dict) and (
+        "duration_policy" in modifications or "target_duration_seconds" in modifications
+    ):
+        from core import script_revision
+
+        preference_updates: dict = {}
+        if "target_duration_seconds" in modifications:
+            try:
+                target = int(modifications["target_duration_seconds"])
+            except (TypeError, ValueError):
+                raise HTTPException(400, detail="target_duration_seconds 必须是整数")
+            if target < 5 or target > 120:
+                raise HTTPException(400, detail="target_duration_seconds 必须在 5-120 之间")
+            preference_updates["target_duration_seconds"] = target
+            preference_updates["target_duration_source"] = "user"
+        if "duration_policy" in modifications:
+            policy = modifications["duration_policy"]
+            if isinstance(policy, str):
+                policy = {"policy": policy}
+            if not isinstance(policy, dict) or str(policy.get("policy")) not in {"keep", "compress", "pad"}:
+                raise HTTPException(400, detail="duration_policy 必须是 keep/compress/pad")
+            current_state = workflow_engine.get_state(session_id)
+            script_art = current_state.artifacts.get("script_generation") if current_state else {}
+            base_version = (
+                script_revision.structure_fingerprint(script_art, scope="body")
+                if isinstance(script_art, dict) else ""
+            )
+            script_meta = (
+                script_art.get("meta")
+                if isinstance(script_art, dict) and isinstance(script_art.get("meta"), dict) else {}
+            )
+            preference_updates["duration_policy"] = {
+                "policy": policy["policy"],
+                "base_version": base_version,
+                "target": preference_updates.get("target_duration_seconds")
+                or script_meta.get("target_duration_seconds"),
+                "decided_at": time.time(),
+            }
+        if preference_updates:
+            await _engine_call(
+                workflow_engine.update_session_meta, session_id, preference_updates,
+                tuple(preference_updates.keys()),
+            )
     state, input_data = await _engine_call(
         workflow_engine.prepare_intervention_execution,
         session_id=session_id,

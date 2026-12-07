@@ -644,8 +644,14 @@ class WorkflowEngine:
             after.artifacts.update(mapped)
         combined = workflow_store.merge_published(published, extra)
 
+        script_artifact = after.artifacts.get(WorkflowStage.SCRIPT_GENERATION.value)
+        body_fingerprint = (
+            script_revision.structure_fingerprint(script_artifact, scope="body")
+            if isinstance(script_artifact, dict) else None
+        )
         changes = workflow_store.build_stage_changes(
             before.artifacts, after.artifacts, has_working=before.working_stages,
+            body_fingerprint=body_fingerprint,
         )
         by_stage = {change["stage"]: change for change in changes}
         for stage, delta in execution_deltas.items():
@@ -1552,6 +1558,23 @@ class WorkflowEngine:
         state, _ = self._mutate(session_id, apply)
         return {"status": "ok", "meta": copy.deepcopy(state.meta)}
 
+    def mark_storyboard_reconfirm(self, session_id: str) -> None:
+        """剧本页更新时长策略后，已有分镜标记为待重新确认（审核 A）。"""
+        def apply(state: WorkflowState) -> Any:
+            stage_key = WorkflowStage.STORYBOARD.value
+            art = state.artifacts.get(stage_key)
+            if not isinstance(art, dict):
+                return _NO_COMMIT
+            episodes = art.get("episodes") or []
+            if not any(isinstance(ep, dict) and ep.get("segments") for ep in episodes):
+                return _NO_COMMIT
+            if state.status.get(stage_key) in ("completed", "session_completed", STATUS_RECONFIRM):
+                state.status[stage_key] = STATUS_RECONFIRM
+                return None
+            return _NO_COMMIT
+
+        self._mutate(session_id, apply)
+
     def _align_reference_skip(self, state: WorkflowState, mode: str) -> None:
         """按当前模式双向对齐参考图阶段的 `skip` 标记（reference-mode-skip-scene-images D3/D7）。
 
@@ -2376,6 +2399,9 @@ class WorkflowEngine:
         """跨阶段同步钩子；confirm_continue 只写剧本，不预建下游产物。"""
         if not isinstance(payload, dict):
             return
+        # 分镜停在时长待决状态：不得把旧分镜同步到参考图/视频阶段。
+        if stage == WorkflowStage.STORYBOARD and payload.get("pending_duration_policy"):
+            return
 
         # confirm_continue 的 episodes/characters/settings 已在剧本 payload 中追加；
         # 此处不再创建 character_design/storyboard 空壳，进入对应阶段时再种子化。
@@ -2559,7 +2585,14 @@ class WorkflowEngine:
                 if any(not c.get("selected") for c in chars) or any(not s.get("selected") for s in sets):
                     has_pending = True
             elif s_val == "storyboard":
-                # 检查分镜阶段：如果存在剧集（episode）但其 segments 为空，视为 waiting
+                # 检查分镜阶段：待决信息有效、或存在空 segments，视为 waiting。
+                script_art = state.artifacts.get(WorkflowStage.SCRIPT_GENERATION.value)
+                body_fp = (
+                    script_revision.structure_fingerprint(script_art, scope="body")
+                    if isinstance(script_art, dict) else None
+                )
+                if workflow_store.pending_duration_policy_valid(art, body_fp):
+                    has_pending = True
                 episodes = art.get("episodes", [])
                 if not episodes or any(not ep.get("segments") for ep in episodes):
                     has_pending = True
@@ -4249,6 +4282,9 @@ class WorkflowEngine:
                 lines = _assign_episode_line_ranges(final_art.get("episodes") or [])
                 if rebuild_script_annotations:
                     _rebuild_import_annotations(final_art, lines)
+                # 手改正文后即时用规则估算刷新时长提示（不调模型）。
+                from core import script_estimate
+                script_estimate.refresh_artifact(final_art)
 
     def upload_artifact_image(
         self,

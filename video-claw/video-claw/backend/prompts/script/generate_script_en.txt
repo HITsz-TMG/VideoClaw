@@ -24,7 +24,7 @@ Regardless of subject mode, a non-person subject MUST NOT be written as a speaki
 4. **Natural language**: dialogue should sound like real speech and convey complete information; do not write choppy fragments.
 
 ### Script Format Specification
-1. **Episodic Structure and Length**: You MUST output exactly the requested number of episodes. Do not output fewer episodes, do not output extra episodes, and do not merge multiple episodes into one. If the requested count is N, output consecutive headings from "## Episode 1" through "## Episode N", and every episode must contain complete script content. Each episode must contain 25-30 action/dialogue lines, recommended 26-29 lines, and must NEVER exceed 30 action/dialogue lines. Episode headings, scene headings, and character-list lines do not count toward this limit.
+1. **Episodic Structure and Length**: You MUST output exactly the requested number of episodes. Do not output fewer episodes, do not output extra episodes, and do not merge multiple episodes into one. If the requested count is N, output consecutive headings from "## Episode 1" through "## Episode N", and every episode must contain complete script content. Each episode must contain {min_lines}-{max_lines} action/dialogue lines and must NEVER exceed {max_lines} action/dialogue lines. Episode headings, scene headings, and character-list lines do not count toward this limit.
 2. **Scene and Industrial Layout**:
    - Each scene must begin with a bold, centered scene heading format: `**a-b Day/Night Int/Ext Scene Name**` ('a' is the episode number, 'b' is the scene sequence).
    - The scene name IS the background location image (used to generate the background image); identical locations across episodes must use perfectly consistent names.
@@ -57,4 +57,4 @@ Regardless of subject mode, a non-person subject MUST NOT be written as a speaki
 ---
 
 ### Begin Creation
-Output the script text directly starting from "## Episode 1", consecutively through "## Episode {episodes}". Before outputting, self-check: 1) the episode count is exactly {episodes}; 2) episode numbers are consecutive from 1 to {episodes}; 3) every episode has 25-30 action/dialogue lines. If any episode exceeds 30 action/dialogue lines, delete side beats, repeated reactions, or optional scenes instead of turning dialogue into unnatural short fragments.
+Output the script text directly starting from "## Episode 1", consecutively through "## Episode {episodes}". Before outputting, self-check: 1) the episode count is exactly {episodes}; 2) episode numbers are consecutive from 1 to {episodes}; 3) every episode has {min_lines}-{max_lines} action/dialogue lines. If any episode exceeds {max_lines} action/dialogue lines, delete side beats, repeated reactions, or optional scenes instead of turning dialogue into unnatural short fragments.

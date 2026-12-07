@@ -47,6 +47,8 @@ export interface ProjectParams {
   enable_concurrency?: boolean;
   web_search?: boolean;
   episodes?: number;
+  /** 每集目标时长（秒）：仅用户修改过输入时提交 */
+  target_duration_seconds?: number;
 }
 
 interface HistoryItem {
@@ -122,6 +124,9 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
   const [enableConcurrency, setEnableConcurrency] = useState(true);
   const [episodes, setEpisodes] = useState(1);
   const [showEpisodesPanel, setShowEpisodesPanel] = useState(false);
+  const [targetDuration, setTargetDuration] = useState(20);
+  const [targetDurationTouched, setTargetDurationTouched] = useState(false);
+  const [showDurationPanel, setShowDurationPanel] = useState(false);
 
   // 上传相关状态
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -301,6 +306,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
       video_model: activeVideoModel,
       enable_concurrency: enableConcurrency,
       episodes: creationMode === 'upload' ? undefined : episodes,
+      target_duration_seconds: targetDurationTouched ? targetDuration : undefined,
     }, auto);
   };
 
@@ -512,12 +518,67 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
 
                         <div className="space-y-1 border-t border-gray-50 pt-2">
                           <p className="text-[10px] text-gray-400 leading-tight">
-                            • 每集预估时长约 1-2 分钟
+                            • 每集预估时长 {targetDuration} 秒
                           </p>
                           <p className="text-[10px] text-blue-400/80 leading-tight">
                             • 最多设置 2 集
                           </p>
                         </div>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="relative">
+                <button
+                  onClick={() => setShowDurationPanel(!showDurationPanel)}
+                  className={clsx(
+                    'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors',
+                    showDurationPanel
+                      ? 'bg-blue-50 text-blue-600'
+                      : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'
+                  )}
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  每集: {targetDuration}s
+                </button>
+
+                {showDurationPanel && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-10"
+                      onClick={() => setShowDurationPanel(false)}
+                    />
+                    <div className="absolute bottom-full left-0 mb-2 w-60 bg-white rounded-xl shadow-xl border border-gray-100 p-4 z-20 animate-in fade-in slide-in-from-bottom-2">
+                      <div className="flex flex-col gap-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold text-gray-700">每集预估时长</span>
+                          <span className="text-[10px] text-blue-500 font-bold bg-blue-50 px-1.5 py-0.5 rounded-full">
+                            5–120 秒
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="number"
+                            min={5}
+                            max={120}
+                            value={targetDuration}
+                            onChange={(e) => {
+                              const raw = parseInt(e.target.value || '30', 10);
+                              const next = Number.isFinite(raw) ? Math.min(120, Math.max(5, raw)) : 30;
+                              setTargetDuration(next);
+                              setTargetDurationTouched(true);
+                            }}
+                            className="w-full bg-white border border-gray-200 rounded-lg px-2.5 py-1.5 text-sm text-gray-700 outline-none"
+                          />
+                          <span className="text-xs text-gray-400">秒</span>
+                        </div>
+                        <p className="text-[10px] text-gray-400 leading-tight">
+                          {creationMode === 'upload'
+                            ? '集数以剧本分集标记为准；未修改本输入时以剧本标注片长为准。'
+                            : `共 ${episodes} 集 × 每集 ${targetDuration}s ≈ 预计总时长 ${episodes * targetDuration}s`}
+                        </p>
                       </div>
                     </div>
                   </>

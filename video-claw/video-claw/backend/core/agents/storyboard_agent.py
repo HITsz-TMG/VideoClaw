@@ -14,6 +14,7 @@ import time
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
+from .. import duration_target
 from .base_agent import AgentInterface, heartbeat_ascent
 
 logger = logging.getLogger(__name__)
@@ -223,6 +224,13 @@ class StoryboardAgent(AgentInterface):
     SHOT_DIALOGUE_TARGET_CHARS = 30
     SHOT_ACTION_TARGET_CHARS = 60
     OPENING_SHOT_TYPES = {"中景", "全景"}
+    # 形如名字、但不是说话人的标签词（字幕/音效等不能被当成台词行）
+    SPEAKER_STOPWORDS = {
+        "字幕", "字幕叠加", "音效", "音乐", "特效", "转场", "画面", "镜头",
+        "人物", "角色", "场景", "地点", "时间", "标题", "片名", "主题",
+        "说明", "备注", "总结", "建议", "旁白", "背景", "道具", "服装", "化妆",
+        "特写", "近景", "中景", "全景", "空镜", "动作", "台词",
+    }
 
     @staticmethod
     def _extract_json_array(text: str) -> Optional[List[dict]]:
@@ -483,6 +491,85 @@ class StoryboardAgent(AgentInterface):
     def _visible_length(text: str) -> int:
         return len(re.sub(r"\s+", "", text))
 
+    @staticmethod
+    def _looks_like_speaker_name(speaker: str) -> bool:
+        """角色名单为空时的兜底：纯名字才算说话人，序号/括号/加粗标记不算。"""
+        return bool(re.fullmatch(r"[\u4e00-\u9fffA-Za-z·]{1,8}", str(speaker or "").strip()))
+
+    @staticmethod
+    def _spoken_seconds(text: str) -> int:
+        visible = re.sub(r"\s+", "", str(text or ""))
+        return (len(visible) + 4) // 5 if visible else 0
+
+    @staticmethod
+    def _action_seconds(text: str) -> int:
+        visible = re.sub(r"\s+", "", str(text or ""))
+        return 3 + len(visible) // 34 if visible else 0
+
+    @classmethod
+    def _annotation_suggestion(cls, annotation: Optional[dict]) -> Optional[int]:
+        """模型给出的行级时长建议；非数字/非正数视为无建议。"""
+        if not isinstance(annotation, dict):
+            return None
+        try:
+            seconds = int(float(annotation.get("duration")))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if seconds <= 0:
+            return None
+        return max(cls.MIN_UNIT_DURATION, min(cls.MAX_SEGMENT_DURATION, seconds))
+
+    @classmethod
+    def _split_action_dialogue(
+        cls,
+        line: str,
+        character_names: List[str],
+        *,
+        annotation: Optional[dict] = None,
+        is_narration: bool = False,
+    ) -> Tuple[str, str, str, str]:
+        """把一行拆成（动作, 台词, 说话人, 语气）；动作与台词各算各的时长。"""
+        if is_narration:
+            # 旁白整行按语速计时；「旁白」不作为可见说话人
+            return "", line, "", ""
+        if isinstance(annotation, dict):
+            spoken = str(annotation.get("spoken_text") or "")
+            action = str(annotation.get("action_text") or "")
+            if spoken or action:
+                if (not spoken or spoken in line) and (not action or action in line):
+                    return action, spoken, str(annotation.get("speaker") or ""), str(annotation.get("tone") or "")
+        dialogue = cls._dialogue_parts(line)
+        if dialogue:
+            speaker, tone, spoken = dialogue
+            if speaker in character_names or (
+                cls._looks_like_speaker_name(speaker) and speaker not in cls.SPEAKER_STOPWORDS
+            ):
+                index = line.find(spoken)
+                action = line[:index].rstrip("：: ").strip() if index > 0 else ""
+                if action == speaker.strip():
+                    # 行首说话人前缀不是动作部分（纯台词行）
+                    action = ""
+                return action, spoken, speaker, tone
+        # 行内回找：动作在前、台词在后（如「（动作）老周推着车…老周（笑）：小玲…」）
+        for name in character_names:
+            match = re.search(rf"{re.escape(name)}\s*(?:[（(][^）)]{{0,40}}[）)])?\s*[:：]", line)
+            if not match:
+                continue
+            spoken = line[match.end():].strip()
+            if spoken:
+                return line[:match.start()].strip(), spoken, name, ""
+        # 行内旁白（如表格行的「画面，旁白：…」）：之后按语速计时
+        narration = re.search(r"(?:旁白|Narration|VO|V\.O\.)\s*[:：]", line)
+        if narration and narration.start() > 0:
+            spoken = line[narration.end():].strip()
+            if spoken:
+                return line[:narration.start()].strip(), spoken, "", ""
+        # 引语：冒号后是引号包裹的文字（不要求引号在行尾）
+        quote = re.search(r"[:：]\s*[“\"]([^”\"]{1,200})[”\"]", line)
+        if quote:
+            return line[:quote.start()].strip(), quote.group(1).strip(), "", ""
+        return line, "", "", ""
+
     @classmethod
     def _split_text_by_width(cls, text: str, target_chars: int, max_chars: int) -> List[str]:
         """按可见字符宽度切分，优先句末/逗号/空白，硬切时仍逐字还原。"""
@@ -612,36 +699,31 @@ class StoryboardAgent(AgentInterface):
         def append_unit_chunks(
             *, line: str, line_number: int, duration: int,
             is_dialogue: bool, is_narration: bool, speaker: str, tone: str,
-            unit_characters: List[str], is_entry: bool,
+            unit_characters: List[str], is_entry: bool, split_as_speech: bool = True,
+            timecode: int = 0, spoken_text: str = "",
         ) -> None:
             nonlocal pending_scene_duration
-            is_speech = is_dialogue or is_narration
-            fragments = cls._split_unit_text(line, is_speech)
+            fragments = cls._split_unit_text(line, split_as_speech)
             part_count = len(fragments)
             source_unit_id = f"SRC{line_number:04d}"
             if part_count == 1:
                 chunk_durations = [duration]
             else:
-                estimate_speaker = (speaker or None) if is_dialogue else ("" if is_narration else None)
-                estimates = [
-                    cls._duration_for_script_unit(fragment, is_speech, speaker=estimate_speaker)
-                    for fragment in fragments
-                ]
-                budget = min(
-                    max(int(duration or 0), sum(estimates)),
-                    part_count * cls.MAX_SEGMENT_DURATION,
-                )
-                budget = max(budget, part_count * cls.MIN_UNIT_DURATION)
+                # 固定预算按可见字数比例分配：同步计时后的 duration 已经是整行预算，
+                # 不得再用逐片估算把总时长抬回去。
+                budget = max(int(duration or 0), part_count * cls.MIN_UNIT_DURATION)
+                budget = min(budget, part_count * cls.MAX_SEGMENT_DURATION)
                 remaining = budget - part_count * cls.MIN_UNIT_DURATION
-                weight_total = sum(estimates)
+                weights = [max(1, cls._visible_length(fragment)) for fragment in fragments]
+                weight_total = sum(weights)
                 chunk_durations = [
                     cls.MIN_UNIT_DURATION + int(remaining * value / weight_total)
-                    for value in estimates
+                    for value in weights
                 ]
                 leftover = budget - sum(chunk_durations)
                 order = sorted(
                     range(part_count),
-                    key=lambda index: (remaining * estimates[index] / weight_total) % 1,
+                    key=lambda index: (remaining * weights[index] / weight_total) % 1,
                     reverse=True,
                 )
                 for index in order:
@@ -685,6 +767,8 @@ class StoryboardAgent(AgentInterface):
                     "scene_space": current_scene_space,
                     "scene_context": current_scene_context,
                     "is_entry": is_entry and part_index == 1,
+                    "timecode": int(timecode or 0),
+                    "spoken_text": fragment if split_as_speech else spoken_text,
                 })
                 annotated_lines.append(f"[{chunk_duration}秒][{unit_id}] {fragment}")
 
@@ -742,6 +826,13 @@ class StoryboardAgent(AgentInterface):
             if cls._is_metadata_line(line) or cls._is_end_marker(line):
                 annotated_lines.append(line)
                 continue
+            # 无行标注的旧产物/手改正文：叠加层行也不能被当成台词单元。
+            if re.match(
+                r"^(?:字幕|字幕叠加|音效|音乐|特效|转场)\s*(?:[（(][^）)]{0,20}[）)])?\s*[:：]",
+                stripped, flags=re.I,
+            ):
+                annotated_lines.append(line)
+                continue
 
             header_parts = cls._parse_scene_header_parts(stripped, setting_names)
             if header_parts:
@@ -762,46 +853,63 @@ class StoryboardAgent(AgentInterface):
                 annotated_lines.append(line)
                 continue
 
-            dialogue = cls._dialogue_parts(line)
+            if annotation and annotation.get("type") in (
+                "subtitle", "sfx", "effect", "transition", "caption", "ui_text", "non_content"
+            ):
+                # 叠加层与界面文字不产生剧本单元，只保留给分镜作为镜头描述上下文。
+                annotated_lines.append(line)
+                continue
+
             is_narration = bool(annotation and annotation.get("type") == "narration") or bool(
                 re.match(r"^(?:旁白|Narration|VO|V\.O\.)\s*[:：]", stripped, flags=re.I)
             )
             is_action = bool(re.match(r"^<action>", stripped, flags=re.I)) or bool(re.search(r"</action>$", stripped, flags=re.I))
-            if annotation and annotation.get("type") == "dialogue":
-                speaker_hint = str(annotation.get("speaker") or "").strip()
-                if speaker_hint:
-                    dialogue = (speaker_hint, str(annotation.get("tone") or ""), line)
-                    is_action = False
-            elif annotation and annotation.get("type") == "action":
+            if annotation and annotation.get("type") == "action":
                 # 保真导入把普通动作正文标为 action，不能要求原文自带 <action> 标签
                 is_action = True
-            if is_narration:
-                # 旁白不是对白：即使带冒号也不能进入 dialogue 分支
-                dialogue = None
             if annotation and annotation.get("type") == "scene_desc":
-                scene_desc_duration = cls._annotation_duration(annotation, line, False)
+                # 画面描述不单独成 unit：文字并入相邻 unit 的动作部分取较大者。
+                scene_desc_duration = cls._annotation_duration(annotation, line, False) or cls._action_seconds(line)
                 if scene_desc_duration:
                     pending_scene_duration = max(pending_scene_duration, scene_desc_duration)
                 annotated_lines.append(line)
                 continue
-            if not dialogue and not is_action and not is_narration:
-                annotated_lines.append(line)
-                continue
+            action_text, spoken_text, speaker, tone = cls._split_action_dialogue(
+                line, character_names, annotation=annotation, is_narration=is_narration
+            )
+            has_spoken = bool(spoken_text)
+            is_dialogue = has_spoken and not is_narration
+            if not has_spoken and annotation and annotation.get("type") == "dialogue":
+                # 导入标注为台词但规则拆不出台词（如纯动作行被误标）：按动作计时，不丢行。
+                is_action = True
+            if not has_spoken and not is_action and not is_narration:
+                # 纯画面行不单独成 unit；其余「既不是台词也不是显式动作」的行按动作保留，
+                # 不得整行丢弃（无行标注的生成/手改正文靠这条兜底）。
+                if re.match(
+                    r"^(?:【\s*画面描述\s*】|特写|近景|中景|全景|空镜|镜头|画面)\s*[:：]?",
+                    stripped, flags=re.I,
+                ):
+                    annotated_lines.append(line)
+                    continue
+                is_action = True
 
-            is_dialogue = dialogue is not None
-            duration = cls._annotation_duration(annotation, line, is_dialogue)
-            if duration is None:
-                duration = cls._duration_for_script_unit(line, is_dialogue)
+            # 同步计时：动作与台词各算各的，取较大者；台词不低于语速下限。
+            spoken_seconds = cls._spoken_seconds(spoken_text) if has_spoken else 0
+            action_seconds = cls._action_seconds(action_text if has_spoken else line)
+            duration = max(cls.MIN_UNIT_DURATION, spoken_seconds, action_seconds)
+            suggestion = cls._annotation_suggestion(annotation)
+            if suggestion is not None:
+                if has_spoken:
+                    duration = max(duration, suggestion, spoken_seconds)
+                else:
+                    duration = max(cls.MIN_UNIT_DURATION, min(cls.MAX_SEGMENT_DURATION, suggestion))
             if pending_scene_duration:
                 duration = max(duration, pending_scene_duration)
                 pending_scene_duration = 0
             # 旁白不自动创建可见人物（即使正文出现了人名）
             matched_chars = [] if is_narration else cls._match_characters(line, character_names)
             unit_chars = matched_chars[:]
-            speaker = ""
-            tone = ""
-            if dialogue:
-                speaker, tone, _ = dialogue
+            if is_dialogue and speaker:
                 speaker_matches = cls._match_characters(speaker, character_names)
                 if speaker_matches:
                     unit_chars = list(dict.fromkeys(speaker_matches + unit_chars))
@@ -811,12 +919,21 @@ class StoryboardAgent(AgentInterface):
                 is_dialogue=is_dialogue, is_narration=is_narration,
                 speaker=speaker, tone=tone, unit_characters=unit_chars,
                 is_entry=cls._is_entry_action(line, character_names),
+                # 纯台词/旁白行按台词宽度切分；动作+台词同行默认不拆 unit，
+                # 但整行超过单片段上限时必须切分，否则规划阶段必然超 15s 失败。
+                split_as_speech=bool(spoken_text) and (
+                    not action_text or int(duration or 0) > cls.MAX_SEGMENT_DURATION
+                ),
+                timecode=int(annotation.get("timecode") or 0) if isinstance(annotation, dict) else 0,
+                spoken_text=spoken_text,
             )
 
         return "\n".join(annotated_lines), units
 
     @classmethod
-    def _segment_plan_from_units(cls, ep_n: int, segment_number: int, items: List[dict]) -> dict:
+    def _segment_plan_from_units(
+        cls, ep_n: int, segment_number: int, items: List[dict], min_shot_duration: int = 2
+    ) -> dict:
         characters: List[str] = []
         for item in items:
             for name in item.get("characters") or item.get("scene_characters") or []:
@@ -831,6 +948,7 @@ class StoryboardAgent(AgentInterface):
             "scene_context": items[0].get("scene_context", "") if items else "",
             "characters": characters,
             "total_duration": sum(int(item.get("duration") or 0) for item in items),
+            "min_shot_duration": max(2, int(min_shot_duration or 2)),
             "items": items,
         }
 
@@ -851,7 +969,15 @@ class StoryboardAgent(AgentInterface):
         return list(dict.fromkeys(ids))
 
     @classmethod
-    def _validate_segment_plan(cls, ep_n: int, raw_plan: List[dict], units: List[dict]) -> List[dict]:
+    def _validate_segment_plan(
+        cls,
+        ep_n: int,
+        raw_plan: List[dict],
+        units: List[dict],
+        *,
+        min_shot_duration: int = 2,
+        max_segments: Optional[int] = None,
+    ) -> List[dict]:
         unit_by_id = {item["unit_id"]: item for item in units}
         source_ids = [item["unit_id"] for item in units]
         source_groups: Dict[str, List[dict]] = {}
@@ -894,7 +1020,12 @@ class StoryboardAgent(AgentInterface):
                 raise ValueError(f"片段时长 {duration}s 超出上限 {cls.MAX_SEGMENT_DURATION}s")
 
             flat_ids.extend(ids)
-            plans.append(cls._segment_plan_from_units(ep_n, len(plans) + 1, items))
+            plans.append(
+                cls._segment_plan_from_units(ep_n, len(plans) + 1, items, min_shot_duration)
+            )
+
+        if max_segments is not None and len(plans) > max_segments:
+            raise ValueError(f"片段数 {len(plans)} 超过上限 {max_segments}")
 
         if flat_ids != source_ids:
             missing = [unit_id for unit_id in source_ids if unit_id not in flat_ids]
@@ -911,7 +1042,67 @@ class StoryboardAgent(AgentInterface):
             actual_parts = [int(flat_items[index].get("part_index") or 0) for index in positions]
             if actual_parts != list(range(1, len(group) + 1)):
                 raise ValueError(f"来源分片顺序错误: {source_id}, parts={actual_parts}")
-        return plans
+        return cls._merge_short_segments(plans)
+
+    @classmethod
+    def _merge_short_segments(cls, plans: List[dict]) -> List[dict]:
+        """合并可合并的不足 5s 短片段（同场景、合并后不超 15s）。
+
+        普通短片段向前并入；首项是入场动作的短片段只向后并入下一片段。
+        """
+        merged: List[dict] = []
+        index = 0
+        while index < len(plans):
+            plan = plans[index]
+            items = plan.get("items") or []
+            if not items:
+                index += 1
+                continue
+            duration = sum(int(item.get("duration") or 0) for item in items)
+            # 入场短片只能向后并入：与下一片段同场景且合并后不超 15s
+            if (
+                duration < cls.MIN_SEGMENT_DURATION
+                and items[0].get("is_entry")
+                and index + 1 < len(plans)
+                and plans[index + 1].get("items")
+            ):
+                nxt = plans[index + 1]
+                nxt_items = nxt["items"]
+                nxt_duration = sum(int(item.get("duration") or 0) for item in nxt_items)
+                if (
+                    nxt_items[0].get("scene_key") == items[-1].get("scene_key")
+                    and duration + nxt_duration <= cls.MAX_SEGMENT_DURATION
+                ):
+                    plan["items"] = items + nxt_items
+                    plan["total_duration"] = duration + nxt_duration
+                    for name in nxt.get("characters") or []:
+                        if name not in plan.setdefault("characters", []):
+                            plan["characters"].append(name)
+                    merged.append(plan)
+                    index += 2
+                    continue
+            if (
+                duration < cls.MIN_SEGMENT_DURATION
+                and merged
+                and not items[0].get("is_entry")
+                and merged[-1]["items"][-1].get("scene_key") == items[0].get("scene_key")
+                and sum(int(item.get("duration") or 0) for item in merged[-1]["items"]) + duration
+                <= cls.MAX_SEGMENT_DURATION
+            ):
+                merged[-1]["items"].extend(items)
+                merged[-1]["total_duration"] = sum(
+                    int(item.get("duration") or 0) for item in merged[-1]["items"]
+                )
+                for name in plan.get("characters") or []:
+                    if name not in merged[-1].get("characters", []):
+                        merged[-1].setdefault("characters", []).append(name)
+                index += 1
+                continue
+            merged.append(plan)
+            index += 1
+        for plan_index, plan in enumerate(merged, 1):
+            plan["segment_number"] = plan_index
+        return merged
 
     @classmethod
     def _fallback_segment_plan(cls, ep_n: int, units: List[dict]) -> List[dict]:
@@ -996,14 +1187,32 @@ class StoryboardAgent(AgentInterface):
 
     @classmethod
     def _build_planning_hint(cls, script_context: dict) -> str:
-        """把导入质检的建议时长与问题清单转成分镜规划提示。"""
+        """把目标时长、策略、片段上限与质检要点转成分镜规划提示。"""
         parts: List[str] = []
-        episode_seconds = cls._episode_suggested_seconds(script_context)
-        if episode_seconds:
+        target_seconds = script_context.get("target_duration_seconds")
+        if target_seconds:
+            policy_label = {
+                "keep": "保留内容（不压缩）",
+                "compress": "按目标压缩（台词不低于语速下限）",
+                "pad": "补足到目标（只补非台词停留）",
+            }.get(str(script_context.get("duration_policy") or ""), "仅提示不压缩")
             parts.append(
-                f"本集建议总时长约 {episode_seconds} 秒（按内容完整与节奏舒适优先，可上下浮动）；"
-                f"请在 5-15 秒片段约束内合理规划片段数量，不要为凑时长删减或压缩内容。"
+                f"本集目标时长约 {int(target_seconds)} 秒（策略：{policy_label}）；"
+                f"片段总时长按此目标控制，不得为压缩删减台词或动作。"
             )
+            max_segments = script_context.get("max_segments")
+            if max_segments:
+                parts.append(f"片段数量不得超过 {int(max_segments)} 个。")
+            speech_floor = script_context.get("speech_floor")
+            if speech_floor:
+                parts.append(f"台词按正常语速合计约需 {int(speech_floor)} 秒，不得删减台词。")
+        else:
+            episode_seconds = cls._episode_suggested_seconds(script_context)
+            if episode_seconds:
+                parts.append(
+                    f"本集建议总时长约 {episode_seconds} 秒（按内容完整与节奏舒适优先，可上下浮动）；"
+                    f"请在 5-15 秒片段约束内合理规划片段数量，不要为凑时长删减或压缩内容。"
+                )
         issues = script_context.get("review_issues")
         line_start = script_context.get("line_start")
         line_end = script_context.get("line_end")
@@ -1178,8 +1387,7 @@ class StoryboardAgent(AgentInterface):
             shot_type = "近景"
         else:
             shot_type = "中景"
-        if first and shot_type not in cls.OPENING_SHOT_TYPES:
-            return "中景"
+        # 取消首镜头强制：不再把片段首个 shot 改写成中景/全景（first 仅为兼容旧调用点）
         return shot_type
 
     @staticmethod
@@ -1203,9 +1411,12 @@ class StoryboardAgent(AgentInterface):
         return merged
 
     @classmethod
-    def _allocate_item_shot_durations(cls, item: dict, fragments: List[dict]) -> List[int]:
+    def _allocate_item_shot_durations(
+        cls, item: dict, fragments: List[dict], min_shot_duration: int = 2
+    ) -> List[int]:
         budget = max(cls.MIN_SHOT_DURATION, int(item.get("duration") or cls.MIN_SHOT_DURATION))
-        fragments = cls._coalesce_shot_fragments(fragments, max(1, budget // cls.MIN_SHOT_DURATION))
+        floor = max(cls.MIN_SHOT_DURATION, int(min_shot_duration or cls.MIN_SHOT_DURATION))
+        fragments = cls._coalesce_shot_fragments(fragments, max(1, budget // floor))
         count = len(fragments)
         remaining = budget - count * cls.MIN_SHOT_DURATION
         weights = [max(1, cls._visible_length(fragment["source_text"])) for fragment in fragments]
@@ -1274,7 +1485,9 @@ class StoryboardAgent(AgentInterface):
                 })
             if "".join(fragment["source_text"] for fragment in fragments) != item.get("source_text", item["text"]):
                 raise ValueError(f"{item['unit_id']} 的 source_text 拼接与原文不一致")
-            durations = cls._allocate_item_shot_durations(item, fragments)
+            durations = cls._allocate_item_shot_durations(
+                item, fragments, int(plan.get("min_shot_duration") or 2)
+            )
             fragments = cls._coalesce_shot_fragments(fragments, len(durations))
             for fragment, duration in zip(fragments, durations):
                 shots.append({
@@ -1313,20 +1526,18 @@ class StoryboardAgent(AgentInterface):
             for source_text in source_fragments:
                 global_index = len(shots) + len(fragments)
                 shot_type = "中景" if global_index == 0 or is_speech else "全景"
-                if global_index == 0:
-                    prefix = cls._opening_camera_prefix(shot_type, characters)
-                    content = f"{prefix}人物朝向彼此或镜头侧前方。{source_text}"
-                else:
-                    content = cls._make_shot_content(
-                        shot_type=shot_type,
-                        line=source_text,
-                        characters=item.get("characters") or characters,
-                        is_dialogue=bool(item.get("is_dialogue")),
-                        speaker=item.get("speaker") or "角色",
-                        tone=item.get("tone") or "",
-                    )
+                content = cls._make_shot_content(
+                    shot_type=shot_type,
+                    line=source_text,
+                    characters=item.get("characters") or characters,
+                    is_dialogue=bool(item.get("is_dialogue")),
+                    speaker=item.get("speaker") or "角色",
+                    tone=item.get("tone") or "",
+                )
                 fragments.append({"source_text": source_text, "content": content, "shot_type": shot_type})
-            durations = cls._allocate_item_shot_durations(item, fragments)
+            durations = cls._allocate_item_shot_durations(
+                item, fragments, int(plan.get("min_shot_duration") or 2)
+            )
             fragments = cls._coalesce_shot_fragments(fragments, len(durations))
             for fragment, duration in zip(fragments, durations):
                 shots.append({
@@ -1498,6 +1709,8 @@ class StoryboardAgent(AgentInterface):
         llm_model: str,
         sid: str,
         planning_hint: str = "",
+        min_shot_duration: int = 2,
+        max_segments: Optional[int] = None,
     ) -> List[dict]:
         last_error: Optional[Exception] = None
         for attempt in range(3):
@@ -1518,7 +1731,10 @@ class StoryboardAgent(AgentInterface):
                     label=f"第 {ep_n} 集片段规划",
                     max_retries=1,
                 )
-                return self._validate_segment_plan(ep_n, raw_plan, units)
+                return self._validate_segment_plan(
+                    ep_n, raw_plan, units,
+                    min_shot_duration=min_shot_duration, max_segments=max_segments,
+                )
             except Exception as exc:
                 last_error = exc
                 logger.warning("[Storyboard] Episode %s segment plan validation attempt %d failed: %s", ep_n, attempt + 1, exc)
@@ -1574,14 +1790,52 @@ class StoryboardAgent(AgentInterface):
         return self._fallback_design_segment(ep_n, plan)
 
     @staticmethod
+    def _render_annotated_script(annotated_script: str, units: List[dict]) -> str:
+        """预算缩放后重渲染规划输入：只替换 unit 行的时长，不重新标注。"""
+        by_id = {str(unit.get("unit_id")): unit for unit in units}
+        rendered: List[str] = []
+        for line in str(annotated_script or "").split("\n"):
+            match = re.match(r"^\[(\d+)秒\]\[(U\d+)\]\s*(.*)$", line)
+            if match and match.group(2) in by_id:
+                unit = by_id[match.group(2)]
+                rendered.append(
+                    f"[{int(unit.get('duration') or 0)}秒][{unit.get('unit_id')}] {unit.get('text')}"
+                )
+            else:
+                rendered.append(line)
+        return "\n".join(rendered)
+
+    @classmethod
+    def _apply_timecode_floor(cls, units: List[dict], target_seconds: Any) -> None:
+        """时间码只作参考：unit 取 max(内容, 时间码)；会把总时长拉超目标 1.2 倍时不用。"""
+        if not units or not any(int(unit.get("timecode") or 0) for unit in units):
+            return
+        content_total = sum(int(unit.get("duration") or 0) for unit in units)
+        floored_total = sum(
+            max(int(unit.get("duration") or 0), int(unit.get("timecode") or 0)) for unit in units
+        )
+        try:
+            target = int(target_seconds or 0)
+        except (TypeError, ValueError):
+            target = 0
+        if target > 0 and floored_total > target * 1.2 and content_total <= target * 1.2:
+            # 时间码会把总时长拉超；按内容估算，差距由时长提示展示。
+            return
+        for unit in units:
+            timecode = int(unit.get("timecode") or 0)
+            if timecode > int(unit.get("duration") or 0):
+                unit["duration"] = timecode
+
+    @staticmethod
     def _apply_duration_budget(
         units: List[dict],
         target_seconds: Any,
         ep_n: int,
         progress_note: Optional[Callable[[str], None]] = None,
         advisory: bool = False,
+        policy: Optional[str] = None,
     ) -> List[dict]:
-        """按目标时长缩放单元时长；advisory 时只提示，不牺牲内容与节奏。"""
+        """按用户策略处理单元时长；advisory/keep 只提示，compress 按比例，pad 只补非台词。"""
         try:
             target = int(target_seconds or 0)
         except (TypeError, ValueError):
@@ -1589,21 +1843,45 @@ class StoryboardAgent(AgentInterface):
         if target <= 0 or not units:
             return units
         total = sum(int(unit.get("duration") or 0) for unit in units)
+        if policy == "pad":
+            # 补足策略在低于目标时也要生效：只增加非台词停留。
+            duration_target.normalize_to_target(units, target)
+            if progress_note:
+                progress_note(f"第 {ep_n} 集已按目标补足非台词停留（台词不变）")
+            return units
+        if policy == "compress":
+            # 台词接近语速下限时压缩只会因片段补时变长：直接按保留内容处理（审核 C）。
+            speech_floor = sum(duration_target.unit_speech_floor(unit) for unit in units)
+            minimum = max(speech_floor, 5 * max(1, -(-speech_floor // 15)))
+            if minimum >= total * 0.95:
+                if progress_note:
+                    progress_note(
+                        f"第 {ep_n} 集内容已接近语速下限（最低可达约 {minimum}s），按保留内容生成"
+                    )
+                return units
         if total <= target * 1.2:
             return units
-        if advisory:
+        if advisory or policy == "keep":
             if progress_note:
                 progress_note(
-                    f"第 {ep_n} 集按内容需要约 {total}s，超出原剧本时长 {target}s，按叙事完整优先保留"
+                    f"第 {ep_n} 集按内容需要约 {total}s，超出目标 {target}s，按叙事完整优先保留"
                 )
+            return units
+        if policy == "pad":
+            duration_target.normalize_to_target(units, target)
+            if progress_note:
+                progress_note(f"第 {ep_n} 集已按目标补足非台词停留（台词不变）")
             return units
         ratio = target / total if total else 1
         for unit in units:
-            unit["duration"] = max(2, int(round(int(unit.get("duration") or 2) * ratio)))
+            scaled = max(2, int(round(int(unit.get("duration") or 2) * ratio)))
+            if unit.get("is_dialogue") or unit.get("is_narration"):
+                scaled = max(scaled, duration_target.unit_speech_floor(unit))
+            unit["duration"] = scaled
         scaled = sum(int(unit.get("duration") or 0) for unit in units)
         if scaled > target * 1.2 and progress_note:
             progress_note(
-                f"第 {ep_n} 集内容超出目标时长（{scaled}s > {target}s），已按单元下限压缩"
+                f"第 {ep_n} 集内容超出目标时长（{scaled}s > {target}s），已按语速下限压缩"
             )
         return units
 
@@ -1649,18 +1927,41 @@ class StoryboardAgent(AgentInterface):
         )
         if not units:
             raise Exception(f"第 {ep_n} 集未能识别出动作或台词")
+        target_seconds = int(context.get("target_duration_seconds") or 0)
+        self._apply_timecode_floor(units, context.get("target_duration_seconds"))
         self._apply_duration_budget(
             units,
             context.get("target_duration_seconds"),
             ep_n,
             progress_note,
             advisory=bool(context.get("duration_budget_advisory")),
+            policy=context.get("duration_policy"),
         )
+        # 容差内归一：无策略且总时长在 0.8–1.2 倍之间时轻量归一到目标（不弹窗）。
+        if not context.get("duration_policy") and target_seconds:
+            total_now = sum(int(unit.get("duration") or 0) for unit in units)
+            if 0.8 * target_seconds <= total_now <= 1.2 * target_seconds:
+                duration_target.normalize_to_target(units, target_seconds)
+        # 预算缩放后重新渲染规划输入（F12）：不再调用标注函数，避免时长被算回原值。
+        annotated_script = self._render_annotated_script(annotated_script, units)
 
         logger.info("[Storyboard] Episode %s annotated %d script units", ep_n, len(units))
         if progress_note:
             progress_note(f"第 {ep_n} 集已完成时长标注，正在划分片段")
-        planning_hint = self._build_planning_hint(context)
+        # 有目标时单个镜头不少于 3 秒；片段数上限按实际总时长（不是目标）与场景数取大。
+        has_target = bool(context.get("target_duration_seconds"))
+        min_shot_duration = 3 if has_target else 2
+        scene_count = len({unit.get("scene_key") for unit in units}) or 1
+        total_after_budget = sum(int(unit.get("duration") or 0) for unit in units)
+        max_segments = (
+            max(total_after_budget // self.MIN_SEGMENT_DURATION, scene_count)
+            if total_after_budget else None
+        )
+        planning_hint = self._build_planning_hint({
+            **context,
+            "max_segments": max_segments,
+            "speech_floor": sum(duration_target.unit_speech_floor(unit) for unit in units),
+        })
         plans = await _heartbeat(
             self._plan_episode_segments(
                 ep_n,
@@ -1672,6 +1973,8 @@ class StoryboardAgent(AgentInterface):
                 llm_model,
                 sid,
                 planning_hint=planning_hint,
+                min_shot_duration=min_shot_duration,
+                max_segments=max_segments,
             ),
             f"第 {ep_n} 集正在划分片段，模型仍在返回",
             f"ep{ep_n}:plan",
@@ -1759,12 +2062,8 @@ class StoryboardAgent(AgentInterface):
 
     @classmethod
     def _normalize_first_shot_type(cls, shots: List[dict]) -> None:
-        if not shots:
-            return
-        if shots[0].get("shot_type") not in cls.OPENING_SHOT_TYPES:
-            shots[0]["shot_type"] = "中景"
-            content = shots[0].get("content", "")
-            shots[0]["content"] = re.sub(r"^(近景|过肩近景|特写|大特写)", "中景", content, count=1)
+        # 取消强制开场镜头：站位一致性交给站位连续性检查，不再改写首镜头景别/描述。
+        return
 
     @classmethod
     def _ensure_segment_duration(cls, shots: List[dict]) -> int:
@@ -2221,6 +2520,21 @@ class StoryboardAgent(AgentInterface):
         if not episodes:
             raise Exception("剧本数据中不包含有效集数列表(episodes)")
 
+        # 时长策略：用户选择绑定剧本正文指纹。分镜阶段不弹窗（剧本已锁定，改了也没用）：
+        # 有效策略按策略生成；没有有效策略时按「保留内容」生成，只在进度里提示超出目标。
+        from core import script_revision
+        body_fingerprint = script_revision.structure_fingerprint(script_data, scope="body")
+        raw_policy = session_meta.get("duration_policy") if isinstance(session_meta, dict) else None
+        valid_policy: Optional[dict] = None
+        if isinstance(raw_policy, dict):
+            candidate = str(raw_policy.get("policy") or "")
+            if candidate in ("keep", "compress", "pad") and raw_policy.get("base_version") == body_fingerprint:
+                valid_policy = raw_policy
+        if valid_policy:
+            logger.info("[Storyboard] duration policy applied: %s", valid_policy.get("policy"))
+        elif isinstance(raw_policy, dict):
+            logger.info("[Storyboard] duration policy expired; falling back to keep")
+
         # 检查是否有已存在的分镜数据，识别需要生成的集数
         existing_storyboard = artifacts.get("storyboard", {})
         existing_story_eps = existing_storyboard.get("episodes", [])
@@ -2228,11 +2542,14 @@ class StoryboardAgent(AgentInterface):
         # 建立已生成的 segments 索引
         ready_eps = {e["episode_number"] for e in existing_story_eps if e.get("segments")}
         
-        # 确定需要处理的集数：该集还没有 segments，或该集被显式要求重跑
+        # 确定需要处理的集数：该集还没有 segments，或该集被显式要求重跑；
+        # 时长策略变更时重跑全部分镜（否则已有 segments 的集会被跳过，策略不生效）。
         rerun_eps = self._rerun_episode_numbers(intervention)
+        force_policy_rerun = bool(intervention and "duration_policy" in intervention)
         episodes_to_proc = [
             ep for ep in episodes
-            if ep.get("episode_number") not in ready_eps
+            if force_policy_rerun
+            or ep.get("episode_number") not in ready_eps
             or self._as_episode_number(ep.get("episode_number")) in rerun_eps
         ]
         if rerun_eps:
@@ -2276,15 +2593,28 @@ class StoryboardAgent(AgentInterface):
             script_meta = script_data.get("meta") if isinstance(script_data.get("meta"), dict) else {}
             baseline_text = str(script_meta.get("original_text") or "")
             review_issues, suggested_total_seconds = self._review_context(script_data, script_meta)
+            # 每集目标：会话（用户填写/弹窗修改）优先，其次剧本产物；支持按集覆盖。
+            effective_target: Optional[int] = None
+            for target_source in (session_meta, script_meta):
+                if not isinstance(target_source, dict):
+                    continue
+                entry = duration_target.target_for_episode(target_source, ep_n)
+                if entry.get("seconds") is not None:
+                    effective_target = int(entry["seconds"])
+                    break
+            # 目标以会话/剧本为准；策略里记录的目标只在两者都没有时兜底（审核 B）。
+            if effective_target is None:
+                effective_target = duration_target.clamp_target_seconds((valid_policy or {}).get("target"))
             script_context = {
                 "annotations": script_data.get("line_annotations"),
                 "scene_spans": script_data.get("scene_spans"),
                 "line_start": ep.get("line_start"),
                 "line_end": ep.get("line_end"),
                 "baseline_line_count": len(baseline_text.split("\n")) if baseline_text else None,
-                "target_duration_seconds": script_meta.get("target_duration_seconds"),
-                # 导入剧本的目标时长只作提示，不压缩已按台词规划的单元时长
-                "duration_budget_advisory": script_meta.get("duration_budget") == "advisory",
+                "target_duration_seconds": effective_target,
+                # 无有效策略时只提示不压缩；压缩/补足由用户选择后启用。
+                "duration_budget_advisory": valid_policy is None,
+                "duration_policy": str(valid_policy.get("policy")) if valid_policy else None,
                 # 质检建议只软引导分段规划；stale/截断时上游已返回空值
                 "suggested_total_seconds": suggested_total_seconds,
                 "episode_count": len(episodes),

@@ -22,7 +22,7 @@ Unless the revision direction explicitly requires otherwise, preserve the origin
 1. Follow the revision direction strictly; leave unrelated content unchanged.
 2. Do NOT add or remove episodes and do NOT change episode numbers. The output MUST contain exactly one entry per input episode, with matching episode_number.
 3. Keep the episode structure and scene-slate format (`Episode N - Scene N day/night INT/EXT location`), `Characters:` lines, `<action>` lines and dialogue lines.
-4. Keep each episode at roughly 25-30 action/dialogue lines and never exceed 30 lines; episode titles, scene slates and character lines do not count.
+4. Keep each episode at roughly {min_lines}-{max_lines} action/dialogue lines and never exceed {max_lines} lines; episode titles, scene slates and character lines do not count.
 5. Preserve the film type and subject mode; do NOT revert to conflict/face-slap short-drama framing and do NOT change the subject mode.
 6. Every action line MUST start with `<action>` and MUST NOT exceed 20 characters.
 7. Do NOT describe unfilmable inner thoughts and do NOT convey information through on-screen text.

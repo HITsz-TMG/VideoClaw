@@ -140,7 +140,7 @@ class FakeSteps:
         return self
 
     async def _fake_plan(self, ep_n, ep_t, annotated_script, units, characters, settings,
-                         llm_model, sid, planning_hint=""):
+                         llm_model, sid, planning_hint="", **_kwargs):
         start = time.monotonic()
         if self.plan_sleep:
             await asyncio.sleep(self.plan_sleep)

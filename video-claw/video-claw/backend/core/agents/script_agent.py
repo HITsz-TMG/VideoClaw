@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from prompts.loader import load_prompt_with_fallback
 
-from .. import script_import, script_review, script_revision
+from .. import duration_target, script_cleaning, script_estimate, script_import, script_review, script_revision
 from ..script_errors import ScriptActionNotSupportedError
 from .base_agent import AgentInterface
 
@@ -158,6 +158,23 @@ def _match_alias_by_position(text: str, aliases: dict[str, str]) -> Optional[str
 class ScriptWriterAgent(AgentInterface):
     MIN_EPISODE_LINES = 25
     MAX_EPISODE_LINES = 30
+
+    @staticmethod
+    def _episode_line_bounds(target_seconds: Any) -> tuple:
+        """每集行数区间：有目标时按「目标/3.5」计算，无目标时沿用 25–30 行。"""
+        try:
+            target = int(target_seconds or 0)
+        except (TypeError, ValueError):
+            target = 0
+        if target <= 0:
+            return ScriptWriterAgent.MIN_EPISODE_LINES, ScriptWriterAgent.MAX_EPISODE_LINES
+        max_lines = max(3, min(30, int(round(target / 3.5))))
+        return max(2, max_lines - 2), max_lines
+
+    def _episode_line_bounds_from_input(self, input_data: Dict[str, Any]) -> tuple:
+        session_meta = self._session_meta(input_data)
+        target = session_meta.get("target_duration_seconds") if isinstance(session_meta, dict) else None
+        return self._episode_line_bounds(target)
 
     def __init__(self):
         super().__init__(name="ScriptWriter")
@@ -359,6 +376,7 @@ class ScriptWriterAgent(AgentInterface):
         film_type = self._normalize_film_type(meta.get("film_type")) or DEFAULT_FILM_TYPE
         subject_mode = self._normalize_subject_mode(meta.get("subject_mode")) or DEFAULT_SUBJECT_MODE
         is_zh = self._session_language(input_data, instruction=instruction) == "zh"
+        min_episode_lines, max_episode_lines = self._episode_line_bounds_from_input(input_data)
         llm_model = self._require_input(input_data, "llm_model")
         web_search = input_data.get("web_search", False)
 
@@ -393,6 +411,8 @@ class ScriptWriterAgent(AgentInterface):
                 settings=json.dumps(current.get("settings") or [], ensure_ascii=False),
                 film_type=film_type,
                 subject_mode=subject_mode,
+                min_lines=min_episode_lines,
+                max_lines=max_episode_lines,
             )
             _log(20, "正在请求模型修订目标集...")
             for attempt in range(2):
@@ -442,6 +462,8 @@ class ScriptWriterAgent(AgentInterface):
                 settings=json.dumps(current.get("settings") or [], ensure_ascii=False),
                 film_type=film_type,
                 subject_mode=subject_mode,
+                min_lines=min_episode_lines,
+                max_lines=max_episode_lines,
             )
             _log(20, "正在请求模型修订全剧...")
             for attempt in range(2):
@@ -924,6 +946,55 @@ class ScriptWriterAgent(AgentInterface):
             )
         return "\n\n".join(blocks)
 
+    async def _clean_estimate_with_model(
+        self,
+        cleaning: Any,
+        characters: List[dict],
+        is_zh: bool,
+        call,
+    ) -> Optional[List[dict]]:
+        """清洗裁决与逐行时长估算：对规则层判不准的行做一次结构化调用。"""
+        pending = [
+            (position, cleaning.clean_lines[position])
+            for position, info in cleaning.line_info.items()
+            if info.get("kind") in ("text", "dialogue", "narration", "scene_desc")
+        ]
+        if not pending:
+            return None
+        names = [str(item.get("name") or "").strip() for item in characters or [] if isinstance(item, dict)]
+        numbered = "\n".join(f"{position} | {line}" for position, line in sorted(pending))
+        prompt = _get_script_prompt("import_clean_estimate", "zh" if is_zh else "en").format(
+            characters="、".join(name for name in names if name) or "（未知）",
+            numbered_lines=numbered,
+        )
+        raw = await call(prompt)
+        parsed = self._extract_json_from_text(raw)
+        return parsed if isinstance(parsed, list) else None
+
+    @staticmethod
+    def _per_episode_duration_labels(lines: List[str], episodes: List[dict]) -> Dict[str, dict]:
+        """按集标题分块解析时长标签，供分镜按集取目标（用户填写优先，不覆盖）。"""
+        if not episodes or len(episodes) <= 1:
+            return {}
+        candidates = [
+            item for item in script_import.detect_candidates(lines)
+            if item.get("level") == "episode"
+        ]
+        if len(candidates) < 2:
+            return {}
+        result: Dict[str, dict] = {}
+        for index, candidate in enumerate(candidates):
+            start = int(candidate.get("line") or 0)
+            end = (
+                int(candidates[index + 1].get("line") or len(lines))
+                if index + 1 < len(candidates) else len(lines)
+            )
+            seconds = duration_target.parse_script_duration_labels(lines[start:end])
+            if seconds:
+                number = str(candidate.get("number") or index + 1)
+                result[number] = {"seconds": seconds, "source": duration_target.SOURCE_SCRIPT_LABEL}
+        return result
+
     async def _run_import_script(self, input_data: Dict[str, Any]) -> Dict:
         """保真导入：只做结构解析、角色/场景与元信息提取，不调用生成/评估/修订/删减。"""
         from models.file_reader import FileReader
@@ -1043,24 +1114,115 @@ class ScriptWriterAgent(AgentInterface):
         subject_mode = self._normalize_subject_mode(meta_data.get("subject_mode")) or DEFAULT_SUBJECT_MODE
 
         self._report_progress("剧本导入", "正在组装结构化剧本...", 90)
+        # 清洗：规则层在原文行号上运行，产物组装使用清洗后的行列表；
+        # 集级分段点与场景标题映射按「原文行号→清洗后行号」换算后再传入。
+        cleaning = script_cleaning.clean_script(raw_text)
+        if cleaning.summary.get("removed_lines"):
+            self._report_progress(
+                "剧本导入", f"已清理 {cleaning.summary['removed_lines']} 行非正文", 86
+            )
+        # 清洗裁决与逐行时长：与清洗合并为一次模型调用；失败回退规则层。
+        try:
+            model_decisions = await self._clean_estimate_with_model(
+                cleaning,
+                (script_import.extract_cast(lines) or []) + list(inferred_characters or []),
+                is_zh,
+                _call,
+            )
+            if model_decisions:
+                applied = script_cleaning.apply_model_decisions(cleaning, model_decisions)
+                logger.info("[ScriptImport] model decisions: %s", applied)
+        except Exception:
+            logger.warning("[ScriptImport] 清洗裁决失败，回退规则层", exc_info=True)
+        clean_text = "\n".join(cleaning.clean_lines)
+        clean_starts = [
+            cleaning.line_map[line]
+            for line in (llm_starts or [])
+            if line in cleaning.line_map
+        ]
+        clean_heading_mapping = {
+            cleaning.line_map[line]: name
+            for line, name in (heading_mapping or {}).items()
+            if line in cleaning.line_map
+        }
         artifact = script_import.build_import_artifact(
-            raw_text,
+            clean_text,
             session_id=sid,
-            title=str(meta_data.get("title") or "").strip(),
+            title=str(meta_data.get("title") or cleaning.meta.get("title") or "").strip(),
             logline=str(meta_data.get("logline") or "").strip(),
             genre=meta_data.get("genre") if isinstance(meta_data.get("genre"), list) else [],
-            mood=str(meta_data.get("mood") or "").strip(),
+            mood=str(meta_data.get("mood") or cleaning.meta.get("tone") or "").strip(),
             film_type=film_type,
             subject_mode=subject_mode,
-            llm_start_lines=llm_starts,
+            llm_start_lines=clean_starts or None,
             inferred_characters=inferred_characters,
             inferred_settings=inferred_settings,
-            setting_by_heading_line=heading_mapping,
+            setting_by_heading_line=clean_heading_mapping or None,
         )
         meta = artifact.setdefault("meta", {})
         # 导入剧本以内容完整与节奏舒适优先：原文目标时长只作提示，不再硬压分镜
         meta["duration_budget"] = "advisory"
+        # 上传原文（截断上限）与清洗摘要：被剔除的行可逐行回查。
+        raw_limit = 200000
+        meta["raw_source_text"] = raw_text[:raw_limit]
+        import_summary = dict(cleaning.summary)
+        import_summary["truncated"] = len(raw_text) > raw_limit
+        meta["import_summary"] = import_summary
+        # 行标注：把清洗层判定的叠加层/时间码/说话人合并进清洗后的标注。
+        for item in artifact.get("line_annotations") or []:
+            if not isinstance(item, dict):
+                continue
+            info = cleaning.line_info.get(item.get("line"))
+            if not info:
+                continue
+            if info.get("kind") in ("subtitle", "sfx", "effect", "transition", "caption", "ui_text"):
+                # caption（字幕/音效类裁决）与 ui_text（屏幕界面文字）都不参与计时。
+                item["type"] = "subtitle" if info["kind"] == "caption" else info["kind"]
+                item["overlay"] = True
+            elif info.get("kind") in ("scene_desc", "heading", "placeholder"):
+                item["type"] = info["kind"]
+            item["kind"] = info.get("kind")
+            if info.get("timecode") is not None:
+                item["timecode"] = int(info["timecode"])
+            if info.get("speaker"):
+                item["speaker"] = info["speaker"]
+            if info.get("spoken_text"):
+                item["spoken_text"] = info["spoken_text"]
+            if info.get("action_text"):
+                item["action_text"] = info["action_text"]
+            if info.get("model_duration") is not None:
+                item["duration"] = int(info["model_duration"])
+            if info.get("table_row"):
+                item["table_row"] = True
+        # 目标来源判定：用户填写 > 剧本标注（多集按集数折算）> 默认 30s
+        session_target = session_meta.get("target_duration_seconds") if isinstance(session_meta, dict) else None
+        label_seconds = duration_target.parse_script_duration_labels(lines)
+        if label_seconds is None:
+            label_seconds = duration_target.clamp_target_seconds(meta.get("target_duration_seconds"))
+        if label_seconds is None:
+            # 规格：没有时长标签时，取表格时间码之和作为目标。
+            timecode_total = sum(int(info.get("timecode") or 0) for info in cleaning.line_info.values())
+            if timecode_total > 0:
+                label_seconds = duration_target.clamp_target_seconds(timecode_total)
+        resolved_target = duration_target.resolve_target_duration(
+            user_value=session_target,
+            script_label_value=label_seconds,
+            script_label_units=max(1, len(artifact.get("episodes") or [])),
+        )
+        meta["target_duration_seconds"] = resolved_target["seconds"]
+        meta["target_duration_source"] = resolved_target["source"]
+        if resolved_target.get("global_seconds"):
+            meta["target_duration_global_seconds"] = resolved_target["global_seconds"]
+        # 多集各自标注优先于全局折算；用户明确填写时不被覆盖。
+        if session_target is None:
+            per_episode = self._per_episode_duration_labels(lines, artifact.get("episodes") or [])
+            if per_episode:
+                meta["target_duration_by_episode"] = per_episode
         artifact.pop("source_episode_count", None)
+        estimate = script_estimate.refresh_artifact(artifact)
+        self._report_progress(
+            "剧本导入", f"正文预估约 {estimate.get('total', 0)}s", 95
+        )
         self._save_result(artifact, sid, is_zh)
         self._report_progress("剧本导入", "剧本解析完成", 100)
         return {
@@ -1111,14 +1273,15 @@ class ScriptWriterAgent(AgentInterface):
         return True
 
     @classmethod
-    def _script_length_stats(cls, script_text: str) -> List[dict]:
+    def _script_length_stats(cls, script_text: str, max_lines: Optional[int] = None) -> List[dict]:
+        limit = int(max_lines or cls.MAX_EPISODE_LINES)
         stats: List[dict] = []
         for block in cls._split_episode_blocks(script_text):
             counted = [line for line in block["lines"] if cls._is_counted_script_line(line)]
             stats.append({
                 "episode_number": block["episode_number"],
                 "line_count": len(counted),
-                "too_long": len(counted) > cls.MAX_EPISODE_LINES,
+                "too_long": len(counted) > limit,
             })
         return stats
 
@@ -1359,6 +1522,7 @@ class ScriptWriterAgent(AgentInterface):
                 sequel_idea = sequel_idea.strip()
 
             _log_progress(30, "正在生成续写剧本文本...")
+            min_episode_lines, max_episode_lines = self._episode_line_bounds_from_input(input_data)
             prompt_name = "smart_continue_script"
             prompt = _get_script_prompt(prompt_name, lang).format(
                 episodes_text=existing_episodes_text,
@@ -1368,7 +1532,9 @@ class ScriptWriterAgent(AgentInterface):
                 sequel_idea=sequel_idea,
                 start_episode_num=last_episode_num + 1,
                 film_type=film_type,
-                subject_mode=subject_mode
+                subject_mode=subject_mode,
+                min_lines=min_episode_lines,
+                max_lines=max_episode_lines,
             )
             
             _log_progress(45, "正在生成续写初稿...")
@@ -1388,7 +1554,9 @@ class ScriptWriterAgent(AgentInterface):
                 dialogue_critique=dialogue_critique, 
                 plot_critique=plot_critique,
                 film_type=film_type,
-                subject_mode=subject_mode
+                subject_mode=subject_mode,
+                min_lines=min_episode_lines,
+                max_lines=max_episode_lines,
             )
             sequel_script_text = await asyncio.to_thread(self._cancellable_query, llm, revise_prompt, [], llm_model, True, sid, web_search)
 
@@ -1490,6 +1658,15 @@ class ScriptWriterAgent(AgentInterface):
                 episodes = 4
             is_zh = self._session_language(input_data, body=idea) == "zh"
 
+            # 每集目标与行数区间：用户填写 > idea > 默认；无目标时沿用 25–30 行。
+            session_meta = self._session_meta(input_data)
+            session_target = session_meta.get("target_duration_seconds") if isinstance(session_meta, dict) else None
+            resolved_target = duration_target.resolve_target_duration(
+                user_value=session_target,
+                idea_value=duration_target.parse_idea_duration(idea),
+            )
+            min_episode_lines, max_episode_lines = self._episode_line_bounds(resolved_target["seconds"])
+
             from config import settings as app_settings
             from models.llm_client import LLM
             os.makedirs(app_settings.TEMP_DIR, exist_ok=True)
@@ -1528,7 +1705,7 @@ class ScriptWriterAgent(AgentInterface):
             async def _trim_script_if_needed(script_text: str, phase: str) -> str:
                 trimmed = script_text
                 for attempt in range(2):
-                    stats = self._script_length_stats(trimmed)
+                    stats = self._script_length_stats(trimmed, max_episode_lines)
                     overlong = [item for item in stats if item.get("too_long")]
                     if not overlong:
                         return trimmed
@@ -1538,11 +1715,11 @@ class ScriptWriterAgent(AgentInterface):
                         attempt + 1,
                         stats,
                     )
-                    _log_progress(12 if phase == "初稿" else 45, f"{phase}篇幅超限，正在删减到每集{self.MAX_EPISODE_LINES}行以内...")
+                    _log_progress(12 if phase == "初稿" else 45, f"{phase}篇幅超限，正在删减到每集{max_episode_lines}行以内...")
                     trim_prompt = _get_script_prompt("trim_script", "zh" if is_zh else "en").format(
                         script_text=trimmed,
-                        min_lines=self.MIN_EPISODE_LINES,
-                        max_lines=self.MAX_EPISODE_LINES,
+                        min_lines=min_episode_lines,
+                        max_lines=max_episode_lines,
                         line_report=self._length_feedback(stats),
                         film_type=film_type,
                         subject_mode=subject_mode,
@@ -1568,8 +1745,8 @@ class ScriptWriterAgent(AgentInterface):
                         script_text=repaired,
                         episodes=episodes,
                         episode_report=feedback,
-                        min_lines=self.MIN_EPISODE_LINES,
-                        max_lines=self.MAX_EPISODE_LINES,
+                        min_lines=min_episode_lines,
+                        max_lines=max_episode_lines,
                         film_type=film_type,
                         subject_mode=subject_mode,
                     )
@@ -1579,7 +1756,10 @@ class ScriptWriterAgent(AgentInterface):
 
             # 1. Generate full script
             _log_progress(10, "正在生成完整剧本文本初稿...")
-            prompt = _get_script_prompt("generate_script", "zh" if is_zh else "en").format(idea=idea, style=style, episodes=episodes, film_type=film_type, subject_mode=subject_mode)
+            prompt = _get_script_prompt("generate_script", "zh" if is_zh else "en").format(
+                idea=idea, style=style, episodes=episodes, film_type=film_type,
+                subject_mode=subject_mode, min_lines=min_episode_lines, max_lines=max_episode_lines,
+            )
 
             full_script_text = await asyncio.to_thread(self._cancellable_query, llm, prompt, [], llm_model, True, sid, web_search)
             logger.info(f"[ScriptWriter] Initial script generated ({len(full_script_text)} chars)")
@@ -1600,7 +1780,9 @@ class ScriptWriterAgent(AgentInterface):
                 dialogue_critique=dialogue_critique, 
                 plot_critique=plot_critique,
                 film_type=film_type,
-                subject_mode=subject_mode
+                subject_mode=subject_mode,
+                min_lines=min_episode_lines,
+                max_lines=max_episode_lines,
             )
             full_script_text = await asyncio.to_thread(self._cancellable_query, llm, revise_prompt, [], llm_model, True, sid, web_search)
             logger.info(f"[ScriptWriter] Final script generated ({len(full_script_text)} chars)")
@@ -1712,7 +1894,11 @@ class ScriptWriterAgent(AgentInterface):
                     "generation_prompt": idea,
                     "original_text": full_script_text,
                     "film_type": film_type,
-                    "subject_mode": subject_mode
+                    "subject_mode": subject_mode,
+                    "target_duration_seconds": resolved_target["seconds"],
+                    "target_duration_source": resolved_target["source"],
+                    # 与导入一致：策略实现前只提示不压缩
+                    "duration_budget": "advisory",
                 },
                 "title": meta_data.get("title", "Generated Script"),
                 "logline": meta_data.get("logline", ""),
@@ -1723,6 +1909,7 @@ class ScriptWriterAgent(AgentInterface):
                 "episodes": all_episodes
             }
             
+            script_estimate.refresh_artifact(final_json)
             self._save_result(final_json, sid, is_zh)
             _log_progress(100, "剧本结构化解析完成！")
             return final_json

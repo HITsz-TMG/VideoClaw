@@ -606,7 +606,7 @@ def test_continuity_patch_rejected_rolls_back(monkeypatch, caplog):
     settings = [{"name": "办公室"}]
 
     async def fake_plan(ep_n, ep_t, annotated_script, units, characters, settings,
-                        llm_model, sid, planning_hint=""):
+                        llm_model, sid, planning_hint="", **_kwargs):
         return [StoryboardAgent._segment_plan_from_units(ep_n, 1, units)]
 
     async def fake_design(ep_n, ep_t, plan, style, llm_model, sid, planning_hint=""):

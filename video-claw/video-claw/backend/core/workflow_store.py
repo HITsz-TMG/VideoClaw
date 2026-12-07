@@ -149,7 +149,22 @@ def split_preview(artifact: Any) -> Tuple[Any, Optional[Dict[str, Any]]]:
     return base, (preview or None)
 
 
-def artifact_has_pending(stage: str, art: Any) -> bool:
+def pending_duration_policy_valid(art: Any, body_fingerprint: Optional[str] = None) -> bool:
+    """分镜时长待决信息是否有效（状态重算与产物提交共用同一判据）。
+
+    无剧本正文指纹时保守视为有效；有指纹时必须与待决信息记录的指纹一致。
+    """
+    if not isinstance(art, dict):
+        return False
+    pending = art.get("pending_duration_policy")
+    if not isinstance(pending, dict):
+        return False
+    if body_fingerprint is None:
+        return True
+    return pending.get("base_version") == body_fingerprint
+
+
+def artifact_has_pending(stage: str, art: Any, body_fingerprint: Optional[str] = None) -> bool:
     """完整性判据（与状态重算同口径）：True 表示仍有待处理条目，不能晋升为正式快照。"""
     if not isinstance(art, dict) or not art:
         return True
@@ -160,6 +175,8 @@ def artifact_has_pending(stage: str, art: Any) -> bool:
             not s.get("selected") for s in sets if isinstance(s, dict)
         )
     if stage == "storyboard":
+        if pending_duration_policy_valid(art, body_fingerprint):
+            return True
         episodes = art.get("episodes", [])
         return not episodes or any(not ep.get("segments") for ep in episodes if isinstance(ep, dict))
     if stage == "reference_generation":
@@ -241,6 +258,7 @@ def build_stage_changes(
     after: Dict[str, Any],
     *,
     has_working: Iterable[str] = (),
+    body_fingerprint: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """比较前后有效产物，生成 commit 的 stage_changes（内容未变的阶段不出现）。"""
     working_stages = set(has_working)
@@ -251,7 +269,7 @@ def build_stage_changes(
         change: Dict[str, Any] = {"stage": stage}
         if a_base != b_base and a_base is not None:
             base = a_base if isinstance(a_base, dict) else {"value": a_base}
-            if artifact_has_pending(stage, base):
+            if artifact_has_pending(stage, base, body_fingerprint):
                 change["working"] = base
             else:
                 change["promote"] = True
@@ -417,6 +435,7 @@ __all__ = [
     "PREVIEW_KEYS",
     "STAGE_MEDIA",
     "artifact_has_pending",
+    "pending_duration_policy_valid",
     "build_stage_changes",
     "carried_media",
     "execution_item_key",

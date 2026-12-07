@@ -38,6 +38,21 @@ class ProjectStartRequest(BaseModel):
     enable_concurrency: Optional[bool] = True
     web_search: Optional[bool] = False
     episodes: Optional[int] = None
+    # 每集目标时长（秒）：仅用户明确填写时传入；未传时由剧本标注/idea/默认值推导
+    target_duration_seconds: Optional[int] = None
+
+    @field_validator("target_duration_seconds", mode="before")
+    @classmethod
+    def _validate_target_duration(cls, value: Any) -> Optional[int]:
+        if value is None or value == "":
+            return None
+        try:
+            parsed = int(float(value))
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("parameter_invalid: target_duration_seconds 必须为整数")
+        if parsed < 5 or parsed > 120:
+            raise ValueError("parameter_invalid: target_duration_seconds 必须在 5-120 之间")
+        return parsed
 
     @field_validator("video_duration", "video_fps", "video_short_edge", mode="before")
     @classmethod

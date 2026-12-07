@@ -25,7 +25,7 @@ Unless the revision direction explicitly requires otherwise, preserve the origin
 1. Revise the target episode only; do NOT output, rewrite or continue any other episode.
 2. The target episode number MUST stay unchanged; you may revise its title and body.
 3. Keep the scene-slate format (`Episode N - Scene N day/night INT/EXT location`), `Characters:` lines, `<action>` lines and dialogue lines.
-4. Keep the target episode at roughly 25-30 action/dialogue lines and never exceed 30 lines; episode titles, scene slates and character lines do not count.
+4. Keep the target episode at roughly {min_lines}-{max_lines} action/dialogue lines and never exceed {max_lines} lines; episode titles, scene slates and character lines do not count.
 5. Preserve the film type and subject mode; do NOT revert to conflict/face-slap short-drama framing.
 6. Every action line MUST start with `<action>` and MUST NOT exceed 20 characters.
 7. Do NOT describe unfilmable inner thoughts and do NOT convey information through on-screen text.

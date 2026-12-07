@@ -11,7 +11,7 @@ Please optimize and revise the original script based on these suggestions. This 
 You must strictly follow these hard requirements:
 1. Output ONLY the complete revised script text, with no introductory or concluding filler text, and no Markdown code fences.
 2. Keep the original episode count, main characters, main settings, and story direction. Do not add side plots or expand the story.
-3. Each episode must contain 25-30 action/dialogue lines and must NEVER exceed 30. Episode headings, scene headings, and character-list lines do not count.
+3. Each episode must contain {min_lines}-{max_lines} action/dialogue lines and must NEVER exceed {max_lines}. Episode headings, scene headings, and character-list lines do not count.
 4. If the revisions make the script longer, control the length by deleting repeated reaction actions, empty transitions, and side content unrelated to the type goal. Do not turn complete dialogue into short, choppy fragments.
 5. Each action line must start with `<action>` and remain concise.
 6. Do NOT describe unfilmable inner thoughts, and do NOT convey information through on-screen text.

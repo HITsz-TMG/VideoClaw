@@ -455,7 +455,7 @@ def _text_annotation(judge: str) -> Dict[str, Any]:
 
 
 def parse_duration_seconds(text: str) -> Optional[int]:
-    """支持 90秒 / 约90秒 / 1分30秒 / 1:30 / 90s。"""
+    """支持 90秒 / 约90秒 / 1分30秒 / 1:30 / 90s / 2分钟。"""
     value = str(text or "")
     match = re.search(r"(\d+)\s*分\s*(\d+)\s*秒", value)
     if match:
@@ -463,7 +463,10 @@ def parse_duration_seconds(text: str) -> Optional[int]:
     match = re.search(r"(\d+)\s*[:：]\s*(\d+)", value)
     if match:
         return int(match.group(1)) * 60 + int(match.group(2))
-    match = re.search(r"(\d+)\s*(?:秒|s|S)\b", value) or re.search(r"(\d+)\s*秒", value)
+    match = re.search(r"(\d+)\s*分钟", value) or re.search(r"(\d+)\s*分(?!\d)", value)
+    if match:
+        return int(match.group(1)) * 60
+    match = re.search(r"(\d+)\s*(?:秒|s|S)(?![a-zA-Z])", value)
     if match:
         return int(match.group(1))
     return None

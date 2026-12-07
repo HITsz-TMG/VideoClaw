@@ -244,6 +244,25 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
   const reviewKey = pendingReview?.created_at || (pendingReview ? 'pending' : '');
   const reviewIssues = Array.isArray(pendingReview?.issues) ? pendingReview.issues : [];
 
+  // 时长提示：目标、估算与最低可达；手改后由后端规则估算刷新。
+  const durationCheck = (data.meta?.duration_check || null) as {
+    status?: string;
+    target_seconds?: number | null;
+    target_source?: string;
+    estimate_seconds?: number;
+    minimum_seconds?: number;
+  } | null;
+  const importSummary = (data.meta?.import_summary || null) as {
+    removed_lines?: number;
+    removed?: Array<{ line?: number; text?: string; kind?: string; reason?: string }>;
+  } | null;
+  const [showRemovedLines, setShowRemovedLines] = useState(false);
+  const [targetDraft, setTargetDraft] = useState('');
+  const [savingTarget, setSavingTarget] = useState(false);
+  const [targetOverride, setTargetOverride] = useState<number | null>(null);
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [policyNotice, setPolicyNotice] = useState('');
+
   const [editingEpisodeIndex, setEditingEpisodeIndex] = useState<number | null>(null);
   const [savingEpisodeIndex, setSavingEpisodeIndex] = useState<number | null>(null);
   const [episodeDraft, setEpisodeDraft] = useState<{ title: string; content: string }>({ title: '', content: '' });
@@ -679,6 +698,122 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
         </div>
       )}
       <div className="flex-1 min-w-0 overflow-y-auto p-4 sm:p-6">
+
+        {durationCheck && durationCheck.status && durationCheck.status !== 'unknown' && (
+          <div className={`mb-4 rounded-xl border px-4 py-3 text-xs ${
+            durationCheck.status === 'over'
+              ? 'border-red-200 bg-red-50 text-red-800'
+              : durationCheck.status === 'under'
+                ? 'border-amber-200 bg-amber-50 text-amber-800'
+                : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+          }`}>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <span className="font-bold">
+                目标 {targetOverride ?? durationCheck.target_seconds ?? '-'}s
+                {durationCheck.target_source === 'user'
+                  ? '（用户填写）'
+                  : durationCheck.target_source === 'idea'
+                    ? '（idea）'
+                    : durationCheck.target_source === 'script_label'
+                      ? '（剧本标注）'
+                      : durationCheck.target_source === 'default'
+                        ? '（默认）'
+                        : ''}
+              </span>
+              <span>估算 {durationCheck.estimate_seconds ?? '-'}s</span>
+              <span>最低可达 {durationCheck.minimum_seconds ?? '-'}s</span>
+              <span className="font-bold">
+                {durationCheck.status === 'over' ? '超出目标' : durationCheck.status === 'under' ? '低于目标' : '接近目标'}
+              </span>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <input
+                type="number"
+                min={5}
+                max={120}
+                placeholder={String(durationCheck.target_seconds ?? 20)}
+                value={targetDraft}
+                onChange={(e) => setTargetDraft(e.target.value)}
+                className="w-20 rounded border border-current/20 bg-white/80 px-2 py-1 text-xs"
+              />
+              <button
+                onClick={async () => {
+                  const value = parseInt(targetDraft || String(durationCheck.target_seconds ?? 20), 10);
+                  if (!Number.isFinite(value) || value < 5 || value > 120) {
+                    setActionError({ message: '目标时长需在 5-120 秒之间' });
+                    return;
+                  }
+                  setSavingTarget(true);
+                  try {
+                    const resp = await apiFetch(`/api/project/${sessionId}/preferences`, {
+                      method: 'PATCH',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ target_duration_seconds: value }),
+                    });
+                    if (!resp.ok) throw new Error('保存目标失败');
+                    setTargetDraft('');
+                    setTargetOverride(value);
+                    onArtifactMutated?.();
+                  } catch (error) {
+                    setActionError({ message: error instanceof Error ? error.message : '保存目标失败' });
+                  } finally {
+                    setSavingTarget(false);
+                  }
+                }}
+                disabled={savingTarget}
+                className="rounded bg-current/10 px-2 py-1 font-bold disabled:opacity-50"
+              >
+                调整目标
+              </button>
+              {importSummary && (importSummary.removed_lines || 0) > 0 && (
+                <button
+                  onClick={() => setShowRemovedLines(!showRemovedLines)}
+                  className="rounded border border-current/20 px-2 py-1"
+                >
+                  查看被清理行（{importSummary.removed_lines}）
+                </button>
+              )}
+              {(['keep', 'compress', 'pad'] as const).map((policy) => (
+                <button
+                  key={policy}
+                  onClick={async () => {
+                    setSavingPolicy(true);
+                    try {
+                      const resp = await apiFetch(`/api/project/${sessionId}/preferences`, {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ duration_policy: policy }),
+                      });
+                      if (!resp.ok) throw new Error('保存时长策略失败');
+                      setPolicyNotice('策略已保存；已有分镜需在分镜页重新生成后生效');
+                      onArtifactMutated?.();
+                    } catch (error) {
+                      setActionError({
+                        message: error instanceof Error ? error.message : '保存时长策略失败',
+                      });
+                    } finally {
+                      setSavingPolicy(false);
+                    }
+                  }}
+                  disabled={savingPolicy}
+                  className="rounded border border-current/20 px-2 py-1 disabled:opacity-50"
+                >
+                  {policy === 'keep' ? '保留内容' : policy === 'compress' ? '按目标压缩' : '补足到目标'}
+                </button>
+              ))}
+            </div>
+            {policyNotice && <p className="mt-1 text-[11px] font-medium">{policyNotice}</p>}
+            {showRemovedLines && importSummary?.removed?.length ? (
+              <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto rounded bg-white/70 p-2">
+                {importSummary.removed.map((item, index) => (
+                  <li key={`${item.line}-${index}`} className="text-[11px]">
+                    第 {item.line ?? '-'} 行 · {item.reason || item.kind || '非正文'}：{item.text}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        )}
 
         {!!data.meta?.source_format && (
           <div className="mb-4 space-y-1">

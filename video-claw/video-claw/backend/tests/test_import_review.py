@@ -189,12 +189,18 @@ def test_import_pipeline_never_runs_quality_review(monkeypatch):
     }))
     artifact = result["payload"]
 
-    assert artifact["episodes"][0]["content"] == IMPORT_SCRIPT, "正文必须逐字保真"
+    assert artifact["episodes"][0]["content"] == (
+        "小陈：材料放这儿吧，麻烦你核对一下金额。\n<action>小陈把材料放在桌上。</action>"
+    ), "正文必须逐字保留，非正文已清洗"
+    assert artifact["meta"]["raw_source_text"] == IMPORT_SCRIPT
+    assert artifact["meta"]["import_summary"]["kept_lines"] == 2
+    assert artifact["meta"]["import_summary"]["removed_lines"] == 1
     assert "import_review" not in artifact, "导入阶段不得再生成质检结论"
     assert "import_review_mode" not in artifact["meta"]
     assert artifact["meta"]["duration_budget"] == "advisory"
     assert "suggested_total_seconds" not in artifact["meta"]
-    assert len(prompts) == 1, "只应调用元信息提取，不得调用质检"
+    assert len(prompts) == 2, "应调用元信息提取与清洗裁决各一次"
+    assert "剧本清洗与时长估算助手" in prompts[1]
 
 
 def test_dialogue_duration_never_shorter_than_rule_estimate():
@@ -264,7 +270,7 @@ def test_quality_check_off_by_default_for_short_script(monkeypatch):
 
     assert "import_review" not in artifact, "短剧本不得额外调用质检"
     assert "import_review_mode" not in artifact["meta"]
-    assert len(prompts) == 1, "只应调用元信息提取"
+    assert len(prompts) == 2, "应调用元信息提取与清洗裁决各一次"
 
 
 def test_scene_desc_duration_merges_into_next_unit():

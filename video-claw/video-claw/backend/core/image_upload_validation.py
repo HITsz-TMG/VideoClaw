@@ -1,7 +1,7 @@
 """用户上传图片的尺寸/宽高比校验。
 
-统一规则：宽高比必须在 1:4 ~ 4:1 之间；长边不超过 2560、短边不超过 1440
-（等价于最大 2560*1440 的横向/纵向规格）；文件不超过 20MB。校验后不保留
+统一规则：宽高比必须在 1:4 ~ 4:1 之间；长边不超过 1920、短边不超过 1080
+（等价于最大 1920*1080 的横向/纵向规格）；文件不超过 20MB。校验后不保留
 图片内容，只返回宽高。
 """
 from __future__ import annotations
@@ -11,8 +11,8 @@ from typing import BinaryIO, Tuple
 
 from PIL import Image, UnidentifiedImageError
 
-MAX_IMAGE_LONG_EDGE = 2560
-MAX_IMAGE_SHORT_EDGE = 1440
+MAX_IMAGE_LONG_EDGE = 1920
+MAX_IMAGE_SHORT_EDGE = 1080
 # 与 frontend/components/ImageUploadRules.tsx 的 MAX_IMAGE_BYTES 保持一致。
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MIN_IMAGE_ASPECT = 1 / 4
@@ -70,7 +70,7 @@ def validate_uploaded_image(file_obj: BinaryIO) -> Tuple[int, int]:
     if aspect < MIN_IMAGE_ASPECT or aspect > MAX_IMAGE_ASPECT:
         raise _reject("图片宽高比必须在 1:4 ~ 4:1 之间")
     if long_edge > MAX_IMAGE_LONG_EDGE or short_edge > MAX_IMAGE_SHORT_EDGE:
-        raise _reject("图片最大分辨率不能超过 2560*1440（长边≤2560，短边≤1440）")
+        raise _reject("图片最大分辨率不能超过 1920*1080（长边≤1920，短边≤1080）")
     return width, height
 
 

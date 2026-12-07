@@ -13,6 +13,7 @@ from db.repositories.video_dispatch import DispatchConflict
 from core.video_generation_service import BatchVideoItem, resolve_managed_instance
 from core.video_dispatch_media import canonical_dispatch_media
 from core.video_pool_selection import parse_strict_int
+from core.video_reference_gate import limit_reference_images
 
 
 class ManagedBridgeError(RuntimeError):
@@ -86,6 +87,10 @@ def managed_video_submit(
                             "reason": "必须为严格整数，拒绝 bool、浮点及非整数字符串"})
     if invalid:
         raise ManagedBridgeError("parameter_invalid", "输入参数不合法", issues=invalid)
+    # 受管请求同样执行最终门禁，最多 4 张参考图。
+    reference_image_paths = limit_reference_images(reference_image_paths) or None
+    if canonical_reference_image_paths is not None:
+        canonical_reference_image_paths = limit_reference_images(canonical_reference_image_paths) or None
     dispatch_runtime = get_dispatch_runtime()
     if dispatch_runtime is None:
         raise ManagedBridgeError(

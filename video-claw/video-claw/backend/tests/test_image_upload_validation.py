@@ -1,4 +1,4 @@
-"""用户上传图片规格校验：宽高比 1:4~4:1，长边≤2560/短边≤1440。"""
+"""用户上传图片规格校验：宽高比 1:4~4:1，长边≤1920/短边≤1080。"""
 from __future__ import annotations
 
 import io
@@ -19,10 +19,10 @@ def _png(width: int, height: int) -> io.BytesIO:
 @pytest.mark.parametrize(
     ("width", "height"),
     [
-        (2560, 1440),
-        (1440, 2560),
-        (2560, 640),
-        (640, 2560),
+        (1920, 1080),
+        (1080, 1920),
+        (1920, 480),
+        (480, 1920),
         (100, 400),
     ],
 )
@@ -35,10 +35,10 @@ def test_upload_accepts_allowed_aspect_and_size(width: int, height: int):
 @pytest.mark.parametrize(
     ("width", "height"),
     [
-        (2561, 1440),
-        (2560, 1441),
-        (2560, 600),
-        (600, 2560),
+        (1921, 1080),
+        (1920, 1081),
+        (1920, 400),
+        (400, 1920),
         (100, 401),
     ],
 )
@@ -56,7 +56,7 @@ def test_upload_media_endpoint_rejects_invalid_aspect(client):
     response = client.post(
         "/api/upload_media",
         headers={"X-User-Login-Name": "alice"},
-        files={"file": ("wide.png", _png(2560, 600).getvalue(), "image/png")},
+        files={"file": ("wide.png", _png(1920, 400).getvalue(), "image/png")},
     )
     assert response.status_code == 400
     assert "宽高比" in response.json()["detail"]
@@ -75,7 +75,7 @@ def test_artifact_upload_endpoint_rejects_invalid_aspect(client):
         "/api/project/image-upload-spec/artifact/character_design/upload_image",
         headers={"X-User-Login-Name": "alice"},
         data={"item_type": "characters", "item_id": "c1"},
-        files={"file": ("wide.png", _png(2560, 600).getvalue(), "image/png")},
+        files={"file": ("wide.png", _png(1920, 400).getvalue(), "image/png")},
     )
     assert response.status_code == 400
     assert "宽高比" in response.json()["detail"]

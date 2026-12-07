@@ -151,3 +151,28 @@ def test_grounding_describe_returns_empty_when_all_unreadable(monkeypatch, tmp_p
         [str(tmp_path / "a.png"), str(tmp_path / "b.png")], "vlm"
     )
     assert (text, hashes) == ("", [])
+
+
+def test_video_agent_drops_scene_reference_before_characters_when_over_limit(tmp_path):
+    files = {}
+    for name in ("s1.png", "c1.png", "c2.png", "c3.png", "c4.png", "c5.png"):
+        path = tmp_path / name
+        path.write_bytes(b"img")
+        files[name] = str(path)
+
+    character_artifact = {
+        "characters": [
+            {"id": f"c{index}", "name": f"角色{index}", "selected": files[f"c{index}.png"]}
+            for index in range(1, 6)
+        ],
+        "settings": [{"id": "s1", "name": "支行办公室", "selected": files["s1.png"]}],
+    }
+    segment = {
+        "id": "seg_01_01",
+        "location": "支行办公室",
+        "characters": [f"角色{index}" for index in range(1, 6)],
+    }
+    paths = VideoDirectorAgent()._get_segment_reference_assets(segment, character_artifact)
+    # 超限时先移除场景，再保留前 4 个角色
+    assert paths == [files[f"c{index}.png"] for index in range(1, 5)]
+    assert files["s1.png"] not in paths

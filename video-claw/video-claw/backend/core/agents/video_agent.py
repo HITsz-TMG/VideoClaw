@@ -31,6 +31,7 @@ from core.prompt_source import resolve_effective_prompt
 from core.video_dispatch_runtime import get_dispatch_runtime
 from core.video_generation_service import BatchVideoItem
 from core.video_params import resolve_effective_duration
+from core.video_reference_gate import MAX_VIDEO_REFERENCE_IMAGES, limit_reference_images
 from starlette.concurrency import run_in_threadpool
 
 from .base_agent import AgentInterface
@@ -153,6 +154,8 @@ class VideoDirectorAgent(AgentInterface):
             return segment_id, None, None, {"error_type": "cancelled", "error": "用户取消"}
 
         reference_image_paths = reference_image_paths or []
+        # 最终请求门禁：任何调用路径最多携带 4 张参考图；场景优先移除由上层完成。
+        reference_image_paths = limit_reference_images(reference_image_paths)
         if video_generation_mode == "reference":
             missing_refs = [path for path in reference_image_paths if not os.path.exists(path)]
             if not reference_image_paths or missing_refs:
@@ -498,29 +501,39 @@ class VideoDirectorAgent(AgentInterface):
         return None
 
     def _get_segment_reference_assets(self, segment: dict, character_artifact: dict) -> List[str]:
-        """参考图生视频：按 segment.characters/location 读取角色/场景设计阶段用户选中的人物图和场景图。"""
+        """参考图生视频：按 segment.characters/location 读取角色/场景设计阶段用户选中的人物图和场景图。
+
+        模型请求最多携带 MAX_VIDEO_REFERENCE_IMAGES 张参考图：超限时优先移除
+        场景/地点类参考图，再截断人物类；只影响请求 image 参数，不改写正文。
+        """
         characters = character_artifact.get("characters", []) if isinstance(character_artifact, dict) else []
         settings = character_artifact.get("settings", []) if isinstance(character_artifact, dict) else []
         character_map = self._build_name_asset_map(characters)
         setting_map = self._build_name_asset_map(settings)
-        reference_paths: List[str] = []
+        ordered: List[tuple[str, str]] = []
         seen = set()
 
-        def add_asset(asset: Optional[dict]) -> None:
+        def add_asset(kind: str, asset: Optional[dict]) -> None:
             if not asset:
                 return
             path = self._asset_selected_path(asset)
             if path and path not in seen:
-                reference_paths.append(path)
+                ordered.append((kind, path))
                 seen.add(path)
 
         location = str(segment.get("location") or "").strip()
-        add_asset(self._match_asset_by_name(location, settings, setting_map))
-
+        add_asset("setting", self._match_asset_by_name(location, settings, setting_map))
         for character_name in segment.get("characters") or []:
-            add_asset(self._match_asset_by_name(str(character_name), characters, character_map))
+            add_asset(
+                "character",
+                self._match_asset_by_name(str(character_name), characters, character_map),
+            )
 
-        return reference_paths
+        if len(ordered) > MAX_VIDEO_REFERENCE_IMAGES:
+            # 优先移除场景/地点，再保留前 N 个人物；保持原有顺序。
+            ordered = [item for item in ordered if item[0] != "setting"]
+            ordered = ordered[:MAX_VIDEO_REFERENCE_IMAGES]
+        return [path for _, path in ordered]
 
     @staticmethod
     def _select_video_model(input_data: dict, session_meta: dict) -> tuple[str, str]:

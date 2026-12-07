@@ -29,6 +29,7 @@ except ImportError:
 
 from models.config_model import resolve_model_entry  # noqa: E402 - sys.path 引导后导入
 from models.custom_common import ModelNotRegisteredError  # noqa: E402 - sys.path 引导后导入
+from core.video_reference_gate import limit_reference_images  # noqa: E402 - sys.path 引导后导入
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +168,10 @@ class VideoClient:
         """
         if not model:
             model = "wan2.7-i2v"
+
+        # 最终请求门禁：无论调用方来自工作流、Pipeline 还是直接调用，
+        # 每次模型请求最多携带 4 张参考图。
+        reference_image_paths = limit_reference_images(reference_image_paths)
 
         # 确保 duration 是整数,视频模型通常要求整数秒
         duration = int(duration)

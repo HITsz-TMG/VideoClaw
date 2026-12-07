@@ -44,12 +44,14 @@ aspect_ratios = {
 
 ## 2. 尺寸约束与接口口径
 
-- **32 的倍数**：vLLM-Omni recipe 要求 `--width` / `--height` 为 32 的倍数；不传时按最后一张条件图的宽高比、约 1024×1024 推导。上表 7 组预设的宽高均满足 32 对齐。
+- **32 对齐说明**：本地调研曾引用 recipe 的 32 对齐建议；官方 vLLM-Omni 文档只提供 best-effort 预设，并没有强制 `--width` / `--height` 为 32 的倍数。项目接入侧可自行声明 `size_alignment`；本仓库示例已移除基础版声明，让 1920×1080 原样下发。
 - **不存在官方 4K 口径**：recipe 本地核对注记明确指出，官方模型卡预设最大为 2752×1536，3840×2160 不在任何官方口径里；recipe 自身的验证/显存数据也只在 1024×1024、1280×704、2048×2048 量级。
 - **API 传参形态**：`/v1/images/generations` 收 `size`，格式为 `WxH`（如 `"1024x1024"`）；Diffusers 侧收 `width` / `height` 两个整数。协议层只做基础校验，值直接透传给扩散管线，不按模型做适配。
 - **采样参数（与尺寸无关但影响接入）**：Turbo 是 8 步蒸馏权重，推荐调度随权重保存；单独设置 `num_inference_steps` 不会覆盖它，需显式传 `sigmas` 才能覆盖。默认 CFG=1，不该设置 `true_cfg_scale > 1`。vLLM-Omni 实现最多接受 4 张参考图，而模型卡写 10 张。
 
 ## 3. 与 VideoClaw 现有档位表的对照
+
+> VideoClaw 生产生图链路已固定为 16:9 / 1080P（1920×1080）；下表 `2K = 2560×1440` 仅描述尺寸表仍保留的能力，不代表当前生产默认档位。
 
 项目图像尺寸表在 `video-claw/video-claw/backend/models/custom_common.py` 的 `_IMAGE_SIZE_MAP`，调用方传 `video_ratio` + `resolution`（如 `"16:9"` + `"2K"`），由 `image_size()` 查表得到 `W*H`；内置 `ImageClient` 另有一份等价的 `size_map`。对照如下：
 
@@ -66,11 +68,11 @@ aspect_ratios = {
 
 另有两点需要留意：
 
-1. **32 对齐风险**：项目 `1080P` 档位的 1920×1080、`720P` 档位的 1280×720，其高度 1080 / 720 不是 32 的倍数，直接下发给 vLLM-Omni 不符合 recipe 要求。模型接入时声明 `capabilities.size_alignment: 32` 后，`CustomImageClient._resolve_size()` 会向下取整（1920×1080 → 1920×1056）并记录比例偏移；未声明时按现状下发原值。
-2. **能力声明里没有分辨率/比例项**：后端 `IMAGE_DECL_KEYS` 只接受 `num_inference_steps`、`true_cfg_scale`、`seed`、`sigmas`、`max_reference_images`、`size_alignment`、`turbo`；`config.yaml.example` 中 `local-qwen-image-21` 声明了 `size_alignment: 32`，Turbo 条目未声明。前端“高级能力参数”面板同样只有这些控件，没有分辨率或比例选项。也就是说，当前接入的 Qwen-Image-2.1 支持是“采样参数适配”，并未把官方 7 组分辨率预设暴露为可选项；实际尺寸完全由调用方传入的 `video_ratio` / `resolution` 决定。
+1. **32 对齐说明**：vLLM-Omni 文档只提供 best-effort 预设，没有强制 32 倍数要求。示例配置已移除基础版的 `capabilities.size_alignment: 32`，`1920×1080` 会原样下发；Qwen-Image-2.1 基础版模型侧仍可能按 32 对齐返回 `1920×1056`。若部署方主动声明对齐，`CustomImageClient._resolve_size()` 会在发送前向下取整并记录比例偏移。Turbo 条目未声明对齐。
+2. **能力声明里没有分辨率/比例项**：后端 `IMAGE_DECL_KEYS` 只接受 `num_inference_steps`、`true_cfg_scale`、`seed`、`sigmas`、`max_reference_images`、`size_alignment`、`turbo`；`config.yaml.example` 中 `local-qwen-image-21` 已移除 `size_alignment` 声明，Turbo 条目也未声明。前端“高级能力参数”面板同样只有这些控件，没有分辨率或比例选项。也就是说，当前接入的 Qwen-Image-2.1 支持是“采样参数适配”，并未把官方 7 组分辨率预设暴露为可选项；实际尺寸完全由调用方传入的 `video_ratio` / `resolution` 决定。
 
 ## 4. 结论
 
 - 官方支持 7 组固定宽高比预设，全部约 2K 量级且 32 对齐；没有 720P/1080P/4K 档位。
 - 若要把模型能力准确映射到界面，需要新增“比例 → 尺寸”的预设表（可直接用第 1 节表格），而不是复用现有 `2K = 2560×1440` 等自定义档位。
-- 若只是沿用现有档位表调用，需注意 16:9 等比例下发的并非官方预设，且 1080P/720P 高度未 32 对齐；建议为 Qwen-Image-2.1 系列声明 `size_alignment: 32`。
+- 若只是沿用现有档位表调用，需注意 16:9 等比例下发的并非官方预设；示例配置让 1920×1080 原样下发，但 Qwen-Image-2.1 基础版模型侧仍可能对齐为 1920×1056。

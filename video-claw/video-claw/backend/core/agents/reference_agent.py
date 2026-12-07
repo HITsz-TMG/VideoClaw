@@ -33,19 +33,6 @@ from .base_agent import AgentInterface
 logger = logging.getLogger(__name__)
 
 
-def ratio_to_size(ratio: str) -> str:
-    """将视频比例转换为图像尺寸"""
-    size_map = {
-        "16:9": "1920*1080",
-        "9:16": "1080*1920",
-        "1:1": "1024*1024",
-        "4:3": "1024*768",
-        "3:4": "768*1024",
-        "21:9": "2560*1080",
-    }
-    return size_map.get(ratio, "1920*1080")
-
-
 class ReferenceGeneratorAgent(AgentInterface):
     """参考图生成：分镜(阶段3) → 首帧提示词(LLM) → 参考图(图像模型)"""
 
@@ -335,7 +322,7 @@ class ReferenceGeneratorAgent(AgentInterface):
         最多生成 max_versions 个版本，如果所有版本都没有达到硬性合格标准，
         使用 VLM 选择最好的一张作为最终参考图；评分关闭时首次成功生成后直接采纳。
         """
-        # 生产参考图/首帧严格固定 16:9 / 2K（2560*1440）；调用方传入值仅保留兼容。
+        # 生产参考图/首帧严格固定 16:9 / 1080P（1920*1080）；调用方传入值仅保留兼容。
         video_ratio = GENERATION_IMAGE_RATIO
         resolution = GENERATION_IMAGE_RESOLUTION
         if vlm_eval_enabled is None:

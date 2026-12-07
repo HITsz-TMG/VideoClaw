@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
+from core.video_reference_gate import limit_reference_images
+
 
 class GrantError(PermissionError):
     """缺少/伪造/过期/不匹配的调度授权。"""
@@ -323,6 +325,20 @@ class BatchVideoItem:
     canonical_reference_image_paths: Optional[List[str]] = None
     canonical_reference_video_paths: Optional[List[str]] = None
     canonical_audio_reference_url: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        # 最终入队门禁：每个请求最多 4 张参考图，防止绕过 agent 层直接构造。
+        object.__setattr__(
+            self,
+            "reference_image_paths",
+            limit_reference_images(self.reference_image_paths) or None,
+        )
+        if self.canonical_reference_image_paths is not None:
+            object.__setattr__(
+                self,
+                "canonical_reference_image_paths",
+                limit_reference_images(self.canonical_reference_image_paths) or None,
+            )
 
     def to_request(self) -> Dict[str, Any]:
         return {

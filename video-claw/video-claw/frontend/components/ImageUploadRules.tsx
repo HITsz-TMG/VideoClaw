@@ -3,7 +3,7 @@
 import { AlertTriangle, Info } from 'lucide-react';
 
 export const IMAGE_UPLOAD_REQUIREMENT =
-  '图片宽高比须在 1:4 ~ 4:1 之间；长边不超过 2560、短边不超过 1440（最大 2560×1440）；文件不超过 20MB。';
+  '图片宽高比须在 1:4 ~ 4:1 之间；长边不超过 1920、短边不超过 1080（最大 1920×1080）；文件不超过 20MB。';
 
 // 与 backend/core/image_upload_validation.py 的 MAX_IMAGE_BYTES 保持一致。
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -28,7 +28,7 @@ export function validateImageFile(file: File): Promise<void> {
         reject(new Error(IMAGE_UPLOAD_REQUIREMENT));
         return;
       }
-      if (longEdge > 2560 || shortEdge > 1440) {
+      if (longEdge > 1920 || shortEdge > 1080) {
         reject(new Error(IMAGE_UPLOAD_REQUIREMENT));
         return;
       }

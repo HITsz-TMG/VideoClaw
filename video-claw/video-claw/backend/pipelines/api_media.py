@@ -61,12 +61,12 @@ def generate_image_api(
 ) -> str:
     """生产 Pipeline 生图入口。
 
-    生产固定使用 16:9 / 2K（2560*1440）；``video_ratio`` / ``resolution`` 仅为
+    生产固定使用 16:9 / 1080P（1920*1080）；``video_ratio`` / ``resolution`` 仅为
     兼容既有调用方签名而保留，函数内部会静默覆盖为统一值，不作为生产尺寸来源。
     """
     _, resolved_model = parse_api_workflow(model, "image")
-    # 统一固定为 16:9 / 2K；忽略调用方传入的模板/画幅尺寸，避免 Qwen-Image-2.1
-    # 落到 1080P 等档位。
+    # 统一固定为 16:9 / 1080P；忽略调用方传入的模板/画幅尺寸，避免 Qwen-Image-2.1
+    # 落到 2K/4K 等其他档位。
     video_ratio = GENERATION_IMAGE_RATIO
     resolution = GENERATION_IMAGE_RESOLUTION
     logger.info(

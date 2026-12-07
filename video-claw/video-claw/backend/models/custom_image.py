@@ -79,7 +79,7 @@ class CustomImageClient:
         save_dir: Optional[str] = None,
         session_id: Optional[str] = None,
         video_ratio: str = "16:9",
-        resolution: str = "2K",
+        resolution: str = "1080P",
     ) -> List[str]:
         """生成图片并返回本地文件路径列表（与内置 ImageClient 约定一致）。"""
         size = self._resolve_size(video_ratio, resolution)

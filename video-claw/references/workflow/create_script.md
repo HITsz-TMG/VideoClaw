@@ -1,6 +1,6 @@
 # 生成剧本
 
-执行第一阶段：剧本生成。
+执行剧本生成阶段（`script_generation`）。
 
 ---
 
@@ -24,7 +24,7 @@ curl -X POST "http://localhost:8000/api/project/{session_id}/execute/script_gene
 
 ## 处理停点
 
-### 停点2：剧本生成完成，等待用户确认后继续下一阶段
+### 剧本生成完成，等待用户确认后继续下一阶段
 
 获取 artifact 查看生成的剧本内容：
 

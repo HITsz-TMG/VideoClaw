@@ -1,8 +1,11 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
+import { withPreservedUser } from '@/lib/workflowUrl.mjs';
 import {
+  AlertCircle,
   ArrowRight,
   CheckCircle,
   Clapperboard,
@@ -24,6 +27,11 @@ import {
 } from 'lucide-react';
 import clsx from 'clsx';
 import {
+  ImageUploadErrorDialog,
+  ImageUploadSpecHint,
+  validateImageFile,
+} from '@/components/ImageUploadRules';
+import {
   fetchApiModels,
   fetchStandardTemplates,
   deletePipelineTask,
@@ -40,12 +48,16 @@ import {
   type StandardTemplateOption,
 } from '@/lib/workflowApi';
 import { fetchModelGroupsByType, groupModelOptions } from '@/lib/modelRegistry';
+import { apiFetch, useIdentity } from '@/lib/identityGuard';
 import {
   VIDEO_RATIOS,
   VIDEO_RESOLUTIONS,
   type ProviderGroup,
 } from '@/config/models';
 import BrandHeader from '@/components/BrandHeader';
+import { PIPELINE_UNAVAILABLE_MESSAGE, isPipelineAvailable } from '@/lib/pipelineAvailability';
+import { mediaUrl } from '@/lib/basePath';
+import { fetchVideoProfiles, fetchVideoJob, type VideoProfile } from '@/lib/videoPools';
 
 type PipelineId = 'standard' | 'action_transfer' | 'digital_human';
 
@@ -237,26 +249,42 @@ function MediaUploadField({
   const [uploading, setUploading] = useState(false);
   const [filename, setFilename] = useState('');
   const [error, setError] = useState('');
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const isImage = accept.startsWith('image');
 
   const handleUpload = async (file?: File) => {
     if (!file) return;
-    setUploading(true);
+    setUploadError(null);
     setError('');
+    if (isImage) {
+      try {
+        await validateImageFile(file);
+      } catch (validationError) {
+        setUploadError(
+          validationError instanceof Error ? validationError.message : '图片不符合上传要求',
+        );
+        return;
+      }
+    }
+    setUploading(true);
     try {
       const result = await uploadMedia(file);
       setFilename(result.filename);
       onChange(result.file_path);
-    } catch (e: any) {
-      setError(e.message || '上传失败');
+    } catch (e: unknown) {
+      const message = (e as Error | null)?.message || '上传失败';
+      setError(message);
+      setUploadError(message);
     } finally {
       setUploading(false);
     }
   };
 
   return (
-    <label className="flex flex-col gap-1.5 min-w-0">
-      <span className="text-xs font-medium text-gray-500">{label}{required ? ' *' : ''}</span>
-      <div className="flex gap-2">
+    <>
+      <label className="flex flex-col gap-1.5 min-w-0">
+        <span className="text-xs font-medium text-gray-500">{label}{required ? ' *' : ''}</span>
+        <div className="flex gap-2">
         <input
           value={value}
           onChange={e => {
@@ -266,7 +294,7 @@ function MediaUploadField({
           placeholder={placeholder}
           className="h-10 min-w-0 flex-1 rounded-lg border border-gray-200 bg-white px-3 text-sm text-gray-700 outline-none focus:border-blue-300"
         />
-        <div className="relative flex-shrink-0">
+        <div className="relative group flex-shrink-0">
           <input
             type="file"
             accept={accept}
@@ -286,6 +314,7 @@ function MediaUploadField({
           >
             {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
           </button>
+          {isImage && <ImageUploadSpecHint />}
         </div>
         {value && (
           <button
@@ -306,7 +335,11 @@ function MediaUploadField({
           {error || filename}
         </span>
       )}
-    </label>
+      </label>
+      {uploadError && (
+        <ImageUploadErrorDialog message={uploadError} onClose={() => setUploadError(null)} />
+      )}
+    </>
   );
 }
 
@@ -340,11 +373,15 @@ function NumberField({
 
 function assetHref(path?: string) {
   if (!path) return '';
-  if (/^(https?:|data:|file:)/.test(path)) return path;
+  // 后端可能下发相对路径、带前导斜杠的路径或带域名的绝对地址，统一收敛到
+  // 同源 + 部署前缀的 /code/... 形式（见 lib/basePath 的 withBasePathUrl）
   const marker = '/code/';
   const idx = path.indexOf(marker);
-  if (idx >= 0) return `/code/${path.slice(idx + marker.length)}`;
-  return path;
+  if (idx >= 0) return mediaUrl(`/code/${path.slice(idx + marker.length)}`);
+  // result/xxx 对应后端挂载的 /code/result/xxx（兼容带前导斜杠）
+  if (path.startsWith('result/')) return mediaUrl(`/code/${path}`);
+  if (path.startsWith('/result/')) return mediaUrl(`/code${path}`);
+  return mediaUrl(path);
 }
 
 function statusText(status?: string) {
@@ -390,7 +427,7 @@ function FinalVideoResult({ item }: { item?: PipelineArtifact }) {
   );
 }
 
-function TaskResult({ task }: { task: PipelineTask | null }) {
+function TaskResult({ task, dispatchPhase }: { task: PipelineTask | null; dispatchPhase?: string }) {
   const progress = Math.max(0, Math.min(100, task?.progress || 0));
 
   if (!task) {
@@ -447,6 +484,16 @@ function TaskResult({ task }: { task: PipelineTask | null }) {
           <span className={clsx('px-2 py-1 rounded-full text-xs font-medium', STATUS_STYLE[task.status] || STATUS_STYLE.pending)}>
             {statusText(task.status)}
           </span>
+          {dispatchPhase && (
+            <span className="rounded bg-blue-50 px-2 py-0.5 text-[10px] text-blue-600">
+              调度: {dispatchPhase}
+            </span>
+          )}
+          {task.error_code && (
+            <span className="rounded bg-red-50 px-2 py-0.5 text-[10px] text-red-600">
+              {task.error_code}
+            </span>
+          )}
           <span className="text-xs font-semibold text-gray-500">{progress}%</span>
         </div>
       </div>
@@ -534,7 +581,7 @@ function TemplatePreviewCard({
     >
       <div className={clsx('relative overflow-hidden rounded-md bg-gray-100', ratioClass)}>
         <iframe
-          src={template.preview_url}
+          src={assetHref(template.preview_url)}
           title={template.label}
           className="pointer-events-none absolute left-0 top-0 border-0 bg-white"
           style={{
@@ -579,7 +626,9 @@ function PipelineHistory({
   };
 
   useEffect(() => {
-    load().catch(() => {});
+    // 延后到微任务执行：load() 内含同步 setLoading(true)，effect 体内同步 setState
+    // 会触发级联渲染（react-hooks/set-state-in-effect）
+    queueMicrotask(() => { load().catch(() => {}); });
   }, [pipeline]);
 
   if (!tasks.length) return null;
@@ -670,6 +719,7 @@ function PipelineHistory({
 
 export default function PipelinePage({ pipeline, title, subtitle }: PipelinePageProps) {
   const searchParams = useSearchParams();
+  const { isAdmin } = useIdentity();
   const TitleIcon = PIPELINE_TITLE_ICONS[pipeline];
   const [showSettings, setShowSettings] = useState(false);
   const [running, setRunning] = useState(false);
@@ -702,12 +752,31 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
   const [llmModel, setLlmModel] = useState('');
   const [imageModel, setImageModel] = useState('');
   const [videoModel, setVideoModel] = useState('');
-  const [ratio, setRatio] = useState('9:16');
-  const [videoResolution, setVideoResolution] = useState('720P');
+  const [videoDispatchMode, setVideoDispatchMode] = useState<'auto' | 'manual'>(pipeline === 'standard' ? 'auto' : 'manual');
+  const [videoProfileId, setVideoProfileId] = useState('');
+  const [videoPools, setVideoPools] = useState<VideoProfile[]>([]);
+  const [dispatchPhase, setDispatchPhase] = useState('');
+  const [ratio, setRatio] = useState('16:9');
+  const [videoResolution, setVideoResolution] = useState('768P');
   const [duration, setDuration] = useState(5);
   const [ttsVoice, setTtsVoice] = useState('zh-CN-YunjianNeural');
   const [ttsSpeed, setTtsSpeed] = useState(1);
   const [negativePrompt, setNegativePrompt] = useState(pipeline === 'standard' ? DEFAULT_STANDARD_STYLE_CONTROL : '');
+
+  // pipeline 等条件变化即为 standard 流水线补默认负面提示（幂等；渲染期完成，
+  // 替代 effect 内同步 setState）
+  const [negativeSyncKey, setNegativeSyncKey] = useState({ pipeline, standardVideoMode, templateMode, templateMediaKind });
+  if (
+    negativeSyncKey.pipeline !== pipeline ||
+    negativeSyncKey.standardVideoMode !== standardVideoMode ||
+    negativeSyncKey.templateMode !== templateMode ||
+    negativeSyncKey.templateMediaKind !== templateMediaKind
+  ) {
+    setNegativeSyncKey({ pipeline, standardVideoMode, templateMode, templateMediaKind });
+    if (pipeline === 'standard') {
+      setNegativePrompt(current => current || DEFAULT_STANDARD_STYLE_CONTROL);
+    }
+  }
 
   useEffect(() => {
     const imageAbility = pipeline === 'digital_human' ? 'reference_image' : 'text_to_image';
@@ -716,10 +785,6 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
       : pipeline === 'action_transfer'
         ? 'action_transfer'
         : 'digital_human';
-
-    if (pipeline === 'standard') {
-      setNegativePrompt(current => current || DEFAULT_STANDARD_STYLE_CONTROL);
-    }
 
     fetchApiModels({ mediaType: 'image', ability: imageAbility, verifiedOnly: true })
       .then(models => {
@@ -752,6 +817,46 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
     return () => { cancelled = true; };
   }, []);
 
+  // 生成配置默认值来自管理员保存的全局配置；非管理员面板隐藏后仍按此初始化。
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch('/api/config', { cache: 'no-store' })
+      .then(resp => {
+        if (!resp.ok) throw new Error('读取生成配置失败');
+        return resp.json();
+      })
+      .then(data => {
+        if (cancelled) return;
+        const models = (data?.config?.models || {}) as Record<string, string>;
+        const generation = (data?.config?.generation || {}) as Record<string, unknown>;
+        if (models.llm) setLlmModel(models.llm);
+        if (pipeline === 'standard' && models.image_t2i) setImageModel(models.image_t2i);
+        if (pipeline === 'digital_human' && models.image_it2i) setImageModel(models.image_it2i);
+        const videoDefault = pipeline === 'standard'
+          ? (models.video_first_frame || models.video)
+          : (models.video_reference || models.video);
+        if (videoDefault) setVideoModel(videoDefault);
+        if (typeof generation.video_ratio === 'string' && generation.video_ratio) {
+          setRatio(generation.video_ratio);
+        }
+        if (typeof generation.video_resolution === 'string' && generation.video_resolution) {
+          setVideoResolution(generation.video_resolution);
+        }
+        if (generation.video_dispatch_mode === 'manual' || generation.video_dispatch_mode === 'auto') {
+          setVideoDispatchMode(generation.video_dispatch_mode);
+        }
+        if (typeof generation.video_profile_id === 'string') {
+          setVideoProfileId(generation.video_profile_id);
+        }
+        const durationValue = Number(generation.video_duration);
+        if (Number.isFinite(durationValue) && durationValue > 0) {
+          setDuration(durationValue);
+        }
+      })
+      .catch(() => { /* 保持页面现有默认值，后端仍会按全局配置收口 */ });
+    return () => { cancelled = true; };
+  }, [pipeline]);
+
   useEffect(() => {
     if (pipeline !== 'standard') return;
     fetchStandardTemplates()
@@ -762,16 +867,25 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
       .catch(() => {});
   }, [pipeline, ratio]);
 
-  useEffect(() => {
-    if (!templateMode) return;
-    setEnableSubtitles(true);
-    setStandardVideoMode('image_concat');
-    setText(current => current || TEMPLATE_TEXT_DEFAULTS.text);
-    setSelectedTemplateId(current => {
-      if (current && templates.some(item => item.id === current && item.ratio === ratio)) return current;
-      return templates.find(item => item.ratio === ratio)?.id || current;
-    });
-  }, [templateMode, ratio, templates]);
+  // 进入模板模式即套用默认项；ratio/templates 变化时重选匹配模板
+  // （渲染期完成，替代 effect 内同步 setState）
+  const [templateSyncKey, setTemplateSyncKey] = useState({ templateMode, ratio, templates });
+  if (
+    templateSyncKey.templateMode !== templateMode ||
+    templateSyncKey.ratio !== ratio ||
+    templateSyncKey.templates !== templates
+  ) {
+    setTemplateSyncKey({ templateMode, ratio, templates });
+    if (templateMode) {
+      setEnableSubtitles(true);
+      setStandardVideoMode('image_concat');
+      setText(current => current || TEMPLATE_TEXT_DEFAULTS.text);
+      setSelectedTemplateId(current => {
+        if (current && templates.some(item => item.id === current && item.ratio === ratio)) return current;
+        return templates.find(item => item.ratio === ratio)?.id || current;
+      });
+    }
+  }
 
   const portraitTemplates = useMemo(
     () => templates.filter(item => item.size === '1080x1920'),
@@ -791,27 +905,46 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
     [selectedTemplate]
   );
 
-  useEffect(() => {
-    if (!templateMode || templateMediaKind !== 'video') return;
-    if (selectedTemplate && !selectedTemplate.supports_video) {
+  // 选中模板不支持视频时回退媒体类型（渲染期完成，替代 effect 内同步 setState）
+  const [mediaKindSyncKey, setMediaKindSyncKey] = useState({ templateMode, templateMediaKind, selectedTemplate });
+  if (
+    mediaKindSyncKey.templateMode !== templateMode ||
+    mediaKindSyncKey.templateMediaKind !== templateMediaKind ||
+    mediaKindSyncKey.selectedTemplate !== selectedTemplate
+  ) {
+    setMediaKindSyncKey({ templateMode, templateMediaKind, selectedTemplate });
+    if (templateMode && templateMediaKind === 'video' && selectedTemplate && !selectedTemplate.supports_video) {
       setTemplateMediaKind('image');
     }
-  }, [templateMode, templateMediaKind, selectedTemplate]);
+  }
+
+  // 模板字段变化即重建字段值（渲染期完成，替代 effect 内同步 setState）
+  const [fieldValuesSyncKey, setFieldValuesSyncKey] = useState({ templateMode, selectedTemplateFields });
+  if (
+    fieldValuesSyncKey.templateMode !== templateMode ||
+    fieldValuesSyncKey.selectedTemplateFields !== selectedTemplateFields
+  ) {
+    setFieldValuesSyncKey({ templateMode, selectedTemplateFields });
+    if (templateMode) {
+      if (!selectedTemplateFields.length) {
+        setTemplateFieldValues({});
+      } else {
+        setTemplateFieldValues(current => {
+          const next: Record<string, string> = {};
+          for (const field of selectedTemplateFields) {
+            next[field.key] = current[field.key] ?? field.default ?? '';
+          }
+          return next;
+        });
+      }
+    }
+  }
 
   useEffect(() => {
-    if (!templateMode) return;
-    if (!selectedTemplateFields.length) {
-      setTemplateFieldValues({});
-      return;
-    }
-    setTemplateFieldValues(current => {
-      const next: Record<string, string> = {};
-      for (const field of selectedTemplateFields) {
-        next[field.key] = current[field.key] ?? field.default ?? '';
-      }
-      return next;
-    });
-  }, [templateMode, selectedTemplateFields]);
+    fetchVideoProfiles()
+      .then(payload => setVideoPools(payload.profiles || []))
+      .catch(() => setVideoPools([]));
+  }, []);
 
   const enterTemplateMode = () => {
     setTemplateMode(true);
@@ -822,12 +955,14 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
 
   const canSubmit = useMemo(() => {
     if (pipeline === 'standard') {
+      const needsModel = videoDispatchMode === 'manual' && (standardVideoMode === 'dynamic_video' || templateVideoEnabled);
       return text.trim().length > 0
+        && (!needsModel || Boolean(videoModel))
         && (!templateMode || Boolean(selectedTemplate))
         && (!templateVideoEnabled || Boolean(selectedTemplate?.supports_video));
     }
-    if (pipeline === 'action_transfer') return promptText.trim() && imagePath.trim() && videoPath.trim();
-    return characterImage.trim() && goodsText.trim();
+    if (pipeline === 'action_transfer') return Boolean(promptText.trim() && imagePath.trim() && videoPath.trim() && videoModel);
+    return Boolean(characterImage.trim() && goodsText.trim() && videoModel);
   }, [pipeline, text, templateMode, selectedTemplate, templateVideoEnabled, promptText, imagePath, videoPath, characterImage, goodsText]);
 
   useEffect(() => {
@@ -862,13 +997,45 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
     return subscribePipelineTask(
       task.task_id,
       handleEvent,
-      () => {
+      (failure) => {
         if (task.status === 'pending' || task.status === 'running') {
           setRunning(false);
+        }
+        // 401/404 与网络断开保持可区分：前者是身份或归属问题，不应当做模型失败
+        if (failure.kind === 'http' && failure.status === 401) {
+          setError('身份校验失效，任务事件流已断开');
+        } else if (failure.kind === 'http' && failure.status === 404) {
+          setError('任务不存在或无权访问，任务事件流已断开');
         }
       },
     );
   }, [task?.task_id, task?.status]);
+
+  const videoJobIds = task?.video_job_ids?.length
+    ? task.video_job_ids
+    : (task?.video_job_id ? [task.video_job_id] : []);
+  const videoJobKey = videoJobIds.join(',');
+  const showDispatchPhase = Boolean(videoJobKey) && ['pending', 'running'].includes(task?.status || '');
+
+  useEffect(() => {
+    if (!showDispatchPhase) return;
+    const jobIds = videoJobKey.split(',').filter(Boolean);
+    let cancelled = false;
+    const poll = () => {
+      Promise.all(jobIds.map(id => fetchVideoJob(id).catch(() => null)))
+        .then(jobs => {
+          if (cancelled) return;
+          const phases = jobs.map((job, index) => job
+            ? `${jobIds.length > 1 ? `#${index + 1} ` : ''}${job.dispatch_phase || job.state || ''}`
+            : ''
+          ).filter(Boolean);
+          setDispatchPhase(phases.join(' / '));
+        });
+    };
+    poll();
+    const timer = window.setInterval(poll, 2000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [videoJobKey, showDispatchPhase]);
 
   useEffect(() => {
     const taskId = searchParams.get('task');
@@ -891,6 +1058,8 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
       const submittedTitle = titleValue.trim();
       const common = {
         video_model: videoModel,
+        video_dispatch_mode: pipeline === 'standard' ? videoDispatchMode : 'manual',
+        video_profile_id: videoProfileId || undefined,
         video_ratio: ratio,
         video_resolution: videoResolution,
         duration,
@@ -942,11 +1111,36 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
             });
       const fresh = await fetchPipelineTask(started.task_id);
       setTask(fresh);
-    } catch (e: any) {
-      setError(e.message || '启动失败');
+    } catch (e: unknown) {
+      setError((e as Error | null)?.message || '启动失败');
       setRunning(false);
     }
   };
+
+  // 未开放（前端构建开关关闭）：拦截新建入口；带 ?task= 时仍放行，便于查看已跑过的任务
+  const unavailable = !isPipelineAvailable(pipeline) && !searchParams.get('task');
+
+  if (unavailable) {
+    return (
+      <div className="min-h-screen bg-gray-50/50 overflow-y-auto">
+        <BrandHeader />
+        <div className="mx-auto flex min-h-[60vh] w-full max-w-6xl flex-col items-center justify-center px-6">
+          <div className="w-full max-w-md rounded-2xl border border-amber-200 bg-amber-50 px-6 py-8 text-center">
+            <AlertCircle className="mx-auto mb-3 h-6 w-6 text-amber-500" />
+            <h1 className="text-base font-semibold text-amber-900">{title}</h1>
+            <p className="mt-2 text-sm text-amber-800">{PIPELINE_UNAVAILABLE_MESSAGE}</p>
+            <Link
+              href={withPreservedUser('/', searchParams.toString())}
+              className="mt-5 inline-flex items-center gap-1.5 rounded-xl bg-blue-500 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-600"
+            >
+              返回首页
+              <ArrowRight className="h-4 w-4" />
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gray-50/50 overflow-y-auto">
@@ -1224,6 +1418,7 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
                 </>
               )}
               {error && <span className="text-xs text-red-500 truncate">{error}</span>}
+              {showDispatchPhase && dispatchPhase && <span className="rounded bg-blue-50 px-2 py-0.5 text-[10px] text-blue-600">调度: {dispatchPhase}</span>}
               <button
                 onClick={submit}
                 disabled={!canSubmit || running}
@@ -1240,13 +1435,36 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
             {showSettings && (
               <div className="mt-4 p-4 bg-gray-50 rounded-xl space-y-3">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {(pipeline === 'digital_human' || pipeline === 'standard') && (
+                  {isAdmin && (pipeline === 'digital_human' || pipeline === 'standard') && (
                     <SelectField label="LLM 模型" value={llmModel} onChange={setLlmModel} groups={llmModelGroups} />
                   )}
-                  {pipeline !== 'action_transfer' && (
+                  {isAdmin && pipeline !== 'action_transfer' && (
                     <SelectField label="图片模型" value={imageModel} onChange={setImageModel} groups={imageModelGroups} />
                   )}
-                  {(pipeline !== 'standard' || standardVideoMode === 'dynamic_video' || templateVideoEnabled) && (
+                  {isAdmin && pipeline === 'standard' && (
+                    <label className="flex flex-col gap-1.5">
+                      <span className="text-xs font-medium text-gray-500">视频调度</span>
+                      <div className="flex gap-1">
+                        <button type="button" onClick={() => setVideoDispatchMode('auto')} className={clsx('rounded-lg px-3 py-1.5 text-xs', videoDispatchMode === 'auto' ? 'bg-blue-50 text-blue-600' : 'bg-white text-gray-500 border border-gray-200')}>自动</button>
+                        <button type="button" onClick={() => setVideoDispatchMode('manual')} className={clsx('rounded-lg px-3 py-1.5 text-xs', videoDispatchMode === 'manual' ? 'bg-blue-50 text-blue-600' : 'bg-white text-gray-500 border border-gray-200')}>手动</button>
+                      </div>
+                    </label>
+                  )}
+                  {isAdmin && pipeline === 'standard' && videoDispatchMode === 'auto' && (
+                    <label className="flex flex-col gap-1.5">
+                      <span className="text-xs font-medium text-gray-500">资源池</span>
+                      <select value={videoProfileId} onChange={e => setVideoProfileId(e.target.value)} className="h-10 rounded-lg border border-gray-200 bg-white px-3 text-sm text-gray-700 outline-none">
+                        <option value="">后端默认推荐</option>
+                        {videoPools.map(pool => (
+                          <option key={pool.id} value={pool.id} disabled={pool.state === 'not_ready'}>{pool.name || pool.id} · {pool.state}</option>
+                        ))}
+                      </select>
+                      {videoPools.length === 0 && (
+                        <p className="text-[10px] text-amber-600">暂无资源池；t2va 请切到手动并选择视频模型，不会静默降级。</p>
+                      )}
+                    </label>
+                  )}
+                  {isAdmin && (pipeline !== 'standard' || videoDispatchMode === 'manual') && (pipeline !== 'standard' || standardVideoMode === 'dynamic_video' || templateVideoEnabled) && (
                     <SelectField label="视频模型" value={videoModel} onChange={setVideoModel} groups={videoModelGroups} />
                   )}
                   <label className="flex flex-col gap-1.5">
@@ -1261,16 +1479,21 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
                       {VIDEO_RESOLUTIONS.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
                     </select>
                   </label>
-                  {(pipeline === 'action_transfer' || (pipeline === 'standard' && (standardVideoMode === 'dynamic_video' || templateVideoEnabled))) && (
-                    <NumberField label="视频时长" value={duration} onChange={setDuration} min={1} max={10} />
+                  {isAdmin && (pipeline === 'action_transfer' || (pipeline === 'standard' && (standardVideoMode === 'dynamic_video' || templateVideoEnabled))) && (
+                    <NumberField label="视频时长" value={duration} onChange={setDuration} min={5} max={15} />
                   )}
-                  {pipeline !== 'action_transfer' && (
+                  {isAdmin && pipeline !== 'action_transfer' && (
                     <>
                       <SelectField label="TTS 声音" value={ttsVoice} onChange={setTtsVoice} groups={TTS_VOICE_GROUPS} />
                       <NumberField label="TTS 速度" value={ttsSpeed} onChange={setTtsSpeed} min={0.5} max={2} />
                     </>
                   )}
                 </div>
+                {!isAdmin && (
+                  <p className="text-[10px] text-gray-400">
+                    模型、时长与调度由管理员统一配置；普通成员可调整画幅、分辨率与风格。
+                  </p>
+                )}
                 <label className="flex flex-col gap-1.5">
                   <span className="text-xs font-medium text-gray-500">{pipeline === 'standard' ? '风格控制' : '负向提示词'}</span>
                   <textarea
@@ -1303,7 +1526,7 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
             )}
           </section>
 
-          <TaskResult task={task} />
+          <TaskResult task={task} dispatchPhase={showDispatchPhase ? dispatchPhase : ''} />
         </div>
       </div>
 

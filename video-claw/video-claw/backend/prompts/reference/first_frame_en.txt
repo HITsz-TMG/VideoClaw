@@ -21,12 +21,16 @@ Do not depict the action itself, and do not depict the starting instant of an ac
 6. Preserve the setting: include location, main spatial structure, key objects, and lighting atmosphere.
 7. Include camera language: shot size, camera angle, composition, and subject placement. For multi-character segments, make relationships and gaze directions clear.
 8. Visual quality: cinematic composition, clear subjects, natural lighting, stable details.
+9. If the character description does not specify nationality or ethnicity, default to Chinese/East Asian people with East Asian facial features, black hair, and natural skin tone; do not default to Western faces.
 
 [Forbidden]
 - Do not use words implying action process such as "about to", "starting to", "preparing to", "currently", "in the middle of".
 - Do not describe psychological intentions such as "wants to leave" or "plans to fight back".
 - Do not include text, watermark, subtitles, labels, signs, UI elements, or explanations.
 - No Markdown.
+
+[Original Script]
+{original_text}
 
 [Segment Plot]
 {plot}

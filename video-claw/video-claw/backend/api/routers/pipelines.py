@@ -2,10 +2,11 @@ import base64
 import os
 import re
 from html import escape
-from urllib.parse import quote
 from typing import Optional
+from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, StreamingResponse
 
 from api.schemas.pipelines import (
@@ -14,8 +15,16 @@ from api.schemas.pipelines import (
     GenericPipelineRequest,
     StandardPipelineRequest,
 )
+from api.generation_defaults import (
+    apply_pipeline_generation_defaults,
+    validate_pipeline_generation_defaults,
+)
 from config import BASE_DIR
-from models.config_model import get_models_by_type, model_type_capabilities
+from core.identity import CurrentUser, get_current_user
+from core.media_refs import canonicalize_media_value
+from core.ownership import assert_owner
+from db.repositories.commits import CommitConflict
+from models.config_model import get_models_by_type, model_availability, model_type_capabilities
 from pipelines.api_media import list_api_workflows
 from pipelines.events import task_event_stream
 from pipelines.runner import PIPELINE_REGISTRY, run_pipeline_task
@@ -23,6 +32,53 @@ from pipelines.storage import create_task, delete_task, list_tasks, load_task
 from pipelines.utils import TEMPLATE_FIELD_DEFAULTS, template_custom_fields, template_media_spec
 
 router = APIRouter(tags=["Pipelines"])
+
+
+def _split_abilities(ability: Optional[str]) -> Optional[list[str]]:
+    """将 ability 查询参数解析为能力列表（支持逗号分隔的多能力 AND 过滤）。
+
+    单能力与旧行为完全等价；空值返回 None（不过滤）。
+    """
+    if not ability:
+        return None
+    items = [item.strip() for item in ability.split(",") if item.strip()]
+    return items or None
+
+
+# 用户可控媒体字段：首选名 + 管线实际接受的别名（openspec: user-input-path-guard）。
+# 别名的 HTTP 可达性当前不存在（typed 请求模型忽略额外字段），此处仍保留纵深防御，
+# 其判定在守卫单元矩阵中断言。
+_PIPELINE_MEDIA_KEYS = (
+    "image_path",
+    "image_asset",
+    "video_path",
+    "video_asset",
+    "character_image_path",
+    "character_asset",
+    "goods_image_path",
+    "goods_asset",
+)
+
+
+
+
+def _validate_video_dispatch_params(params: dict, *, needs_video: bool) -> None:
+    mode = str(params.get("video_dispatch_mode") or "manual").lower()
+    if mode not in ("auto", "manual"):
+        raise HTTPException(400, detail="video_dispatch_mode 必须是 auto 或 manual")
+    if needs_video and mode == "manual" and not str(params.get("video_model") or "").strip():
+        raise HTTPException(400, detail="手动模式必须选择视频模型")
+
+def _guard_pipeline_media_params(params: dict, user: CurrentUser) -> None:
+    """在创建任务/复制文件之前校验媒体入参；失败抛 ValueError（路由转 400）。"""
+    for key in _PIPELINE_MEDIA_KEYS:
+        value = params.get(key)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        # Persist canonical values (public_path / remote / users/<owner_key>/...).
+        # The runner materializes them to local files again.
+        params[key] = str(canonicalize_media_value(value, user))
+
 
 TEMPLATE_DIR = os.path.join(str(BASE_DIR), "templates")
 DEMO_IMAGE_PATH = os.path.join(TEMPLATE_DIR, "demo", "default_image.png")
@@ -93,10 +149,12 @@ def _render_preview_html(raw: str) -> str:
     return re.sub(r"\{\{\s*([^{}]+?)\s*\}\}", repl, raw)
 
 
-def _start_task(background_tasks: BackgroundTasks, pipeline: str, params: dict):
+def _start_task(
+    background_tasks: BackgroundTasks, pipeline: str, params: dict, owner: str = ""
+):
     if pipeline not in PIPELINE_REGISTRY:
         raise HTTPException(404, f"Pipeline not found: {pipeline}")
-    metadata = create_task(pipeline=pipeline, input_params=params)
+    metadata = create_task(pipeline=pipeline, input_params=params, owner=owner)
     background_tasks.add_task(run_pipeline_task, metadata["task_id"], pipeline, params)
     return {
         "task_id": metadata["task_id"],
@@ -137,7 +195,7 @@ async def get_api_workflows(
     ability: Optional[str] = Query(None),
     verified_only: bool = False,
 ):
-    required = [ability] if ability else None
+    required = _split_abilities(ability)
     return {
         "workflows": list_api_workflows(
             media_type=media_type,
@@ -149,19 +207,27 @@ async def get_api_workflows(
 
 @router.get("/api/models")
 async def get_api_models(
+    response: Response,
     media_type: Optional[str] = Query(None, pattern="^(image|video)$"),
     model_type: Optional[str] = Query(None, pattern="^(llm|vlm|t2i|i2i|video)$"),
     ability: Optional[str] = Query(None),
     verified_only: bool = False,
 ):
+    # 模型列表随配置变更实时变化，禁止任何层缓存（浏览器/代理）
+    response.headers["Cache-Control"] = "no-store"
     if model_type:
         models = []
         for model in get_models_by_type(model_type):
+            # 仅返回当前环境可用的模型：未注册/供应商缺失或不完整/缺 Key（如已注释的内置供应商）
+            # 的模型不出现在可选列表；恢复注释或补齐凭据后自动回归。
+            if not model_availability(model["id"]).get("available"):
+                continue
             capabilities = model_type_capabilities(model_type, model)
             models.append({
                 "id": model["id"],
                 "label": model.get("name") or model["id"],
                 "provider": model.get("provider"),
+                "provider_label": model.get("provider_label") or model.get("provider"),
                 "family": model.get("family"),
                 "model_type": model_type,
                 "type": model.get("type", []),
@@ -178,18 +244,24 @@ async def get_api_models(
             "models": models
         }
 
-    required = [ability] if ability else None
-    workflows = list_api_workflows(
-        media_type=media_type,
-        required_adapter_abilities=required,
-        verified_only=verified_only,
-    )
+    required = _split_abilities(ability)
+    workflows = [
+        workflow
+        for workflow in list_api_workflows(
+            media_type=media_type,
+            required_adapter_abilities=required,
+            verified_only=verified_only,
+        )
+        # 同上：仅返回当前环境可用的模型（未配置的内置模型会被过滤）
+        if model_availability(workflow["model"]).get("available")
+    ]
     return {
         "models": [
             {
                 "id": workflow["model"],
                 "label": workflow.get("display_name") or workflow["model"],
                 "provider": workflow.get("provider"),
+                "provider_label": workflow.get("provider_label") or workflow.get("provider"),
                 "family": workflow.get("family"),
                 "media_type": workflow.get("media_type"),
                 "ability_type": workflow.get("ability_type"),
@@ -244,51 +316,129 @@ async def preview_standard_template(size: str, filename: str):
 
 
 @router.post("/api/pipelines/standard/tasks")
-async def start_standard_pipeline(req: StandardPipelineRequest, background_tasks: BackgroundTasks):
-    return _start_task(background_tasks, "standard", req.model_dump(exclude_none=True))
+async def start_standard_pipeline(
+    req: StandardPipelineRequest,
+    background_tasks: BackgroundTasks,
+    user: CurrentUser = Depends(get_current_user),
+):
+    params = req.model_dump(exclude_none=True)
+    needs_video = (
+        str(params.get("video_mode") or "image_concat") == "dynamic_video"
+        or bool(params.get("generate_videos"))
+        or str(params.get("template_media_kind") or "image") == "video"
+    )
+    if not user.is_admin:
+        params = apply_pipeline_generation_defaults(params, "standard")
+        try:
+            validate_pipeline_generation_defaults(params, "standard", needs_video=needs_video)
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
+    _validate_video_dispatch_params(params, needs_video=needs_video)
+    return _start_task(background_tasks, "standard", params, user.login)
 
 
 @router.post("/api/pipelines/action_transfer/tasks")
-async def start_action_transfer_pipeline(req: ActionTransferPipelineRequest, background_tasks: BackgroundTasks):
-    return _start_task(background_tasks, "action_transfer", req.model_dump(exclude_none=True))
+async def start_action_transfer_pipeline(
+    req: ActionTransferPipelineRequest,
+    background_tasks: BackgroundTasks,
+    user: CurrentUser = Depends(get_current_user),
+):
+    params = req.model_dump(exclude_none=True)
+    if not user.is_admin:
+        params = apply_pipeline_generation_defaults(params, "action_transfer")
+        try:
+            validate_pipeline_generation_defaults(params, "action_transfer", needs_video=True)
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
+    try:
+        _guard_pipeline_media_params(params, user)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    _validate_video_dispatch_params(params, needs_video=True)
+    return _start_task(background_tasks, "action_transfer", params, user.login)
 
 
 @router.post("/api/pipelines/digital_human/tasks")
-async def start_digital_human_pipeline(req: DigitalHumanPipelineRequest, background_tasks: BackgroundTasks):
-    return _start_task(background_tasks, "digital_human", req.model_dump(exclude_none=True))
+async def start_digital_human_pipeline(
+    req: DigitalHumanPipelineRequest,
+    background_tasks: BackgroundTasks,
+    user: CurrentUser = Depends(get_current_user),
+):
+    params = req.model_dump(exclude_none=True)
+    if not user.is_admin:
+        params = apply_pipeline_generation_defaults(params, "digital_human")
+        try:
+            validate_pipeline_generation_defaults(params, "digital_human", needs_video=True)
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
+    try:
+        _guard_pipeline_media_params(params, user)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    _validate_video_dispatch_params(params, needs_video=True)
+    return _start_task(background_tasks, "digital_human", params, user.login)
 
 
 @router.post("/api/pipelines/{pipeline}/tasks")
-async def start_generic_pipeline(pipeline: str, req: GenericPipelineRequest, background_tasks: BackgroundTasks):
+async def start_generic_pipeline(
+    pipeline: str,
+    req: GenericPipelineRequest,
+    background_tasks: BackgroundTasks,
+    user: CurrentUser = Depends(get_current_user),
+):
     normalized = "standard" if pipeline == "quick_create" else pipeline
-    return _start_task(background_tasks, normalized, req.params)
+    params = req.params
+    if not user.is_admin:
+        params = apply_pipeline_generation_defaults(params, normalized)
+    try:
+        _guard_pipeline_media_params(params, user)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    return _start_task(background_tasks, normalized, params, user.login)
 
 
 @router.get("/api/tasks")
-async def get_tasks(limit: int = Query(100, ge=1, le=500)):
-    return {"tasks": list_tasks(limit=limit)}
+async def get_tasks(
+    limit: int = Query(100, ge=1, le=500), user: CurrentUser = Depends(get_current_user)
+):
+    return {"tasks": list_tasks(limit=limit, owner=user.login)}
 
 
 @router.get("/api/tasks/{task_id}")
-async def get_task(task_id: str):
+async def get_task(task_id: str, user: CurrentUser = Depends(get_current_user)):
     metadata = load_task(task_id)
     if not metadata:
         raise HTTPException(404, "Task not found")
+    assert_owner(metadata.get("owner"), user, not_found="Task not found")
     return metadata
 
 
 @router.delete("/api/tasks/{task_id}")
-async def remove_task(task_id: str):
-    if not delete_task(task_id):
+async def remove_task(task_id: str, user: CurrentUser = Depends(get_current_user)):
+    metadata = load_task(task_id)
+    if not metadata:
+        raise HTTPException(404, "Task not found")
+    assert_owner(metadata.get("owner"), user, not_found="Task not found")
+    if metadata.get("status") in ("pending", "running"):
+        raise HTTPException(409, "任务运行中，暂不支持删除")
+    try:
+        deleted = await run_in_threadpool(delete_task, task_id, str(metadata.get("owner") or ""))
+    except CommitConflict as exc:
+        # 读取与删除之间任务又被重新占用：仍按运行中拒绝，runner 继续
+        raise HTTPException(409, "任务运行中，暂不支持删除") from exc
+    if not deleted:
         raise HTTPException(404, "Task not found")
     return {"success": True}
 
 
 @router.get("/api/tasks/{task_id}/events")
-async def subscribe_task_events(task_id: str):
+async def subscribe_task_events(
+    task_id: str, user: CurrentUser = Depends(get_current_user)
+):
     metadata = load_task(task_id)
     if not metadata:
         raise HTTPException(404, "Task not found")
+    assert_owner(metadata.get("owner"), user, not_found="Task not found")
     initial_event = {
         "type": "snapshot",
         "task_id": task_id,

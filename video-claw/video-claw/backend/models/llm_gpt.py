@@ -6,10 +6,12 @@ backend_dir = os.path.dirname(models_dir)
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
-import time
-import logging
-from openai import OpenAI
-from config import Config
+import logging  # noqa: E402 - sys.path 引导后导入
+import time  # noqa: E402 - sys.path 引导后导入
+
+from openai import OpenAI  # noqa: E402 - sys.path 引导后导入
+
+from config import Config  # noqa: E402 - sys.path 引导后导入
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +21,8 @@ class GPT:
     OpenAI 文本生成客户端
     可选模型：gpt-4o, 
     """
-    def __init__(self, base_url="", api_key="", proxy=None, timeout=300):
+    # 统一默认 600s（见 custom_common.DEFAULT_LLM_TIMEOUT）
+    def __init__(self, base_url="", api_key="", proxy=None, timeout=600.0):
         import httpx
         self.api_key = api_key or Config.OPENAI_API_KEY
         self.timeout = timeout

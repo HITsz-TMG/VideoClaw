@@ -14,13 +14,16 @@ if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
 
-import dashscope
-from dashscope import MultiModalConversation
-import logging
+import logging  # noqa: E402 - sys.path 引导后导入
+
+import dashscope  # noqa: E402 - sys.path 引导后导入
+from dashscope import MultiModalConversation  # noqa: E402 - sys.path 引导后导入
 
 logger = logging.getLogger(__name__)
-from typing import Any, Dict, List, Optional
-from config import Config
+from typing import Any, Dict, List, Optional  # noqa: E402 - sys.path 引导后导入
+
+from config import Config  # noqa: E402 - sys.path 引导后导入
+
 
 class QwenVLClient:
     def __init__(self,
@@ -50,12 +53,15 @@ class QwenVLClient:
                 {"text": text},
                 *({"image": p} for p in images)
             ]}]
+            # 统一默认 600s；dashscope SDK 从 kwargs 取 request_timeout 作为读取超时
+            request_params = dict(parameters or {})
+            request_params.setdefault("request_timeout", 600)
             response = MultiModalConversation.call(
                 model=model,
                 messages=messages,
                 api_key=self.api_key,
                 enable_thinking=False,
-                **(parameters or {})
+                **request_params
             )
             if hasattr(response, 'status_code') and response.status_code == 200:
                 # qwen3.5-plus 的返回格式为 { choices: [ { message: { content: [...] } } ] }
@@ -72,7 +78,6 @@ class QwenVLClient:
 if __name__ == "__main__":
     import sys
     import time
-    import json
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from config import Config
 

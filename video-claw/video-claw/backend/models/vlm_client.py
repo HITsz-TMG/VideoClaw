@@ -6,10 +6,11 @@ backend_dir = os.path.dirname(models_dir)
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
-import logging
-import os
-from typing import List, Optional
-from config import Config
+import logging  # noqa: E402 - sys.path 引导后导入
+import os  # noqa: E402 - sys.path 引导后导入
+from typing import List, Optional  # noqa: E402 - sys.path 引导后导入
+
+from config import Config  # noqa: E402 - sys.path 引导后导入
 
 try:
     from models.vlm_dashscope import QwenVLClient
@@ -19,6 +20,9 @@ except ImportError:
     from vlm_dashscope import QwenVLClient
     from vlm_gemini import GeminiVLClient
     from vlm_gpt import GPTVLClient
+
+from models.config_model import resolve_model_entry  # noqa: E402 - sys.path 引导后导入
+from models.custom_common import ModelNotRegisteredError  # noqa: E402 - sys.path 引导后导入
 
 logger = logging.getLogger(__name__)
 
@@ -77,10 +81,40 @@ class VLM:
         return self._gpt_client
 
     def query(self,
-             prompt: str,
-             image_paths: Optional[List[str]] = None,
-             model: str = "qwen3.6-plus",
-             session_id: Optional[str] = None) -> str:
+              prompt: str,
+              image_paths: Optional[List[str]] = None,
+              model: str = "qwen3.6-plus",
+              session_id: Optional[str] = None) -> str:
+        """统一入口：记录一次 VLM 调用（观测失败不影响调用）。"""
+        import time
+
+        from core.observability import prompt_hash, record_call
+
+        started = time.perf_counter()
+        try:
+            result = self._query_impl(
+                prompt, image_paths=image_paths, model=model, session_id=session_id,
+            )
+        except Exception as exc:
+            record_call(
+                call_kind="vlm", model=model, session_id=str(session_id or ""),
+                prompt_hash=prompt_hash(prompt), input_chars=len(str(prompt or "")), image_count=len(image_paths or []),
+                status="failed", latency_ms=int((time.perf_counter() - started) * 1000),
+                error_type=type(exc).__name__, error=str(exc),
+            )
+            raise
+        record_call(
+            call_kind="vlm", model=model, session_id=str(session_id or ""),
+            prompt_hash=prompt_hash(prompt), input_chars=len(str(prompt or "")), image_count=len(image_paths or []),
+            status="ok", latency_ms=int((time.perf_counter() - started) * 1000),
+        )
+        return result
+
+    def _query_impl(self,
+                    prompt: str,
+                    image_paths: Optional[List[str]] = None,
+                    model: str = "qwen3.6-plus",
+                    session_id: Optional[str] = None) -> str:
         if Config.PRINT_MODEL_INPUT:
             lines = [
                 "---- VLM REQUEST ----",
@@ -95,6 +129,19 @@ class VLM:
                 lines.append(f"Session ID: {session_id}")
             lines.append("-" * 30)
             logger.info("\n%s", "\n".join(lines))
+
+        # 自定义模型：注册表优先走协议适配层（chat/completions，图片以 data URL 传递）
+        entry_kind, entry_meta = resolve_model_entry(model)
+        if entry_kind == "custom":
+            from models.custom_llm import CustomChatClient
+
+            custom_client = CustomChatClient(entry_meta)
+            try:
+                return custom_client.query(prompt, image_urls=list(image_paths or []), model=model)
+            finally:
+                custom_client.close()
+        if entry_kind == "unknown":
+            raise ModelNotRegisteredError(model)
 
         # Determine backend provider
         model_lower = model.lower()
@@ -115,8 +162,8 @@ class VLM:
         else:
             # DashScope (Qwen/Kimi) - 需要将 base64 保存为临时文件
             file_urls = []
-            import tempfile
             import base64 as b64
+            import tempfile
 
             for p in image_paths or []:
                 if p.startswith("data:"):

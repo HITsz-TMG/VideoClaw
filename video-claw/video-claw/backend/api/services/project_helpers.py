@@ -113,7 +113,16 @@ async def stream_workflow_task(
                 break
 
         result = task.result()
+        if isinstance(result, dict) and result.get("discarded"):
+            # 被新执行抢占的旧执行：不推任何终态事件（既不推 stage_complete，也不推 error），
+            # 只关闭流；前端按“无终态”补偿回读后端，不会收到一个假终态。
+            return
         status_snapshot = workflow_engine.persist_session_snapshot(state.session_id)
+        if str(status_snapshot.get(stage) or "") == "stopped":
+            # 停止是用户动作，不是本次执行的正常终态：不推 stage_complete，
+            # 避免半开/多标签连接把它当成 requires_intervention 写成“等待确认”。
+            # 前端会按“无终态”补偿回读 /status（仍为 stopped）。
+            return
 
         payload = {
             "type": "stage_complete",
@@ -124,6 +133,11 @@ async def stream_workflow_task(
         }
         if include_payload_summary:
             payload["payload_summary"] = result.get("payload")
+        if "ignored_fields" in result:
+            payload["ignored_fields"] = result.get("ignored_fields") or []
+        for key in ("cast_restored", "cast_diff", "cast_legacy"):
+            if key in result:
+                payload[key] = result[key]
         yield json.dumps(payload) + "\n"
 
     except Exception as e:
@@ -131,7 +145,12 @@ async def stream_workflow_task(
             workflow_engine.persist_session_snapshot(state.session_id)
         except Exception:
             pass
-        yield json.dumps({"type": "error", "content": str(e)}) + "\n"
+        error = {"type": "error", "content": str(e)}
+        code = getattr(e, "code", None)
+        if code:
+            error["code"] = code
+            error["message"] = str(e)
+        yield json.dumps(error) + "\n"
 
 
 def make_cancellation(workflow_engine, session_id: str):

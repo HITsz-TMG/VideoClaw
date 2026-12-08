@@ -6,23 +6,25 @@ backend_dir = os.path.dirname(models_dir)
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
-import re
-import time
-import uuid
-import logging
-from typing import List, Optional
-from config import Config
+import logging  # noqa: E402 - sys.path 引导后导入
+import re  # noqa: E402 - sys.path 引导后导入
+from typing import List, Optional  # noqa: E402 - sys.path 引导后导入
+
+from config import Config  # noqa: E402 - sys.path 引导后导入
 
 try:
     from models.image_dashscope import DashScopeClient
-    from models.image_seedream import SeedreamClient
     from models.image_gpt import ImageGPT
     from models.image_processor import ImageProcessor
+    from models.image_seedream import SeedreamClient
 except ImportError:
     from .image_dashscope import DashScopeClient
-    from .image_seedream import SeedreamClient
     from .image_gpt import ImageGPT
     from .image_processor import ImageProcessor
+    from .image_seedream import SeedreamClient
+
+from models.config_model import resolve_model_entry  # noqa: E402 - sys.path 引导后导入
+from models.custom_common import ModelNotRegisteredError  # noqa: E402 - sys.path 引导后导入
 
 logger = logging.getLogger(__name__)
 
@@ -86,14 +88,42 @@ class ImageClient:
             )
         return self._gpt_client
 
-    def generate_image(self,
+    def generate_image(self, *args, **kwargs):
+        """统一入口：记录一次生图调用（观测失败不影响生成）。"""
+        import time
+
+        from core.observability import prompt_hash, record_call
+
+        prompt = kwargs.get("prompt") or (args[0] if args else "")
+        model = kwargs.get("model") or (args[2] if len(args) > 2 else "")
+        session_id = kwargs.get("session_id") or (args[4] if len(args) > 4 else "")
+        started = time.perf_counter()
+        try:
+            result = self._generate_image_impl(*args, **kwargs)
+        except Exception as exc:
+            record_call(
+                call_kind="image", model=model, session_id=str(session_id or ""),
+                prompt_hash=prompt_hash(prompt), input_chars=len(str(prompt or "")), status="failed",
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                error_type=type(exc).__name__, error=str(exc),
+            )
+            raise
+        record_call(
+            call_kind="image", model=model, session_id=str(session_id or ""),
+            prompt_hash=prompt_hash(prompt), input_chars=len(str(prompt or "")), status="ok",
+            output_count=len(result) if isinstance(result, (list, tuple)) else 1,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+        )
+        return result
+
+    def _generate_image_impl(self,
                        prompt: str,
                        image_paths: Optional[List[str]] = None,
                        model: str = "wan2.7-image",
                        save_dir: Optional[str] = None,
                        session_id: Optional[str] = None,
                        video_ratio: Optional[str] = "16:9",
-                       resolution: Optional[str] = "2K") -> List[str]:
+                       resolution: Optional[str] = "1080P") -> List[str]:
         """
         Generate images based on prompt and optional reference images.
 
@@ -185,6 +215,29 @@ class ImageClient:
             else:
                 save_dir = self.base_save_dir
         os.makedirs(save_dir, exist_ok=True)
+
+        # 自定义模型：注册表优先走协议适配层（generations / edits）
+        entry_kind, entry_meta = resolve_model_entry(model)
+        if entry_kind == "custom":
+            from models.custom_image import CustomImageClient
+
+            custom_client = CustomImageClient(entry_meta)
+            try:
+                paths = custom_client.generate_image(
+                    prompt=prompt,
+                    image_paths=image_paths,
+                    save_dir=save_dir,
+                    session_id=session_id,
+                    video_ratio=video_ratio,
+                    resolution=resolution,
+                )
+            finally:
+                custom_client.close()
+            if not paths:
+                raise RuntimeError(f"Image generation failed: custom model {model} returned no images")
+            return paths
+        if entry_kind == "unknown":
+            raise ModelNotRegisteredError(model)
         
         generated_local_paths = []
         provider_errors = []

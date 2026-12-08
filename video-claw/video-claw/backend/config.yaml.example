@@ -1,48 +1,245 @@
+# VideoClaw 后端配置模板（首次启动时复制为 data/config/config.yaml；backend/config.py 读取）
+#
+# 默认模型已切换为本地部署：local_* 供应商 + local-* 自定义模型。
+# 原内置供应商（OpenAI / Gemini / DeepSeek / DashScope / ARK / Kling）配置已注释保留，
+# 如需恢复：取消对应注释块（或用 .env 中的 VC_PROVIDER_<名称>__<字段> 覆盖，无需改本文件）。
+# 提示：设置页保存会重写本文件（不保留注释），结构性调整建议直接编辑本文件或 .env。
+
 project_name: Video-Claw
 server:
-  host: 127.0.0.1
-  port: 8000
+  host: 127.0.0.1          # 本地直跑监听地址；Docker 下由 BACKEND_HOST（compose 注入）覆盖
+  port: 8000               # 未显式 VC_SERVER__PORT 时自动对齐 .env 的 BACKEND_PORT（Docker 下由 compose 注入，容器内外同端口）
   log_level: INFO
   access_log: false
+  # 媒体引用对外基址：推理服务读不到本容器绝对路径（file://）时用它拼 HTTP 引用。
+  # 跨机部署请填推理端可访问的后端地址（如 http://192.168.1.20:8500）；留空=仅同机/共享挂载可用。
+  # 也可用 .env 的 VC_MEDIA_REF_BASE_URL 覆盖（优先级更高）。
+  media_ref_base_url: ''
+
 api_providers:
   common:
     print_model_input: false
     proxy: ''
-  openai:
-    api_key: ''
-    base_url: https://api.openai.com/v1
-    enable_proxy: false
-  gemini:
-    api_key: ''
-    base_url: https://generativelanguage.googleapis.com/v1beta
-    enable_proxy: false
-  deepseek:
-    api_key: ''
-    base_url: https://api.deepseek.com/v1
-    enable_proxy: false
-  dashscope:
-    api_key: ''
-    base_url: https://dashscope.aliyuncs.com/api/v1
-    enable_proxy: false
-  ark:
-    api_key: ''
-    base_url: https://ark.cn-beijing.volces.com/api/v3
-    enable_proxy: false
-  kling:
-    base_url: https://api-beijing.klingai.com
+
+  # ── 本地推理服务（默认使用；按你的部署修改 IP / 端口 / 协议）──────────────
+  local_llm:               # vllm 部署（OpenAI 标准接口）
+    protocol: openai
+    base_url: http://192.168.1.10:8000/v1
     api_key: ''
     enable_proxy: false
+  local_vlm:               # vllm 或 vllm-omni 均可
+    protocol: openai
+    base_url: http://192.168.1.10:8000/v1
+    api_key: ''
+    enable_proxy: false
+  local_image_t2i:         # vllm-omni / sglang
+    protocol: vllm-omni
+    base_url: http://192.168.1.10:8091/v1
+    api_key: ''
+    enable_proxy: false
+  local_image_it2i:        # vllm-omni / sglang
+    protocol: vllm-omni
+    base_url: http://192.168.1.10:8091/v1
+    api_key: ''
+    enable_proxy: false
+  local_video_sglang:      # sglang 部署（图像/视频/对话）
+    protocol: sglang
+    base_url: http://192.168.1.10:30010/v1
+    api_key: ''
+    enable_proxy: false
+  local_video_vllm:        # vllm-omni 部署（与 sglang 版本分别登记，按部署选择）
+    protocol: vllm-omni
+    base_url: http://192.168.1.10:8002/v1
+    api_key: ''
+    enable_proxy: false
+
+  # ── 原内置供应商（已注释保留；恢复时取消注释即可）───────────────────────
+  # openai:
+  #   api_key: ''
+  #   base_url: https://api.openai.com/v1
+  #   enable_proxy: false
+  # gemini:
+  #   api_key: ''
+  #   base_url: https://generativelanguage.googleapis.com/v1beta
+  #   enable_proxy: false
+  # deepseek:
+  #   api_key: ''
+  #   base_url: https://api.deepseek.com/v1
+  #   enable_proxy: false
+  # dashscope:
+  #   api_key: ''
+  #   base_url: https://dashscope.aliyuncs.com/api/v1
+  #   enable_proxy: false
+  # ark:
+  #   api_key: ''
+  #   base_url: https://ark.cn-beijing.volces.com/api/v3
+  #   enable_proxy: false
+  # kling:
+  #   base_url: https://api-beijing.klingai.com
+  #   api_key: ''
+  #   enable_proxy: false
+
+# 默认模型：留空表示未配置。请在 WebUI「设置 → Default Models」选择，
+# 或在 .env 用 VC_MODEL_LLM / VC_MODEL_VLM / VC_MODEL_IMAGE_T2I / VC_MODEL_IMAGE_IT2I /
+# VC_MODEL_VIDEO_FIRST_FRAME|VIDEO_START_END|VIDEO_REFERENCE 指定。
+# 未选择时启动工作流会被校验拦下（Missing required model configuration），避免悬空引用隐式失败。
 models:
-  llm: qwen3.5-plus
-  vlm: qwen3.5-plus
-  image_it2i: doubao-seedream-5-0-260128
-  image_t2i: doubao-seedream-5-0-260128
-  video: wan2.7-i2v
-  video_first_frame: wan2.7-i2v
-  video_start_end: wan2.7-i2v
-  video_reference: wan2.7-r2v
+  llm: ''
+  vlm: ''
+  image_it2i: ''
+  image_t2i: ''
+  video: ''
+  video_first_frame: ''
+  video_start_end: ''
+  video_reference: ''
+
 generation:
   style: realistic
   video_ratio: '16:9'
-  video_resolution: 720P
-  video_generation_mode: first_frame
+  video_resolution: 768P
+  video_generation_mode: reference
+  # 可选：时长/帧率留空表示跟随分镜或服务端默认
+  video_duration:
+  video_fps:
+  # 可选：auto=按资源池排队；manual=使用下方模型槽位
+  video_dispatch_mode: auto
+  # 可选：默认资源池 ID；留空使用后端推荐
+  video_profile_id: ''
+  enable_concurrency: true
+
+# 原生 H3 提示词改写：默认开启，在「参考图」与「视频」之间注入「提示词改写」阶段
+# （本地 LLM 调用，知识资产内嵌于 prompts/prompt_rewrite/，无外部服务依赖）。
+# 显式 enable=false 时主流程跳过本阶段，该阶段不出现在工作流引擎 / GET /api/stages / 前端导航中。
+h3_rewrite:
+  enable: true
+  # VLM 参考图 grounding 独立开关（与 enable 正交；关闭时改写退化为纯文本输入，模式不变）
+  grounding_enable: true
+  # 改写用 LLM 模型（留空回退会话 llm 模型）
+  llm_model: ''
+  # grounding 用 VLM 模型（留空回退会话 vlm 模型）
+  vlm_model: ''
+  # 采样温度（预留字段）
+  temperature: 0.3
+  # 运行时质量评审（软门槛；默认关闭。关闭时不产生评审调用，调用次数与既有行为一致）
+  judge_enable: false
+  # 评审用 LLM 模型（留空回退 llm_model / 会话 llm；建议与改写模型不同源以降低同源盲区）
+  judge_model: ''
+  # 评审达标阈值（1-5；低于该分或存在 blocker 时触发至多一次带草稿修订）
+  judge_threshold: 3
+
+# 参考图生成阶段开关：默认开启；显式 false 时阶段不注入主流程，仅支持 reference 模式。
+reference_generation:
+  enable: true
+
+# 自定义模型注册：通过 provider 引用上面的供应商；types 取值 llm/vlm/t2i/i2i/video；
+# concurrency 缺省 1（本地单卡服务最保守）；model 为实际请求的模型名，按部署修改。
+custom_models:
+  - id: local-llm
+    provider: local_llm
+    model: Qwen3-32B
+    types: [llm]
+    concurrency: 1
+  - id: local-vlm
+    provider: local_vlm
+    model: Qwen3-VL-32B
+    types: [vlm]
+    concurrency: 1
+  - id: local-image-t2i
+    provider: local_image_t2i
+    model: Qwen-Image
+    types: [t2i]
+    concurrency: 1
+  - id: local-image-it2i
+    provider: local_image_it2i
+    model: Qwen-Image-Edit
+    types: [i2i]
+    concurrency: 1
+  # Qwen-Image 2.1 系列（vllm-omni 部署）：能力声明口径见 docs/reference/Qwen-Image-2.1/。
+  # 基础版：官方要求每次请求显式传步数（推荐 40，服务端默认 50）。
+  # 不在适配层主动声明 size_alignment：1920×1080 原样下发；模型侧可能按 32 对齐返回 1920×1056。
+  # vllm-omni 实现只接受 4 张参考图（Qwen 模型卡写 10 张），声明上限后由适配层按序收敛并记录。
+  - id: local-qwen-image-21
+    provider: local_image_t2i
+    model: Qwen/Qwen-Image-2.1
+    types: [t2i, i2i]
+    concurrency: 1
+    capabilities:
+      num_inference_steps: 40
+      true_cfg_scale: 1.0
+      max_reference_images: 4
+  # Turbo：8 步蒸馏权重，调度随权重保存，MUST NOT 声明 num_inference_steps（会被 sample_sigmas 覆盖）；
+  # 如需覆盖调度只能在 config.yaml 里写 sigmas 列表（设置页不提供该控件）。
+  - id: local-qwen-image-21-turbo
+    provider: local_image_t2i
+    model: Qwen/Qwen-Image-2.1-Turbo
+    types: [t2i, i2i]
+    concurrency: 1
+    capabilities:
+      true_cfg_scale: 1.0
+      max_reference_images: 4
+      turbo: true
+  - id: MiniMax-H3-sglang
+    provider: local_video_sglang
+    model: MiniMaxAI/MiniMax-H3
+    types: [video]
+    abilities: [text_to_video, first_frame_i2v, start_end_frame_i2v, reference_to_video]
+    concurrency: 1
+    # MiniMax-H3 两个部署形态均要求 768 短边（sglang target.short_edge=768 / vllm-omni short_edge=768）。
+    # 声明 short_edge 后适配层按 768 下发，即使会话仍选 720P 也不会被服务端 400 拒绝；
+    # duration 5-15s、fps 24 与 resolutions（驱动生成配置面板的可选项）同理；
+    # 480P/768P 与 11 种画幅适配 Pika-H3-Flex 原生输出。
+    #
+    # 采样调度参数（可选；不声明则不下发，行为与旧版一致）。取值需按加载的权重对齐手册：
+    #   num_inference_steps：标准调度 50；Turbo 4step→5、Turbo 8step→9；FastH3→4
+    #     （请求的 sigma 点数 = 权重前向次数 + 1，所以 4step 权重填 5）
+    #   flow_shift：12 或 6（按 artifact 版本）；audio_flow_shift：固定 3.0
+    #   fast_h3: true 时仅下发 num_inference_steps，不携带两个 shift（adapter 自管 sigma 阶梯）
+    # 注入位置由协议决定：vllm-omni 顶层表单 num_inference_steps/flow_shift + extra_params.audio_flow_shift；
+    # sglang 为 JSON 顶层三字段。也可以在设置页“自定义模型 → 高级能力参数”里填写。
+    capabilities:
+      short_edge: 768
+      resolutions: ['480P', '768P']
+      ratios: ['21:9', '16:9', '3:2', '4:3', '5:4', '1:1', '4:5', '3:4', '2:3', '9:16', '9:21']
+      duration: { min: 5, max: 15 }
+      fps: [24]
+      # num_inference_steps: 50
+      # flow_shift: 12
+      # audio_flow_shift: 3.0
+      # fast_h3: false
+      #
+      # tasks（可选）：对应推理服务用 `--task-type` 只加载单个 DiT partition 的情形。
+      # vllm-omni 在内存受限 profile 上以 `--task-type fl2va` 或 `ref2va` 启动（只挂一个 DiT），
+      # task 与 partition 不符会被服务端 500（checkpoint partition 'ref2va' supports ['ref2va'], got task='fl2va'）。
+      # 声明后系统在视频阶段执行前校验：按会话生成方式推导的 task 不在本集合内时**默认生成前失败**
+      # （返回 task_not_supported，给出三条可操作路径），不会静默改写首/尾帧语义；
+      # 字段写了但没有任何合法值（t2va / fl2va / ref2va）会被当作配置错误（tasks_invalid）拒绝。
+      # 不声明时行为与旧版一致（不做任务对齐，服务端仍可能返回 partition 不匹配错误）。
+      # tasks: ['ref2va']
+      #
+      # allow_frame_as_reference（可选，默认 false）：显式授权降级。仅当 tasks 含 ref2va 时为 true，
+      # 未声明的 task 才会把首/尾帧图并入参考图按 ref2va 下发（并记录调整）。
+      # 它只解决任务类型与服务分区匹配，提示词仍按当前生成方式生成（不会变成完整的参考图提示词结构）；
+      # 若需要完整的参考图语义，请改用“参考图生视频”模式。
+      # allow_frame_as_reference: false
+  # 若要默认走 H3：把上方 models.video_first_frame / video_start_end / video_reference 指向本条 id。
+  - id: MiniMax-H3-vllm
+    provider: local_video_vllm
+    model: /models/MiniMax-H3
+    types: [video]
+    abilities: [text_to_video, first_frame_i2v, start_end_frame_i2v, reference_to_video]
+    concurrency: 1
+    capabilities:
+      short_edge: 768
+      resolutions: ['480P', '768P']
+      ratios: ['21:9', '16:9', '3:2', '4:3', '5:4', '1:1', '4:5', '3:4', '2:3', '9:16', '9:21']
+      duration: { min: 5, max: 15 }
+      fps: [24]
+      # 若该 vllm-omni 实例以 --task-type ref2va 启动，请声明：
+      # tasks: ['ref2va']
+      #   allow_frame_as_reference: true   # 仅在确实要让首/尾帧图按参考图使用时开启（默认 false）
+
+# 补充说明：
+# - 供应商另可用 .env 注册/覆盖：VC_PROVIDER_<名称>__PROTOCOL / __BASE_URL / __API_KEY（见 .env.example）。
+# - 自定义模型另可用 .env 注册：VC_CUSTOM_MODEL_<n>__ID / __PROVIDER / __TYPES / __ABILITIES / __CONCURRENCY。
+# - 默认模型可用 .env 覆盖：VC_MODEL_LLM / VC_MODEL_VLM / VC_MODEL_IMAGE_T2I / VC_MODEL_IMAGE_IT2I / ...
+# - 后端容器内的 127.0.0.1/localhost 指向容器自身，本地推理服务请填宿主机局域网 IP。

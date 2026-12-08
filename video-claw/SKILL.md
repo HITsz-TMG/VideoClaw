@@ -1,6 +1,6 @@
 ﻿---
 name: video-claw
-description: AI 视频生成全流程：通过 6 个阶段（剧本→角色/场景设计→分镜→参考图→视频生成→后期剪辑）将用户想法转化为完整视频。支持临时工作台（单独调用 LLM、VLM、文生图、图生图、视频生成）和一次性短流程 Pipeline（文艺短视频、动作迁移、数字人口播）。触发词：视频生成、AI视频、AIGC、创作视频、制作视频、AI画图、文艺短视频、静态短视频、动作迁移、数字人口播。
+description: AI 视频生成全流程：按配置启用的阶段集合（剧本→角色/场景设计→分镜→〔可选：参考图〕→〔可选：提示词改写〕→视频生成→后期剪辑）将用户想法转化为完整视频。支持临时工作台（单独调用 LLM、VLM、文生图、图生图、视频生成）和一次性短流程 Pipeline（文艺短视频、动作迁移、数字人口播）。触发词：视频生成、AI视频、AIGC、创作视频、制作视频、AI画图、文艺短视频、静态短视频、动作迁移、数字人口播。
 license: MIT License
 metadata:
   author: Lychee
@@ -18,6 +18,8 @@ metadata:
 > **核心理念**：Agent 应该像"持续陪伴的智能视频制作助理"，每完成一个用户可感知的重要任务，都应立即给用户一条简报，并等待用户确认。
 
 > **核心原则**：每个阶段的产物都必须展示给用户，必须停下来等待用户确认后才能继续下一阶段。
+
+> **模型兜底**：当角色/场景设计或参考图生成执行/修改接口返回 `model_unavailable`（模型未配置或调用失效）时，先向用户说明原因，并引导两条路径：① 上传自有图片完成条目（详见 `references/workflow/create_character.md` / `create_reference.md` 的「模型不可用（model_unavailable）的上传兜底」小节）；② 在设置页/会话模型面板更换为可用模型后重试。另：自定义模型可通过配置文件、设置页或 `.env`（`VC_PROVIDER_*` / `VC_MODEL_*` / `VC_CUSTOM_MODEL_*`）注册。
 
 > **防止遗忘**：在整个流程中，Agent 可能会忘记之前的用户输入或之前阶段的产物内容。**每当进入一个新的阶段时，Agent 都必须重新加载这篇SKILL文档，确保不会忘记任何细节**。
 
@@ -42,7 +44,7 @@ video-claw/                    ← OpenClaw 调用的 skill 根目录
 ├── references/                   ← OpenClaw 调用时的参考文档
 │   ├── init_project/             ← 项目初始化
 │   ├── run_project/              ← 服务启动
-│   ├── workflow/                 ← 六阶段工作流 API
+│   ├── workflow/                 ← 主流程工作流 API
 │   ├── sandbox/                  ← 临时工作台 API
 │   ├── pipelines/                ← 一次性短流程 Pipeline API
 │   └── send_message/             ← 消息发送
@@ -59,18 +61,27 @@ video-claw/                    ← OpenClaw 调用的 skill 根目录
 
 ---
 
-## 阶段与停点（含停点0，共7个停点）
+## 阶段与停点（按配置启用的阶段集合动态变化）
 
-| 停点 | 阶段 | phase 值 | 描述 | 操作 |
-|------|------|----------|------|------|
-| 0 | 剧情及视觉确认 | - | 确认项目创意、集数、文档以及风格比例 | 展示初版规划 → 用户确认 |
-| 1 | AI模型参数配置 | - | 确认项目将调用的各种底层AI模型类型及其他控制参数 | 展示配置 → 用户确认 |
-| 2 | 剧本生成 | script_generation | 确认全集剧本 | 展示每集剧情概要，发送阶段url → 用户确认 |
-| 3 | 角色/场景设计 | - | 确认角色/场景图片 | 展示所有人物/场景图片，发送阶段url → 用户确认 |
-| 4 | 分镜设计 | - | 确认分镜列表 | 发送分镜个数、每集时长、总时长信息 → 用户确认 |
-| 5 | 参考图生成 | - | 确认参考图 | 发送阶段url → 用户确认 |
-| 6 | 视频生成 | - | 确认视频片段 | 发送阶段url → 用户确认 |
-| - | 后期剪辑 | post_production | 拼接视频并生成最终成片 | 无需确认，完成后发送阶段url和分集视频 |
+> 参考图生成（reference_generation）为可选阶段：仅当 `reference_generation.enable=true`（config.yaml 或 `.env` 的
+> `VC_REFERENCE_GENERATION__ENABLE`）时出现在分镜之后；默认开启。禁用后该阶段不出现，且仅支持参考图生视频模式（reference）。
+>
+> 提示词改写（prompt_rewrite）也为可选阶段：仅当 `h3_rewrite.enable=true`（config.yaml 或 `.env` 的
+> `VC_H3_REWRITE__ENABLE`）时出现；默认开启。改写为本地 LLM 调用（知识资产内嵌），按 `video_generation_mode` 推导 T2VA/I2VA/FL2VA/Ref2VA 模式。
+>
+> 每次进入工作流前必须读取 `GET /api/stages`，不得假定阶段数量或停点序号固定。
+
+| 阶段 | phase 值 | 描述 | 操作 |
+|------|----------|------|------|
+| 剧情及视觉确认 | - | 确认项目创意、集数、文档以及风格比例 | 展示初版规划 → 用户确认 |
+| AI模型参数配置 | - | 确认项目将调用的各种底层AI模型类型及其他控制参数 | 展示配置 → 用户确认 |
+| 剧本生成 | script_generation | 确认全集剧本 | 展示每集剧情概要，发送阶段url → 用户确认 |
+| 角色/场景设计 | character_design | 确认角色/场景图片 | 展示所有人物/场景图片，发送阶段url → 用户确认 |
+| 分镜设计 | storyboard | 确认分镜列表 | 发送分镜个数、每集时长、总时长信息 → 用户确认 |
+| 参考图生成（可选） | reference_generation | 确认参考图 | 发送阶段url → 用户确认；未启用时不占位且仅 reference 模式可用 |
+| 提示词改写（可选） | prompt_rewrite | 确认 MiniMax H3 规范改写提示词 | 发送阶段url → 用户确认；未启用时不占位 |
+| 视频生成 | video_generation | 确认视频片段 | 发送阶段url → 用户确认 |
+| 后期剪辑 | post_production | 拼接视频并生成最终成片 | 无需确认，完成后发送阶段url和分集视频 |
 
 > **注意**：原有的部分复杂剧本流程（扩写、模式选择等）由于系统优化已简化，目前直接输出最终的剧本列表，以分集（`episode_number`）为单位。
 
@@ -95,7 +106,7 @@ video-claw/                    ← OpenClaw 调用的 skill 根目录
 | 用户说 | 处理 |
 |--------|------|
 | "生成图片" | 临时工作台 (sandbox) |
-| "生成视频" | 必须先询问：长视频(六阶段工作流)、文艺短视频、动作迁移、数字人口播，还是临时工作台视频？ |
+| "生成视频" | 必须先询问：长视频(主流程工作流)、文艺短视频、动作迁移、数字人口播，还是临时工作台视频？ |
 | "文艺短视频" / "静态短视频" / "图文短视频" / "旁白配图视频" | Pipeline：文艺短视频，参考 `references/pipelines/static_short_video.md` |
 | "动作迁移" / "把动作迁到人物上" | Pipeline：动作迁移，参考 `references/pipelines/action_transfer.md` |
 | "数字人口播" / "口播视频" / "商品口播" | Pipeline：数字人口播，参考 `references/pipelines/digital_human.md` |
@@ -109,21 +120,22 @@ video-claw/                    ← OpenClaw 调用的 skill 根目录
 1. 检查后端运行状态 → 未运行则参考 start_backend.md 启动 → 等待3秒 → 再次检查
 2. 检查前端运行状态 → 未运行则参考 start_frontend.md 启动 → 等待5秒 → 再次检查
 3. 检查 API Key 配置 → 读取 `video-claw/backend/config.yaml`，确认所需 API Key 已配置
-4. 参考 create_project.md，询问用户剧情与集数相关配置（停点0），确认无误后接着确认生成参数选项（停点1）。全部确认完毕后 → 创建项目
-5. 参考 create_script.md 执行剧本生成 → 停点2
-6. 参考 create_character.md 执行角色设计 → 停点3
-7. 参考 create_storyboard.md 执行分镜设计 → 停点4
-8. 参考 create_reference.md 执行参考图生成 → 停点5
-9. 参考 create_video.md 执行视频生成 → 停点6
-10. 参考 create_post.md 执行后期剪辑
-11. 完成 → 发送最终视频给用户（若用户在看完成片后希望继续推进故事，参考 smart_continue.md 开始智能续写，然后继续执行新生成片段的后续流程）
+4. 参考 create_project.md，询问用户剧情与集数相关配置（剧情及视觉确认），确认无误后接着确认生成参数选项（AI模型参数配置）。全部确认完毕后 → 创建项目
+5. 参考 create_script.md 执行剧本生成 → 展示并等待确认
+6. 参考 create_character.md 执行角色设计 → 展示并等待确认
+7. 参考 create_storyboard.md 执行分镜设计 → 展示并等待确认
+8. （仅启用参考图阶段时）参考 create_reference.md 执行参考图生成 → 展示并等待确认
+9. （仅启用提示词改写阶段时）参考 create_prompt_rewrite.md 执行提示词改写 → 展示并等待确认
+10. 参考 create_video.md 执行视频生成 → 展示并等待确认
+11. 参考 create_post.md 执行后期剪辑
+12. 完成 → 发送最终视频给用户（若用户在看完成片后希望继续推进故事，参考 smart_continue.md 开始智能续写，然后继续执行新生成片段的后续流程）
 ```
 
 > **注意**：一定要参考 `references/` 目录下的具体文档执行每一步操作，不要凭记忆或想当然去调用 API！
 
 ### 4. 执行一次性 Pipeline
 
-当用户明确选择文艺短视频、动作迁移或数字人口播时，不走六阶段停点流程，而是创建 Pipeline 任务：
+当用户明确选择文艺短视频、动作迁移或数字人口播时，不走主流程的多阶段停点流程，而是创建 Pipeline 任务：
 
 ```
 1. 检查后端运行状态
@@ -211,7 +223,7 @@ curl "http://localhost:8000/api/project/{session_id}/artifact/{stage}"
 2. 阶段完成停点触发
 收到 completed 停点
 → 获取 artifact 查看产物内容
-→ 展示给用户："第一阶段已完成，生成了剧本内容（x集）..."
+→ 展示给用户："剧本生成阶段已完成，生成了剧本内容（x集）..."
 → 询问："是否继续下一阶段？"
 → 用户回复"继续" → 调用 continue
 ```
@@ -287,14 +299,15 @@ send_to_user(f"📊 查看详情：{frontend_url}")
 | **run_project/** | 项目启动 | |
 | [start_backend.md](references/run_project/start_backend.md) | 启动后端服务 | 服务未运行时 |
 | [start_frontend.md](references/run_project/start_frontend.md) | 启动前端服务 | 服务未运行时 |
-| **workflow/** | 六阶段工作流 | |
+| **workflow/** | 主流程工作流（阶段集合由配置决定，含可选参考图/提示词改写） | |
 | [create_project.md](references/workflow/create_project.md) | 创建新项目 API | 开始新视频项目时 |
-| [create_script.md](references/workflow/create_script.md) | 剧本生成 API | 执行第一阶段时 |
-| [create_character.md](references/workflow/create_character.md) | 角色/场景设计 API | 执行第二阶段时 |
-| [create_storyboard.md](references/workflow/create_storyboard.md) | 分镜设计 API/剧情续写 API | 执行第三阶段时/用户提出续写剧情时 |
-| [create_reference.md](references/workflow/create_reference.md) | 参考图生成 API | 执行第四阶段时 |
-| [create_video.md](references/workflow/create_video.md) | 视频生成 API | 执行第五阶段时 |
-| [create_post.md](references/workflow/create_post.md) | 后期剪辑 API | 执行第六阶段时 |
+| [create_script.md](references/workflow/create_script.md) | 剧本生成 API | 执行 `script_generation`（剧本生成）阶段时 |
+| [create_character.md](references/workflow/create_character.md) | 角色/场景设计 API | 执行 `character_design`（角色/场景设计）阶段时 |
+| [create_storyboard.md](references/workflow/create_storyboard.md) | 分镜设计 API/剧情续写 API | 执行 `storyboard`（分镜设计）阶段时 / 用户提出续写剧情时 |
+| [create_reference.md](references/workflow/create_reference.md) | 参考图生成 API（可选阶段） | 启用参考图阶段且执行 `reference_generation`（参考图生成）阶段时 |
+| [create_prompt_rewrite.md](references/workflow/create_prompt_rewrite.md) | 提示词改写 API（可选阶段） | 启用提示词改写且执行 `prompt_rewrite` 阶段时 |
+| [create_video.md](references/workflow/create_video.md) | 视频生成 API | 执行 `video_generation`（视频生成）阶段时 |
+| [create_post.md](references/workflow/create_post.md) | 后期剪辑 API | 执行 `post_production`（后期剪辑）阶段时 |
 | [modify_character.md](references/workflow/modify_character.md) | 修改角色提示词 | 用户要求修改角色时 |
 | [modify_storyboard.md](references/workflow/modify_storyboard.md) | 修改/续写分镜 | 用户要求修改/续写分镜时 |
 | [modify_reference.md](references/workflow/modify_reference.md) | 修改参考图提示词 | 用户要求修改参考图时 |

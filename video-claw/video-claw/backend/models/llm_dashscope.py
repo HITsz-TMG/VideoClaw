@@ -12,10 +12,11 @@ backend_dir = os.path.dirname(models_dir)
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
-import time
-import logging
-from typing import Optional
-from config import Config
+import logging  # noqa: E402 - sys.path 引导后导入
+import time  # noqa: E402 - sys.path 引导后导入
+from typing import Optional  # noqa: E402 - sys.path 引导后导入
+
+from config import Config  # noqa: E402 - sys.path 引导后导入
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +92,10 @@ class QwenLLM:
                 if web_search:
                     request_params["enable_search"] = True
 
-                response = Generation.call(api_key=self.api_key, **request_params)
+                # 统一默认 600s；dashscope SDK 从 kwargs 取 request_timeout 作为读取超时
+                response = Generation.call(
+                    api_key=self.api_key, request_timeout=600, **request_params
+                )
 
                 if response.status_code == 200:
                     choice = response.output.choices[0]

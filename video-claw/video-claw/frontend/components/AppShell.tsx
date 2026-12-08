@@ -2,25 +2,41 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { CheckCircle2, ChevronLeft, ChevronRight, Clapperboard, Clock, Hexagon, Home, Loader2, PanelLeftOpen, Repeat2, Settings, Trash2, UserRound } from 'lucide-react';
+import { AlertCircle, CheckCircle2, ChevronLeft, ChevronRight, Clapperboard, Clock, Hexagon, Home, Library, Loader2, Repeat2, Settings, Trash2, UserRound, type LucideIcon } from 'lucide-react';
 import clsx from 'clsx';
 import { useEffect, useState, type CSSProperties } from 'react';
-import { clearTempCache, fetchPipelineTasks, fetchSandboxTasks, fetchSessions, type PipelineTask, type SandboxTask } from '@/lib/workflowApi';
+import { clearTempCache, fetchPipelineTasks, fetchSandboxTasks, fetchSessions, type PipelineTask, type SandboxTask, type SessionSummary } from '@/lib/workflowApi';
+import { useIdentity } from '@/lib/identityGuard';
+import { PIPELINE_UNAVAILABLE_MESSAGE, isPipelineAvailable, isPipelineHidden } from '@/lib/pipelineAvailability';
+import { withPreservedUser } from '@/lib/workflowUrl.mjs';
+import { useEnabledStagesResult } from './TopBar';
 
-const NAV_ITEMS = [
-  { href: '/', label: 'Video-Claw', icon: Home },
-  { href: '/sandbox', label: '临时工作台', icon: Hexagon },
-  { href: '/pipelines/standard', label: '文艺短视频', icon: Clapperboard },
-  { href: '/pipelines/action-transfer', label: '动作迁移', icon: Repeat2 },
-  { href: '/pipelines/digital-human', label: '数字人口播', icon: UserRound },
-];
+interface NavItem {
+  href: string;
+  label: string;
+  icon: LucideIcon;
+  /** 对应 Pipeline id：后端未开放时点击只弹提示，不跳转 */
+  pipeline?: string;
+  /** 非 Pipeline 的前端未开放入口：点击只弹提示，不跳转 */
+  unavailable?: boolean;
+}
+
+const NAV_ITEMS: NavItem[] = [
+  { href: '/', label: '交心-Video', icon: Home },
+  { href: '/space', label: '个人空间', icon: Library },
+  { href: '/sandbox', label: '临时工作台', icon: Hexagon, unavailable: true },
+  { href: '/pipelines/standard', label: '模板制作', icon: Clapperboard, pipeline: 'standard' },
+  { href: '/pipelines/action-transfer', label: '动作迁移', icon: Repeat2, pipeline: 'action_transfer' },
+  { href: '/pipelines/digital-human', label: '其他', icon: UserRound, pipeline: 'digital_human' },
+  // 隐藏开关（.env NEXT_PUBLIC_HIDE_ACTION_TRANSFER，默认隐藏）命中的入口不渲染
+].filter(item => !item.pipeline || !isPipelineHidden(item.pipeline));
 
 const SETTINGS_ITEM = { href: '/settings', label: '设置', icon: Settings };
 
 const PIPELINE_ROUTES: Record<string, { href: string; label: string }> = {
-  standard: { href: '/pipelines/standard', label: '文艺短视频' },
+  standard: { href: '/pipelines/standard', label: '模板制作' },
   action_transfer: { href: '/pipelines/action-transfer', label: '动作迁移' },
-  digital_human: { href: '/pipelines/digital-human', label: '数字人口播' },
+  digital_human: { href: '/pipelines/digital-human', label: '其他' },
 };
 
 const TASK_STATUS_STYLE: Record<string, string> = {
@@ -55,46 +71,60 @@ type RunningTaskItem = {
   progress: number;
 };
 
-const WORKFLOW_STAGE_COUNT = 7;
 const COMPLETED_TASK_DISMISS_KEY = 'video-claw.dismissed-completed-tasks';
 const SIDEBAR_OPEN_KEY = 'video-claw.sidebar-open';
 
-function projectTaskFromSession(session: any): RunningTaskItem | null {
-  const statusMap = session.status || {};
+function projectTaskFromSession(session: SessionSummary, enabledStages: string[]): RunningTaskItem | null {
+  const allowed = new Set(enabledStages);
+  const statusMap = Object.fromEntries(
+    Object.entries(session.status || {}).filter(([stage]) => allowed.has(stage)),
+  );
   const values = Object.values(statusMap);
   if (!values.includes('running')) return null;
   const completed = values.filter(value => ['completed', 'session_completed'].includes(String(value))).length;
   const runningStage = Object.keys(statusMap).find(key => statusMap[key] === 'running');
   return {
-    id: `project-${session.id}`,
-    href: `/?session=${encodeURIComponent(session.id)}`,
-    title: session.idea || session.id,
+    id: `project-${session.id || ''}`,
+    href: `/?session=${encodeURIComponent(session.id || '')}${runningStage ? `&stage=${encodeURIComponent(runningStage)}` : ''}`,
+    title: session.idea || session.id || '',
     scope: runningStage ? `主流程 · ${runningStage}` : '主流程',
     status: 'running',
-    progress: Math.round((completed / WORKFLOW_STAGE_COUNT) * 100),
+    progress: enabledStages.length ? Math.round((completed / enabledStages.length) * 100) : 0,
   };
 }
 
-function projectReviewTaskFromSession(session: any): RunningTaskItem | null {
-  const statusMap = session.status || {};
-  const waitingStage = Object.keys(statusMap).find(key => statusMap[key] === 'waiting');
-  const completed = Object.values(statusMap).filter(value => ['completed', 'session_completed'].includes(String(value))).length;
-  const allDone = completed >= WORKFLOW_STAGE_COUNT || statusMap.completed === 'completed';
-  if (!waitingStage && !allDone) return null;
-  const targetStage = waitingStage || Object.keys(statusMap).reverse().find(key => ['completed', 'session_completed'].includes(String(statusMap[key]))) || '';
+function projectReviewTaskFromSession(session: SessionSummary, enabledStages: string[]): RunningTaskItem | null {
+  const allowed = new Set(enabledStages);
+  const statusMap: Record<string, string> = Object.fromEntries(
+    Object.entries(session.status || {}).filter(([stage]) => allowed.has(stage)),
+  );
+  const values = Object.values(statusMap).map(String);
+  // 执行中 / 出错的会话分别由「进行中任务」与错误提示处理，不进入本面板
+  if (values.includes('running') || values.includes('error')) return null;
+
+  const coreStages = enabledStages.filter(stage => stage !== 'prompt_rewrite');
+  const completedStages = coreStages.filter(stage =>
+    ['completed', 'session_completed'].includes(String(statusMap[stage])),
+  );
+  const waitingStage = coreStages.find(stage => String(statusMap[stage]) === 'waiting');
+  const allDone = completedStages.length >= coreStages.length || statusMap.completed === 'completed';
+
+  // 进入本面板：有停留待确认的阶段（含手动停止保留），或已完成部分阶段、等待用户确认继续
+  if (!waitingStage && completedStages.length === 0) return null;
+  const targetStage = waitingStage || completedStages[completedStages.length - 1] || '';
   return {
-    id: `project-review-${session.id}-${waitingStage || 'completed'}`,
-    href: `/?session=${encodeURIComponent(session.id)}${targetStage ? `&stage=${encodeURIComponent(targetStage)}` : ''}`,
-    title: session.idea || session.title || session.id,
+    id: `project-review-${session.id || ''}-${targetStage || 'completed'}`,
+    href: `/?session=${encodeURIComponent(session.id || '')}${targetStage ? `&stage=${encodeURIComponent(targetStage)}` : ''}`,
+    title: session.idea || session.title || session.id || '',
     scope: waitingStage ? `主流程 · ${waitingStage}` : '主流程',
-    status: waitingStage ? 'waiting' : 'completed',
-    progress: waitingStage ? Math.round((completed / WORKFLOW_STAGE_COUNT) * 100) : 100,
+    status: allDone ? 'completed' : 'waiting',
+    progress: allDone ? 100 : coreStages.length ? Math.round((completedStages.length / coreStages.length) * 100) : 0,
   };
 }
 
 function pipelineTaskItem(task: PipelineTask): RunningTaskItem | null {
   const route = PIPELINE_ROUTES[task.pipeline];
-  if (!route || !['pending', 'running'].includes(task.status)) return null;
+  if (!route || isPipelineHidden(task.pipeline) || !['pending', 'running'].includes(task.status)) return null;
   return {
     id: `pipeline-${task.task_id}`,
     href: `${route.href}?task=${encodeURIComponent(task.task_id)}`,
@@ -107,7 +137,7 @@ function pipelineTaskItem(task: PipelineTask): RunningTaskItem | null {
 
 function pipelineCompletedTaskItem(task: PipelineTask): RunningTaskItem | null {
   const route = PIPELINE_ROUTES[task.pipeline];
-  if (!route || task.status !== 'completed') return null;
+  if (!route || isPipelineHidden(task.pipeline) || task.status !== 'completed') return null;
   return {
     id: `pipeline-completed-${task.task_id}`,
     href: `${route.href}?task=${encodeURIComponent(task.task_id)}`,
@@ -231,12 +261,15 @@ function TaskPanel({
   );
 }
 
+// 侧栏任务面板已按产品要求隐藏；保留实现，后续需要恢复时再挂回。
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
 function SidebarTaskPanels({ currentPath }: { currentPath: string }) {
   const router = useRouter();
   const [runningTasks, setRunningTasks] = useState<RunningTaskItem[]>([]);
   const [completedTasks, setCompletedTasks] = useState<RunningTaskItem[]>([]);
   const [dismissedCompleted, setDismissedCompleted] = useState<Set<string>>(() => loadDismissedCompletedTasks());
   const [loading, setLoading] = useState(false);
+  const { ids: enabledStages, ready: stagesReady } = useEnabledStagesResult();
 
   const load = async () => {
     setLoading(true);
@@ -249,11 +282,11 @@ function SidebarTaskPanels({ currentPath }: { currentPath: string }) {
       setRunningTasks([
         ...sandboxRecords.map(sandboxTaskItem),
         ...pipelineRecords.map(pipelineTaskItem).filter((task): task is RunningTaskItem => Boolean(task)),
-        ...sessions.map(projectTaskFromSession).filter((task): task is RunningTaskItem => Boolean(task)),
+        ...(stagesReady ? sessions.map(session => projectTaskFromSession(session, enabledStages)) : []).filter((task): task is RunningTaskItem => Boolean(task)),
       ]);
       setCompletedTasks([
         ...pipelineRecords.map(pipelineCompletedTaskItem).filter((task): task is RunningTaskItem => Boolean(task)),
-        ...sessions.map(projectReviewTaskFromSession).filter((task): task is RunningTaskItem => Boolean(task)),
+        ...(stagesReady ? sessions.map(session => projectReviewTaskFromSession(session, enabledStages)) : []).filter((task): task is RunningTaskItem => Boolean(task)),
       ].filter(task => !dismissedCompleted.has(task.id)));
     } finally {
       setLoading(false);
@@ -261,13 +294,15 @@ function SidebarTaskPanels({ currentPath }: { currentPath: string }) {
   };
 
   useEffect(() => {
-    load().catch(() => {});
+    // 延后到微任务执行：load() 内含同步 setLoading(true)，effect 体内同步 setState
+    // 会触发级联渲染（react-hooks/set-state-in-effect）；轮询回调不受此限，行为不变
+    queueMicrotask(() => { load().catch(() => {}); });
     const timer = window.setInterval(() => load().catch(() => {}), 3000);
     return () => window.clearInterval(timer);
   }, [dismissedCompleted]);
 
   const handleRunningClick = (task: RunningTaskItem) => {
-    router.push(task.href);
+    router.push(withPreservedUser(task.href, window.location.search));
   };
 
   const handleCompletedClick = (task: RunningTaskItem) => {
@@ -276,7 +311,7 @@ function SidebarTaskPanels({ currentPath }: { currentPath: string }) {
     saveDismissedCompletedTasks(next);
     setDismissedCompleted(next);
     setCompletedTasks(current => current.filter(item => item.id !== task.id));
-    router.push(task.href);
+    router.push(withPreservedUser(task.href, window.location.search));
   };
 
   return (
@@ -308,9 +343,23 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const [open, setOpen] = useState(false);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
+  const [unavailableFeature, setUnavailableFeature] = useState('');
+  const { login, isAdmin } = useIdentity();
+  // 保留引导写入的 User 参数；延后到微任务避免 effect 内同步 setState 触发级联渲染。
+  // 不能只依赖 pathname：同页仅 query 变化（例如进入 session）也要刷新，否则会拿着旧 User。
+  const [externalSearch, setExternalSearch] = useState('');
+  useEffect(() => {
+    queueMicrotask(() => {
+      const next = window.location.search;
+      setExternalSearch(prev => (prev === next ? prev : next));
+    });
+  });
+  const withUser = (href: string) => withPreservedUser(href, externalSearch);
 
   useEffect(() => {
-    setOpen(loadSidebarOpen());
+    // 延后到微任务执行：effect 体内同步 setState 会触发级联渲染（react-hooks/set-state-in-effect）
+    const stored = loadSidebarOpen();
+    queueMicrotask(() => setOpen(stored));
   }, []);
 
   const setSidebarOpen = (nextOpen: boolean) => {
@@ -324,8 +373,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
       const result = await clearTempCache();
       window.alert(`缓存已清空，删除 ${result.deleted} 项，释放 ${Number(result.freed_mb || 0).toFixed(2)} MB。`);
       setSettingsMenuOpen(false);
-    } catch (error: any) {
-      window.alert(error?.message || '清空缓存失败');
+    } catch (error: unknown) {
+      window.alert((error as Error | null)?.message || '清空缓存失败');
     } finally {
       setClearingCache(false);
     }
@@ -345,18 +394,25 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         <div className={clsx('flex h-full flex-col overflow-hidden transition-opacity duration-200', open ? 'opacity-100' : 'opacity-0')}>
           <div className="flex h-16 items-center px-4 border-b border-gray-100">
             <div className="flex items-center gap-2 min-w-0">
-              <PanelLeftOpen className="w-4 h-4 text-blue-500 flex-shrink-0" />
-              <span className="text-sm font-semibold text-gray-800 truncate">Video-Claw</span>
+              <span className="text-sm font-semibold text-gray-800 truncate">交心-Video</span>
             </div>
           </div>
           <nav className="min-h-0 flex-1 overflow-y-auto p-3 space-y-1">
             {NAV_ITEMS.map(item => {
               const Icon = item.icon;
               const active = item.href === '/' ? pathname === '/' : pathname.startsWith(item.href);
+              const unavailable = Boolean(item.unavailable)
+                || (Boolean(item.pipeline) && !isPipelineAvailable(item.pipeline as string));
               return (
                 <Link
                   key={item.href}
-                  href={item.href}
+                  href={withUser(item.href)}
+                  onClick={event => {
+                    if (!unavailable) return;
+                    event.preventDefault();
+                    setUnavailableFeature(item.label);
+                  }}
+                  title={unavailable ? PIPELINE_UNAVAILABLE_MESSAGE : undefined}
                   className={clsx(
                     'flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors',
                     active
@@ -370,7 +426,6 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               );
             })}
           </nav>
-          <SidebarTaskPanels currentPath={pathname} />
           <div className="relative border-t border-gray-100 p-3">
             {(() => {
               const Icon = SETTINGS_ITEM.icon;
@@ -379,17 +434,19 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                 <>
                   {settingsMenuOpen && (
                     <div className="absolute bottom-[62px] left-3 right-3 rounded-xl border border-gray-200 bg-white p-2 shadow-lg">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSettingsMenuOpen(false);
-                          router.push(SETTINGS_ITEM.href);
-                        }}
-                        className="flex h-10 w-full items-center gap-2 rounded-lg px-3 text-left text-sm font-medium text-gray-600 hover:bg-blue-50 hover:text-blue-600"
-                      >
-                        <Settings className="h-4 w-4" />
-                        修改配置
-                      </button>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSettingsMenuOpen(false);
+                            router.push(withUser(SETTINGS_ITEM.href));
+                          }}
+                          className="flex h-10 w-full items-center gap-2 rounded-lg px-3 text-left text-sm font-medium text-gray-600 hover:bg-blue-50 hover:text-blue-600"
+                        >
+                          <Settings className="h-4 w-4" />
+                          修改配置
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => handleClearCache()}
@@ -418,6 +475,12 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               );
             })()}
           </div>
+          <div className="flex items-center gap-2 border-t border-gray-100 px-4 py-2 text-xs text-gray-400">
+            <span className="truncate" title={`当前身份：${login}`}>
+              {login}
+              {isAdmin ? ' · 管理员' : ''}
+            </span>
+          </div>
         </div>
       </aside>
 
@@ -444,6 +507,32 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
       <main className={clsx('min-h-screen min-w-0 overflow-x-hidden transition-[margin] duration-300', open ? 'ml-60' : 'ml-0')}>
         {children}
       </main>
+
+      {/* 未开放 Pipeline 的点击提示（.env 的 NEXT_PUBLIC_ENABLE_* 开启后不再弹出） */}
+      {unavailableFeature && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          onClick={() => setUnavailableFeature('')}
+        >
+          <div
+            className="w-80 rounded-2xl bg-white p-6 shadow-xl"
+            onClick={event => event.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center gap-2">
+              <AlertCircle className="h-4 w-4 text-amber-500" />
+              <h4 className="text-sm font-semibold text-gray-700">{unavailableFeature}</h4>
+            </div>
+            <p className="mb-5 text-xs leading-relaxed text-gray-500">{PIPELINE_UNAVAILABLE_MESSAGE}</p>
+            <button
+              type="button"
+              onClick={() => setUnavailableFeature('')}
+              className="w-full rounded-lg bg-blue-500 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-600"
+            >
+              知道了
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

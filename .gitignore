@@ -1,3 +1,62 @@
 # Ignore MacOS system files
 .DS_Store
 dev/
+
+# Docker runtime data (host-editable config + generated artifacts)
+/data/
+
+# Dependencies
+node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+coverage/
+test-results/
+playwright-report/
+
+# Secrets / env
+.env
+!.env.example
+
+# Build artifacts / binaries
+*.mp4
+*.zip
+*.so
+*.log
+*.tar.gz
+*.tar
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+.codebuddy/
+.qoder/
+.claude/
+.agents/
+
+# TypeScript incremental build info
+*.tsbuildinfo
+
+# Docker volumes (local dev data)
+docker/chrome/chrome-headless-shell-linux64.zip
+data
+.env
+*.tar
+
+openspec/
+tmp_verify/
+tmp_identity_backup/
+
+# Next.js 构建临时目录（组装/清理用，不入库）
+video-claw/video-claw/frontend/.next-old-tmp/
+video-claw/video-claw/frontend/.next-tmp-content/

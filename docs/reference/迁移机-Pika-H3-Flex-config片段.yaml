@@ -1,0 +1,114 @@
+# 迁移机 Pika-H3-Flex 自定义模型片段（整理版）
+#
+# 适配 Pika-H3-Flex README：
+#   - 原生分辨率 480p / 768p
+#   - 11 种画幅
+#   - 时长 5–15 秒
+#
+# 本文件相对迁移机原片段的改动：
+#   1. resolutions 增加 480P。
+#   2. ratios 补齐 11 种。
+#   3. duration.min 4 → 5。
+#   4. 移除 short_edge 声明：让适配层按 resolution + ratio 推导 480/768；
+#      若声明 short_edge: 768，会覆盖 480P，实际仍输出 768。
+#
+# 注意：资源池契约的 short_edge 现已支持按 resolution 映射（参见
+# 迁移机-Pika-H3-Flex-video_profiles.yaml）。本片段移除模型级 short_edge，
+# 避免它覆盖 480P；自动调度时由池契约按分辨率下发 480/768，
+# 手动模型则由适配层按 resolution + ratio 推导。
+
+- id: pika-h3-flex-30050
+  provider: pika_sglang_30050
+  model: Pika-Labs/Pika-H3-Flex
+  types:
+  - video
+  abilities:
+  - reference_to_video
+  - text_to_video
+  concurrency: 1
+  capabilities:
+    resolutions:
+    - 480P
+    - 768P
+    ratios:
+    - '21:9'
+    - '16:9'
+    - '3:2'
+    - '4:3'
+    - '5:4'
+    - '1:1'
+    - '4:5'
+    - '3:4'
+    - '2:3'
+    - '9:16'
+    - '9:21'
+    duration:
+      min: 5
+      max: 15
+    fps:
+    - 24
+    num_inference_steps: 6
+
+- id: pika-h3-flex-30051
+  provider: pika_sglang_30051
+  model: Pika-Labs/Pika-H3-Flex
+  types:
+  - video
+  abilities:
+  - text_to_video
+  - reference_to_video
+  concurrency: 1
+  capabilities:
+    resolutions:
+    - 480P
+    - 768P
+    ratios:
+    - '21:9'
+    - '16:9'
+    - '3:2'
+    - '4:3'
+    - '5:4'
+    - '1:1'
+    - '4:5'
+    - '3:4'
+    - '2:3'
+    - '9:16'
+    - '9:21'
+    duration:
+      min: 5
+      max: 15
+    fps:
+    - 24
+    num_inference_steps: 6
+
+- id: pika-h3-flex-30052
+  provider: pika_sglang_30052
+  model: Pika-Labs/Pika-H3-Flex
+  types:
+  - video
+  abilities:
+  - text_to_video
+  - reference_to_video
+  concurrency: 1
+  capabilities:
+    resolutions:
+    - 480P
+    - 768P
+    ratios:
+    - '21:9'
+    - '16:9'
+    - '3:2'
+    - '4:3'
+    - '5:4'
+    - '1:1'
+    - '4:5'
+    - '3:4'
+    - '2:3'
+    - '9:16'
+    - '9:21'
+    duration:
+      min: 5
+      max: 15
+    fps:
+    - 24
+    num_inference_steps: 6

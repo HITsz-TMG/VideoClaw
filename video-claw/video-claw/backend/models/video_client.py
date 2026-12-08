@@ -13,9 +13,10 @@ backend_dir = os.path.dirname(models_dir)
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
-import logging
-from typing import Optional
-from config import Config
+import logging  # noqa: E402 - sys.path 引导后导入
+from typing import Any, Optional  # noqa: E402 - sys.path 引导后导入
+
+from config import Config  # noqa: E402 - sys.path 引导后导入
 
 try:
     from models.video_dashscope import DashscopeVideoClient
@@ -25,6 +26,10 @@ except ImportError:
     from video_dashscope import DashscopeVideoClient
     from video_kling import KlingVideoClient
     from video_seedance import SeedanceVideoClient
+
+from models.config_model import resolve_model_entry  # noqa: E402 - sys.path 引导后导入
+from models.custom_common import ModelNotRegisteredError  # noqa: E402 - sys.path 引导后导入
+from core.video_reference_gate import limit_reference_images  # noqa: E402 - sys.path 引导后导入
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +87,34 @@ class VideoClient:
             )
         return self._seedance_client
 
-    def generate_video(
+    def generate_video(self, *args, **kwargs):
+        """统一入口：记录一次视频生成调用（观测失败不影响生成）。"""
+        import time
+
+        from core.observability import prompt_hash, record_call
+
+        prompt = kwargs.get("prompt") or (args[0] if args else "")
+        model = kwargs.get("model") or (args[3] if len(args) > 3 else "")
+        duration = kwargs.get("duration") or (args[4] if len(args) > 4 else None)
+        started = time.perf_counter()
+        try:
+            result = self._generate_video_impl(*args, **kwargs)
+        except Exception as exc:
+            record_call(
+                call_kind="video", model=model, prompt_hash=prompt_hash(prompt),
+                input_chars=len(str(prompt or "")), status="failed", video_duration=duration,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                error_type=type(exc).__name__, error=str(exc),
+            )
+            raise
+        record_call(
+            call_kind="video", model=model, prompt_hash=prompt_hash(prompt),
+            input_chars=len(str(prompt or "")), status="ok", video_duration=duration,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+        )
+        return result
+
+    def _generate_video_impl(
         self,
         prompt: str,
         image_path: Optional[str],
@@ -99,6 +131,7 @@ class VideoClient:
         reference_image_paths: Optional[list[str]] = None,
         reference_video_paths: Optional[list[str]] = None,
         reference_audio_path: Optional[str] = None,
+        audio_reference_url: Optional[str] = None,
         audio_path: Optional[str] = None,
         negative_prompt: Optional[str] = None,
         prompt_extend: Optional[bool] = None,
@@ -108,6 +141,12 @@ class VideoClient:
         cfg_scale: float = 0.5,
         generate_audio: Optional[bool] = None,
         audio: Optional[bool] = None,
+        fps: Optional[int] = None,
+        short_edge: Optional[int] = None,
+        adjustments: Optional[list[str]] = None,
+        dispatch_grant: Any = None,
+        dispatch_instance: Optional[dict] = None,
+        dispatch_job_id: Optional[str] = None,
     ) -> str:
         """
         生成视频
@@ -129,6 +168,10 @@ class VideoClient:
         """
         if not model:
             model = "wan2.7-i2v"
+
+        # 最终请求门禁：无论调用方来自工作流、Pipeline 还是直接调用，
+        # 每次模型请求最多携带 4 张参考图。
+        reference_image_paths = limit_reference_images(reference_image_paths)
 
         # 确保 duration 是整数,视频模型通常要求整数秒
         duration = int(duration)
@@ -157,6 +200,8 @@ class VideoClient:
                 lines.append(f"Reference Videos: {reference_video_paths}")
             if reference_audio_path:
                 lines.append(f"Reference Audio: {reference_audio_path}")
+            if audio_reference_url:
+                lines.append(f"Audio Reference URL: {audio_reference_url}")
             if audio_path:
                 lines.append(f"Audio: {audio_path}")
             if negative_prompt:
@@ -168,6 +213,77 @@ class VideoClient:
                 "-" * 30,
             ])
             logger.info("\n%s", "\n".join(lines))
+
+        # 自定义模型：注册表优先走协议适配层（异步任务创建/轮询/下载）
+        entry_kind, entry_meta = resolve_model_entry(model)
+        if entry_kind == "custom":
+            from core.video_generation_service import (
+                GrantError,
+                managed_meta_for_grant,
+                require_managed_dispatch,
+                resolve_managed_instance,
+            )
+            from models.custom_video import CustomVideoClient
+
+            # 受管实例：底层发送必须携带调度授权；别名、草稿或缺少调度上下文
+            # 的直接调用一律在 HTTP 前拒绝，不能靠另取 model_id 绕锁。
+            requested_instance = str((dispatch_instance or {}).get("instance_id") or "") or None
+            managed = resolve_managed_instance(model, requested_instance)
+            if managed is not None:
+                if dispatch_grant is None:
+                    raise GrantError("受管视频调用缺少调度授权")
+                if not dispatch_job_id:
+                    raise GrantError(
+                        "受管视频调用缺少 dispatch_job_id，不能只凭实例授权发送"
+                    )
+                require_managed_dispatch(
+                    model=model,
+                    grant=dispatch_grant,
+                    instance=managed,
+                    expected_job_id=dispatch_job_id,
+                )
+                entry_meta = managed_meta_for_grant(
+                    entry_meta, dispatch_grant, managed, job_id=dispatch_job_id
+                )
+
+            # fps/short_edge 仅自定义模型协议适配层支持；内置客户端沿用各自语义
+            custom_client = CustomVideoClient(entry_meta, adjustments=adjustments)
+            try:
+                return custom_client.generate_video(
+                    prompt=prompt,
+                    image_path=image_path,
+                    save_path=save_path,
+                    model=model,
+                    duration=duration,
+                    shot_type=shot_type,
+                    sound=sound,
+                    video_ratio=video_ratio,
+                    resolution=resolution,
+                    last_image_path=last_image_path,
+                    first_clip_path=first_clip_path,
+                    reference_image_path=reference_image_path,
+                    reference_image_paths=reference_image_paths,
+                    reference_video_paths=reference_video_paths,
+                    reference_audio_path=reference_audio_path,
+                    audio_reference_url=audio_reference_url,
+                    audio_path=audio_path,
+                    negative_prompt=negative_prompt,
+                    prompt_extend=prompt_extend,
+                    watermark=watermark,
+                    seed=seed,
+                    mode=mode,
+                    cfg_scale=cfg_scale,
+                    generate_audio=generate_audio,
+                    audio=audio,
+                    fps=fps,
+                    short_edge=short_edge,
+                    dispatch_grant=dispatch_grant,
+                    dispatch_job_id=dispatch_job_id,
+                )
+            finally:
+                custom_client.close()
+        if entry_kind == "unknown":
+            raise ModelNotRegisteredError(model)
 
         model_lower = model.lower()
 

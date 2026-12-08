@@ -1,0 +1,158 @@
+# Video-Claw — Docker Compose
+#
+# This file only *runs* images; building is done outside compose (see ReadMe.md):
+#
+#   docker build -f Dockerfile.backend -t video-claw-backend:latest .
+#   ./build-frontend.sh               # frontend: reads BACKEND_PORT from .env
+#   docker compose up -d
+#
+# Frontend:  http://localhost:${FRONTEND_PORT:-3000}
+# Backend:    http://localhost:${BACKEND_PORT:-8000}/api/health
+#
+# Persistent state lives in ./data (copy that folder when migrating hosts):
+#   ./data/config/config.yaml   <- API keys / models (created on first run, edit it freely)
+#   ./data/code/                 <- generated images, videos, session & task state
+#
+# Source code is bind-mounted read-only: edit it on the host, then apply with
+# `docker compose restart backend` (backend) or the .next-runtime flow (frontend).
+#
+services:
+  postgres:
+    image: postgres:16.4
+    container_name: video-claw-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: videoclaw
+      POSTGRES_USER: videoclaw
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-videoclaw}"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U videoclaw -d videoclaw"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  minio:
+    image: minio/minio:latest
+    container_name: video-claw-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-videoclaw}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-videoclaw-secret}"
+    volumes:
+      # 对象数据落宿主机，迁移时可直接拷贝 data/minio（与参考项目一致）。
+      # 从旧的命名卷切换前，先用 docker volume 复制旧卷数据，否则新目录为空。
+      - ./data/minio:/data
+    ports:
+      # 预签名 URL 由 Pika/推理服务直接访问；后端内部仍走 minio:9000。
+      - "${MINIO_S3_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+
+  backend:
+    image: video-claw-backend:latest
+    # Reuse the local image only; fail fast instead of trying to pull.
+    pull_policy: never
+    container_name: video-claw-backend
+    restart: unless-stopped
+    # 注入仓库根 .env 中的后端配置覆盖（VC_PROVIDER_* / VC_MODEL_* / VC_CUSTOM_MODEL_* 等；
+    # 优先级：进程环境 > .env > config.yaml）。required:false 兼容尚未创建 .env 的环境。
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # The entrypoint rewrites these into config.yaml so the server binds
+      # on all interfaces (reachable from the frontend container).
+      BACKEND_HOST: "0.0.0.0"
+      # 容器内端口与宿主发布端口一致（均为 .env 的 BACKEND_PORT），日志/健康检查所见即所得
+      BACKEND_PORT: "${BACKEND_PORT:-8000}"
+      VC_DATABASE__KIND: postgres
+      VC_DATABASE__DSN: "postgresql://videoclaw:${POSTGRES_PASSWORD:-videoclaw}@postgres:5432/videoclaw"
+      VC_STORAGE__KIND: minio
+      VC_STORAGE__ENDPOINT: "minio:9000"
+      VC_STORAGE__ACCESS_KEY: "${MINIO_ROOT_USER:-videoclaw}"
+      VC_STORAGE__SECRET_KEY: "${MINIO_ROOT_PASSWORD:-videoclaw-secret}"
+      VC_STORAGE__BUCKET: videoclaw
+      VC_STORAGE__SAVED_BUCKET: videoclaw-saved
+      VC_STORAGE__PUBLIC_ENDPOINT: "${VC_STORAGE__PUBLIC_ENDPOINT:-http://minio:9000}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    volumes:
+      # Persistent, host-editable configuration (API keys, models, ...).
+      - ./data/config:/app/data
+      # Persistent generated artifacts + session/task state.
+      - ./data/code:/app/code
+      # 入口脚本（只读挂载：调整启动行为无需重建镜像；容器重建后生效）
+      - ./docker-entrypoint.sh:/app/docker-entrypoint.sh:ro
+      # --- Source code (read-only) ---------------------------------------
+      # Edit on the host, then `docker compose restart backend` to apply —
+      # no image rebuild needed. Mounted entry by entry on purpose: /app also
+      # holds image-only runtime files (.venv, docker-entrypoint.sh, the
+      # config.yaml symlink, ...), so the whole backend dir must not shadow it.
+      # pyproject.toml / uv.lock stay from the image: dependency changes still
+      # require rebuilding the image.
+      - ./video-claw/video-claw/backend/api_server.py:/app/api_server.py:ro
+      - ./video-claw/video-claw/backend/config.py:/app/config.py:ro
+      - ./video-claw/video-claw/backend/session.py:/app/session.py:ro
+      - ./video-claw/video-claw/backend/__init__.py:/app/__init__.py:ro
+      - ./video-claw/video-claw/backend/config.yaml.example:/app/config.yaml.example:ro
+      - ./video-claw/video-claw/backend/api:/app/api:ro
+      - ./video-claw/video-claw/backend/core:/app/core:ro
+      - ./video-claw/video-claw/backend/db:/app/db:ro
+      - ./video-claw/video-claw/backend/storage:/app/storage:ro
+      - ./video-claw/video-claw/backend/models:/app/models:ro
+      - ./video-claw/video-claw/backend/pipelines:/app/pipelines:ro
+      - ./video-claw/video-claw/backend/prompts:/app/prompts:ro
+      - ./video-claw/video-claw/backend/templates:/app/templates:ro
+    expose:
+      - "${BACKEND_PORT:-8000}"
+    ports:
+      - "${BACKEND_PORT:-8000}:${BACKEND_PORT:-8000}"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:${BACKEND_PORT:-8000}/api/health', timeout=3).status==200 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  frontend:
+    image: video-claw-frontend:latest
+    # Reuse the local image only; fail fast instead of trying to pull.
+    pull_policy: never
+    container_name: video-claw-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      # Next.js standalone bakes the rewrite (proxy) targets into the build
+      # output, so what counts is the value present at *build* time — set by the
+      # host build step (ReadMe.md) and by Dockerfile.frontend. This runtime
+      # value is kept only for parity / host-run scenarios.
+      BACKEND_INTERNAL_URL: "http://backend:${BACKEND_PORT:-8000}"
+    volumes:
+      # Read-only mount of the host-built standalone runtime (see ReadMe.md):
+      #   cd video-claw/video-claw/frontend && npm ci && npm run build
+      #   assemble .next-runtime, then `docker compose restart frontend`.
+      # create_host_path: false -> `up` fails with a clear error when the
+      # runtime has not been assembled yet, instead of silently creating an
+      # empty host dir and leaving the container unable to start.
+      - type: bind
+        source: ./video-claw/video-claw/frontend/.next-runtime
+        target: /app
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+
+volumes:
+  pgdata:

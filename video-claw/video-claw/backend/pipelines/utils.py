@@ -84,11 +84,13 @@ def split_script(text: str, split_mode: str = "paragraph") -> list[str]:
 
 
 def copy_input_file(path: str, output_dir: str, prefix: str) -> str:
-    if path.startswith(("http://", "https://", "file://", "data:")):
+    from api.media_paths import guard_media_input, remote_media_kind
+
+    # 远程形态由共享分类器判定（含 oss://，大小写不敏感）；file:// 必须先经守卫剥前缀
+    if remote_media_kind(path):
         return path
-    src = Path(path)
-    if not src.exists():
-        raise FileNotFoundError(f"Input file not found: {path}")
+    safe = guard_media_input(path, "input_path")
+    src = Path(safe)
     dst = Path(output_dir) / f"{prefix}{src.suffix.lower()}"
     shutil.copy2(src, dst)
     return str(dst)
@@ -279,8 +281,6 @@ def render_static_text_image(
 
     if title:
         title_lines = _wrap_text(draw, title, title_font, max_text_width)
-        title_line_height = max(1, draw.textbbox((0, 0), "国", font=title_font)[3])
-        title_height = len(title_lines) * title_line_height + max(0, len(title_lines) - 1) * 10
         title_y = max(48, int(height * 0.055))
         _draw_centered_lines(
             draw,

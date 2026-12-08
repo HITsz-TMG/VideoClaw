@@ -253,7 +253,23 @@ MovieAssistant 是一个 AI 视频生成系统，提供 REST API 供外部调用
 ```
 
 - `stage`：要干预的阶段
-- `modifications`：修改内容，目前支持 `regenerate_scenes`（要重新生成的镜头 ID 列表）
+- `modifications`：修改内容，目前支持 `regenerate_scenes`（要重新生成的镜头 ID  列表）
+
+剧本阶段（`stage=script_generation`）支持的干预动作：
+
+| action | 主要参数 | 行为 |
+|---|---|---|
+| `revise_script` | `instruction`、`scope=all\|episode`、`episode_number` | 按自然语言修订剧本，只返回 `pending_revision` 预览 |
+| `apply_revision` | `confirm_removals`、`confirm_overwrites` | 应用修订预览 |
+| `review_script` | 无 | 对当前剧本逐行质检（仅导入剧本），只返回 `pending_review` 预览（逐行 `replace` / `insert_after` / `delete` 建议） |
+| `apply_script_review` | `selected_issue_ids`（字符串数组） | 应用勾选的质检建议（仅导入剧本）；正文变更同步清空行级标注并标记下游待重新确认 |
+
+```json
+{
+  "stage": "script_generation",
+  "modifications": { "action": "apply_script_review", "selected_issue_ids": ["qr_1", "qr_3"] }
+}
+```
 
 **响应**: SSE 流式返回，包含以下事件类型：
 - `progress`: 进度更新
@@ -318,11 +334,11 @@ MovieAssistant 是一个 AI 视频生成系统，提供 REST API 供外部调用
 
 ### 10. 获取阶段列表
 
-获取所有可用阶段列表。
+获取当前启用的阶段列表。`reference_generation`（参考图生成）仅在 `reference_generation.enable=true`（config.yaml 或 `.env` 的 `VC_REFERENCE_GENERATION__ENABLE`）时出现；`prompt_rewrite`（提示词改写）仅在 `h3_rewrite.enable=true`（`VC_H3_REWRITE__ENABLE`）时出现。前端与 Agent 必须按本接口返回的顺序执行，不得假定固定阶段数量或序号。
 
 **接口**: `GET /api/stages`
 
-**响应示例**:
+**响应示例**（两个可选阶段均启用时）:
 ```json
 {
   "stages": [
@@ -330,11 +346,23 @@ MovieAssistant 是一个 AI 视频生成系统，提供 REST API 供外部调用
     {"id": "character_design", "name": "角色/场景设计", "order": 2},
     {"id": "storyboard", "name": "分镜设计", "order": 3},
     {"id": "reference_generation", "name": "参考图生成", "order": 4},
-    {"id": "video_generation", "name": "视频生成", "order": 5},
-    {"id": "post_production", "name": "后期剪辑", "order": 6}
-  ]
+    {"id": "prompt_rewrite", "name": "提示词改写", "order": 5},
+    {"id": "video_generation", "name": "视频生成", "order": 6},
+    {"id": "post_production", "name": "后期剪辑", "order": 7}
+  ],
+  "prompt_rewrite_enabled": true,
+  "reference_generation_enabled": true
 }
 ```
+
+**提示词改写阶段说明**：
+- 执行：与其他阶段一致，`POST /api/project/{session_id}/execute/prompt_rewrite`（要求分镜阶段已完成；未启用 `h3_rewrite.enable` 时返回明确错误）。改写为本地 LLM 调用（知识资产内嵌）：正常路径每分镜 1 次 LLM 调用；确定性校验失败时携带**被拒草稿与违规清单**回喂，最多追加 2 次修订调用（连续两轮问题相同会回退为不带草稿的完整重写）；单条目生成调用上限 3 次。确定性校验覆盖字段/顺序、时长、关键帧对齐（对齐声明首行+空行、I2VA 首帧 0.00 句、FL2VA/L2VA 尾帧对齐、`S.SS` 两位小数）、首镜头无时间戳与 cut time 严格递增、时间点不越界、`<Picture N>` 数量及 Ref2VA 未定义标签。可选质量评审（`h3_rewrite.judge_enable`，默认关闭）对通过确定性校验的草稿至多评审 1 次，不达标时触发至多 1 次带草稿修订；结果写入条目可选 `quality`（仅作软门槛与诊断，不阻塞停点、不承诺界面展示，并标注所评正文指纹 `judged_prompt_hash` 与 `applies_to_final`）。降级语义：`grounding_enable=true` 但环境未配置可用 VLM（或看图失败）时，对应条目降级为纯文本改写，**H3 模式不变**，条目带 `grounding.text_only=true` 并在阶段完成日志汇总降级数；`temperature` 为预留字段，当前未透传生效。
+- 停点：执行完成后进入 waiting，等待用户确认或干预。
+- 干预（`POST /api/project/{session_id}/intervene`，stage=prompt_rewrite）：
+  - `{"regenerate_items": ["seg_01_01", ...]}`：单条目重生成（后台执行，基于本地版本链与 continuity 上下文）；
+  - `{"revise_items": [{"id": "seg_01_01", "instruction": "改成雨天"}]}`：按修改意见追加一轮修订（上一版与意见进入请求上下文，本地 LLM 重写）。
+- 用户编辑（`PATCH /api/project/{session_id}/artifact/prompt_rewrite`）：`{"items": [{"id": "seg_01_01", "rewritten_prompt": "..."}]}`，编辑文本记录入该条目 `versions`。
+- 视频生成阶段自动优先使用改写结果；本阶段未执行时视频生成回退默认提示词拼装，行为与旧版本一致。
 
 ---
 
@@ -353,7 +381,7 @@ SESSION_ID=$(curl -s -X POST http://localhost:8000/api/project/start \
 
 echo "Session ID: $SESSION_ID"
 
-# 2. 执行第一阶段（剧本生成）- 监听 SSE
+# 2. 执行剧本生成阶段（script_generation）- 监听 SSE
 curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/script_generation" \
   -H "Content-Type: application/json" \
   -d '{"style": "anime"}'
@@ -364,7 +392,7 @@ curl -s "http://localhost:8000/api/project/${SESSION_ID}/artifact/script_generat
 # 4. 确认并继续到下一阶段
 curl -s -X POST "http://localhost:8000/api/project/${SESSION_ID}/continue"
 
-# 5. 执行第二阶段（角色设计）
+# 5. 执行角色/场景设计阶段（character_design）
 curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/character_design" \
   -H "Content-Type: application/json" \
   -d '{"style": "anime"}'
@@ -372,7 +400,7 @@ curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/character_
 # 6. 确认并继续
 curl -s -X POST "http://localhost:8000/api/project/${SESSION_ID}/continue"
 
-# 7. 执行第三阶段（分镜设计）
+# 7. 执行分镜设计阶段（storyboard）
 curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/storyboard" \
   -H "Content-Type: application/json" \
   -d '{"style": "anime"}'
@@ -380,7 +408,7 @@ curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/storyboard
 # 8. 确认并继续
 curl -s -X POST "http://localhost:8000/api/project/${SESSION_ID}/continue"
 
-# 9. 执行第四阶段（参考图生成）
+# 9. 执行参考图生成阶段（reference_generation）
 curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/reference_generation" \
   -H "Content-Type: application/json" \
   -d '{"style": "anime"}'
@@ -388,7 +416,7 @@ curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/reference_
 # 10. 确认并继续
 curl -s -X POST "http://localhost:8000/api/project/${SESSION_ID}/continue"
 
-# 11. 执行第五阶段（视频生成）
+# 11. 执行视频生成阶段（video_generation）
 curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/video_generation" \
   -H "Content-Type: application/json" \
   -d '{"style": "anime"}'
@@ -396,7 +424,7 @@ curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/video_gene
 # 12. 确认并继续
 curl -s -X POST "http://localhost:8000/api/project/${SESSION_ID}/continue"
 
-# 13. 执行第六阶段（后期剪辑）
+# 13. 执行后期剪辑阶段（post_production）
 curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/post_production" \
   -H "Content-Type: application/json" \
   -d '{"style": "anime"}'

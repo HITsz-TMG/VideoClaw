@@ -8,7 +8,7 @@ from models.llm_client import LLM
 from prompts.loader import format_prompt, load_prompt
 
 from .api_media import generate_image_api, generate_video_api
-from .storage import append_artifact, task_output_dir, update_task
+from .storage import publish_artifact, task_output_dir, update_task
 from .tts import generate_edge_tts
 from .utils import (
     artifact,
@@ -203,7 +203,7 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
         title = title.strip().splitlines()[0]
 
     style_control = (params.get("style_control") or params.get("negative_prompt") or DEFAULT_STYLE_CONTROL).strip()
-    video_ratio = params.get("video_ratio") or "9:16"
+    video_ratio = params.get("video_ratio") or "16:9"
     image_model = params.get("image_model") or params.get("image_workflow")
     if not image_model:
         raise ValueError("standard pipeline requires image_model")
@@ -231,9 +231,10 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
     video_mode = params.get("video_mode") or "image_concat"
     dynamic_video = video_mode == "dynamic_video" or bool(params.get("generate_videos", False))
     video_model = params.get("video_model")
-    video_resolution = params.get("video_resolution") or params.get("resolution") or "720P"
-    if (dynamic_video or template_video_mode) and not video_model:
-        raise ValueError("standard pipeline video generation requires video_model")
+    video_resolution = params.get("video_resolution") or params.get("resolution") or "768P"
+    video_dispatch_mode = str(params.get("video_dispatch_mode") or "manual").lower()
+    if (dynamic_video or template_video_mode) and video_dispatch_mode == "manual" and not video_model:
+        raise ValueError("standard pipeline manual video generation requires video_model")
     video_duration = clamp_segment_count(params.get("video_duration") or params.get("duration") or 5, default=5)
 
     update_task(task_id, progress=9, message="Generating image prompts")
@@ -285,7 +286,7 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
 
     artifacts = [artifact(storyboard_path, "text", "storyboard"), artifact(narration_path, "text", "narration")]
     for item in artifacts:
-        append_artifact(task_id, item)
+        await publish_artifact(task_id, item)
 
     images = []
     for idx, prompt in enumerate(image_prompts, 1):
@@ -306,7 +307,7 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
         images.append(image_path)
         image_artifact = artifact(image_path, "image", f"image_{idx:02d}")
         artifacts.append(image_artifact)
-        append_artifact(task_id, image_artifact)
+        await publish_artifact(task_id, image_artifact)
         storyboard["frames"][idx - 1]["image_path"] = image_path
         write_json(storyboard_path, storyboard)
 
@@ -327,7 +328,7 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
         audios.append(audio_path)
         audio_artifact = artifact(audio_path, "audio", f"audio_{idx:02d}")
         artifacts.append(audio_artifact)
-        append_artifact(task_id, audio_artifact)
+        await publish_artifact(task_id, audio_artifact)
         storyboard["frames"][idx - 1]["audio_path"] = audio_path
         write_json(storyboard_path, storyboard)
 
@@ -353,6 +354,8 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
                     duration=max(video_duration, int(duration + 0.999)),
                     video_ratio=media_video_ratio,
                     video_resolution=video_resolution,
+                    video_dispatch_mode=video_dispatch_mode,
+                    video_profile_id=params.get("video_profile_id"),
                 )
                 storyboard["frames"][idx - 1]["template_media_video_path"] = media_video_path
 
@@ -406,7 +409,7 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
             if not template_video_mode and (subtitle_template or subtitle_render_mode == "postprocess"):
                 captioned_artifact = artifact(clip_image_path, "image", f"captioned_image_{idx:02d}")
                 artifacts.append(captioned_artifact)
-                append_artifact(task_id, captioned_artifact)
+                await publish_artifact(task_id, captioned_artifact)
                 storyboard["frames"][idx - 1]["captioned_image_path"] = clip_image_path
         if subtitle_template and template_video_mode:
             pass
@@ -421,10 +424,12 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
                 duration=max(video_duration, int(duration + 0.999)),
                 video_ratio=video_ratio,
                 video_resolution=video_resolution,
+                video_dispatch_mode=video_dispatch_mode,
+                video_profile_id=params.get("video_profile_id"),
             )
             motion_artifact = artifact(video_only_segment_path, "video", f"video_{idx:02d}_motion")
             artifacts.append(motion_artifact)
-            append_artifact(task_id, motion_artifact)
+            await publish_artifact(task_id, motion_artifact)
             storyboard["frames"][idx - 1]["motion_video_path"] = video_only_segment_path
             video_path = await run_blocking(
                 replace_video_audio,
@@ -444,7 +449,7 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
         videos.append(video_path)
         video_artifact = artifact(video_path, "video", f"video_{idx:02d}")
         artifacts.append(video_artifact)
-        append_artifact(task_id, video_artifact)
+        await publish_artifact(task_id, video_artifact)
         storyboard["frames"][idx - 1]["video_path"] = video_path
         storyboard["frames"][idx - 1]["duration"] = duration
         write_json(storyboard_path, storyboard)
@@ -458,7 +463,7 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
 
     final_artifact = artifact(final_path, "video", "final")
     artifacts.append(final_artifact)
-    append_artifact(task_id, final_artifact)
+    await publish_artifact(task_id, final_artifact)
 
     write_json(storyboard_path, storyboard)
     output = {

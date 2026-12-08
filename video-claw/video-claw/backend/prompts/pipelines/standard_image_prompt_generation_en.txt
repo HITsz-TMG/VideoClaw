@@ -15,6 +15,7 @@ Based on the existing video script, create corresponding **English** image promp
 - Language: **Must use English** (for AI image generation models)
 - Description structure: scene + character action + emotion + symbolic elements
 - Description length: Ensure clear, complete, and creative descriptions (recommended 50-100 English words)
+- If a person's nationality or ethnicity is not specified, depict Chinese/East Asian people with East Asian facial features, black hair, and natural skin tone; do not default to Western faces.
 
 ## Visual Creative Requirements
 - Each image must accurately reflect the specific content and emotion of the corresponding narration

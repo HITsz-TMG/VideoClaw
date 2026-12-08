@@ -6,22 +6,27 @@ backend_dir = os.path.dirname(models_dir)
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
-import logging
+import logging  # noqa: E402 - sys.path 引导后导入
 
 try:
-    from models.llm_gpt import GPT
-    from models.llm_gemini import Gemini
-    from models.llm_deepseek import DeepSeek
     from models.llm_dashscope import QwenLLM
+    from models.llm_deepseek import DeepSeek
+    from models.llm_gemini import Gemini
+    from models.llm_gpt import GPT
     from models.vlm_dashscope import QwenVLClient
 except ImportError:
-    from llm_gpt import GPT
-    from llm_gemini import Gemini
-    from llm_deepseek import DeepSeek
     from llm_dashscope import QwenLLM
+    from llm_deepseek import DeepSeek
+    from llm_gemini import Gemini
+    from llm_gpt import GPT
     from vlm_dashscope import QwenVLClient
 
-from config import Config
+from config import Config  # noqa: E402 - sys.path 引导后导入
+from models.config_model import resolve_model_entry  # noqa: E402 - sys.path 引导后导入
+from models.custom_common import (  # noqa: E402 - sys.path 引导后导入
+    DEFAULT_LLM_TIMEOUT,
+    ModelNotRegisteredError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +96,39 @@ class LLM:
             
         return text.translate(translation_table)
 
-    def query(self, prompt, image_urls=[], model="qwen3.6-max-preview", safe_content=True, task_id=None, web_search=False):
+    def query(self, prompt, image_urls=[], model="qwen3.6-max-preview", safe_content=True, task_id=None, web_search=False, timeout=None):
+        """统一入口：记录一次文本模型调用（观测失败不影响调用）。
+
+        timeout: 仅自定义模型（OpenAI 兼容 chat/completions）生效；
+        长输出场景（如剧本质检）可显式放宽，未传时沿用统一默认 600s。
+        """
+        import time
+
+        from core.observability import prompt_hash, record_call
+
+        started = time.perf_counter()
+        try:
+            result = self._query_impl(
+                prompt, image_urls=image_urls, model=model,
+                safe_content=safe_content, task_id=task_id, web_search=web_search,
+                timeout=timeout,
+            )
+        except Exception as exc:
+            record_call(
+                call_kind="text", model=model, session_id=str(task_id or ""),
+                prompt_hash=prompt_hash(prompt), input_chars=len(str(prompt or "")), image_count=len(image_urls or []),
+                status="failed", latency_ms=int((time.perf_counter() - started) * 1000),
+                error_type=type(exc).__name__, error=str(exc),
+            )
+            raise
+        record_call(
+            call_kind="text", model=model, session_id=str(task_id or ""),
+            prompt_hash=prompt_hash(prompt), input_chars=len(str(prompt or "")), image_count=len(image_urls or []),
+            status="ok", latency_ms=int((time.perf_counter() - started) * 1000),
+        )
+        return result
+
+    def _query_impl(self, prompt, image_urls=[], model="qwen3.6-max-preview", safe_content=True, task_id=None, web_search=False, timeout=None):
         """
         Query the LLM with a prompt and optional image URLs.
         Selects the backend (GPT or Gemini) based on the model name.
@@ -121,6 +158,24 @@ class LLM:
             ])
             logger.info("\n%s", "\n".join(lines))
             
+        # 自定义模型：注册表优先走协议适配层（chat/completions）
+        entry_kind, entry_meta = resolve_model_entry(model)
+        if entry_kind == "custom":
+            from models.custom_llm import CustomChatClient
+
+            custom_client = CustomChatClient(entry_meta, timeout=timeout or DEFAULT_LLM_TIMEOUT)
+            try:
+                result = custom_client.query(
+                    prompt, image_urls=image_urls, model=model, web_search=web_search
+                )
+            finally:
+                custom_client.close()
+            if safe_content:
+                result = self.full_to_half(result)
+            return '\n'.join([line for line in result.split('\n') if line.strip() != ''])
+        if entry_kind == "unknown":
+            raise ModelNotRegisteredError(model)
+
         result = ""
         model_lower = model.lower()
         if model_lower.startswith("gemini"):

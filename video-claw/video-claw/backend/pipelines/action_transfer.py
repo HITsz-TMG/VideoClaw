@@ -1,7 +1,7 @@
 import os
 
 from .api_media import generate_video_api
-from .storage import append_artifact, task_output_dir, update_task
+from .storage import publish_artifact, task_output_dir, update_task
 from .utils import artifact, copy_input_file, run_blocking, write_json
 
 
@@ -39,7 +39,7 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
         output_path=final_video_path,
         image_path=None,
         duration=int(params.get("duration") or 5),
-        video_ratio=params.get("video_ratio") or "9:16",
+        video_ratio=params.get("video_ratio") or "16:9",
         first_clip_path=video_path,
         reference_image_path=image_path,
         negative_prompt=params.get("negative_prompt"),
@@ -61,5 +61,5 @@ async def run(task_id: str, params: dict) -> tuple[dict, list[dict]]:
         artifact(final_video_path, "video", "final"),
     ]
     for item in artifacts:
-        append_artifact(task_id, item)
+        await publish_artifact(task_id, item)
     return {"video_path": final_video_path, "request_path": request_path}, artifacts

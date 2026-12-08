@@ -4,9 +4,12 @@ import shutil
 import time
 from typing import Optional
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 
+from api.media_paths import resolve_uploaded_document
 from config import settings
+from core.identity import CurrentUser, get_current_user
+from core.image_upload_validation import validate_uploaded_image
 from models.file_reader import FileReader
 
 logger = logging.getLogger(__name__)
@@ -35,16 +38,17 @@ def _path_size(path: str) -> int:
 
 
 @router.post("/api/upload_file")
-async def upload_file(file: UploadFile = File(...)):
+async def upload_file(file: UploadFile = File(...), user: CurrentUser = Depends(get_current_user)):
     allowed_exts = [".docx", ".doc", ".txt", ".md", ".pdf"]
     filename = file.filename
     ext = os.path.splitext(filename)[1].lower()
     if ext not in allowed_exts:
         raise HTTPException(status_code=400, detail=f"仅支持 {', '.join(allowed_exts)} 格式的文件")
 
-    os.makedirs(settings.TEMP_DIR, exist_ok=True)
+    owner_dir = os.path.join(settings.TEMP_DIR, "users", user.owner_key)
+    os.makedirs(owner_dir, exist_ok=True)
     safe_filename = f"{int(time.time())}_{filename}"
-    file_path = os.path.join(settings.TEMP_DIR, safe_filename)
+    file_path = os.path.join(owner_dir, safe_filename)
     try:
         with open(file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
@@ -52,23 +56,33 @@ async def upload_file(file: UploadFile = File(...)):
         logger.error(f"保存上传文件失败: {e}")
         raise HTTPException(status_code=500, detail=f"文件保存失败: {str(e)}")
 
-    return {"filename": filename, "file_path": safe_filename}
+    return {"filename": filename, "file_path": f"users/{user.owner_key}/{safe_filename}"}
 
 
 @router.post("/api/upload_media")
-async def upload_media(file: UploadFile = File(...)):
+async def upload_media(file: UploadFile = File(...), user: CurrentUser = Depends(get_current_user)):
     allowed_exts = [
         ".jpg", ".jpeg", ".png", ".webp", ".bmp",
         ".mp4", ".mov", ".avi", ".mkv", ".webm",
+        # 音频参考（媒体参考能力）：上传后转换为服务端可访问 URL
+        ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg",
     ]
     filename = file.filename or "upload"
     ext = os.path.splitext(filename)[1].lower()
     if ext not in allowed_exts:
         raise HTTPException(status_code=400, detail=f"仅支持 {', '.join(allowed_exts)} 格式的媒体文件")
 
-    os.makedirs(settings.TEMP_DIR, exist_ok=True)
+    image_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+    if ext in image_exts:
+        try:
+            validate_uploaded_image(file.file)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    owner_dir = os.path.join(settings.TEMP_DIR, "users", user.owner_key)
+    os.makedirs(owner_dir, exist_ok=True)
     safe_filename = f"{int(time.time())}_{filename}"
-    file_path = os.path.join(settings.TEMP_DIR, safe_filename)
+    file_path = os.path.join(owner_dir, safe_filename)
     try:
         with open(file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
@@ -83,22 +97,29 @@ async def upload_media(file: UploadFile = File(...)):
 
 
 @router.delete("/api/cache/temp")
-async def clear_temp_cache():
+async def clear_temp_cache(user: CurrentUser = Depends(get_current_user)):
     os.makedirs(settings.TEMP_DIR, exist_ok=True)
     deleted = 0
     freed_bytes = 0
     errors = []
-    for entry in os.scandir(settings.TEMP_DIR):
-        try:
-            freed_bytes += _path_size(entry.path)
-            if entry.is_dir(follow_symlinks=False):
-                shutil.rmtree(entry.path)
-            else:
-                os.remove(entry.path)
-            deleted += 1
-        except Exception as exc:
-            logger.warning("Failed to delete temp cache item: %s", entry.path, exc_info=True)
-            errors.append({"path": entry.name, "error": str(exc)})
+    if user.is_admin:
+        roots = [settings.TEMP_DIR]
+    else:
+        roots = [os.path.join(settings.TEMP_DIR, "users", user.owner_key)]
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for entry in os.scandir(root):
+            try:
+                freed_bytes += _path_size(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    shutil.rmtree(entry.path)
+                else:
+                    os.remove(entry.path)
+                deleted += 1
+            except Exception as exc:
+                logger.warning("Failed to delete temp cache item: %s", entry.path, exc_info=True)
+                errors.append({"path": entry.name, "error": str(exc)})
     return {
         "status": "ok",
         "deleted": deleted,
@@ -108,18 +129,20 @@ async def clear_temp_cache():
     }
 
 
-def merge_uploaded_file_into_idea(idea: str, file_path: Optional[str]) -> str:
+def merge_uploaded_file_into_idea(
+    idea: str, file_path: Optional[str], owner_prefix: Optional[str] = None
+) -> str:
     if not file_path:
         return idea
 
-    full_path = os.path.join(settings.TEMP_DIR, file_path)
+    full_path = resolve_uploaded_document(file_path, owner_prefix)
     if not os.path.exists(full_path):
         logger.warning(f"上传的文件未找到: {full_path}")
         return idea
 
     content = FileReader.extract_text(full_path)
     if content:
-        original_filename = "_".join(file_path.split("_")[1:])
+        original_filename = "_".join(os.path.basename(full_path).split("_")[1:])
         prompt_fragment = FileReader.format_as_prompt(original_filename, content)
         idea = f"{idea}\n\n{prompt_fragment}"
     logger.info(f"成功处理上传文件: {full_path}")

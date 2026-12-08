@@ -11,12 +11,16 @@ backend_dir = os.path.dirname(models_dir)
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
-import time
-import logging
-import httpx
-from typing import Optional, List, Dict
-from openai import OpenAI
-from config import Config
+import logging  # noqa: E402 - sys.path 引导后导入
+import time  # noqa: E402 - sys.path 引导后导入
+from typing import Dict, List, Optional  # noqa: E402 - sys.path 引导后导入
+
+import httpx  # noqa: E402 - sys.path 引导后导入
+from openai import OpenAI  # noqa: E402 - sys.path 引导后导入
+
+from config import Config  # noqa: E402 - sys.path 引导后导入
+
+logger = logging.getLogger(__name__)
 
 # 模型名称映射表（旧名称 -> 新名称）
 MODEL_NAME_MAP: Dict[str, str] = {
@@ -176,7 +180,6 @@ class SeedreamClient:
             extra_body["style"] = kwargs["style"]
 
         # 处理参考图 (图生图)
-        image_urls = []
         if image_paths and len(image_paths) > 0:
             # 处理参考图：支持 URL 和本地文件
             ref_images = []
@@ -191,6 +194,9 @@ class SeedreamClient:
                     ext = os.path.splitext(p)[1].lower()
                     mime = "image/png" if ext == ".png" else "image/jpeg"
                     ref_images.append(f"data:{mime};base64,{img_data}")
+                else:
+                    # 不得静默丢弃（评审 M-1）：file:// 或不存在的参考显式留痕
+                    logger.warning("Seedream 参考图既非 http URL 也不是本地文件，已跳过: %s", p)
             extra_body["image"] = ref_images
 
         # 调用 API

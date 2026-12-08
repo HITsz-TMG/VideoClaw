@@ -14,13 +14,15 @@ backend_dir = os.path.dirname(models_dir)
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
-import time
-import base64
-import httpx
-import logging
-from openai import OpenAI
-from typing import Dict, List, Optional
-from config import Config
+import base64  # noqa: E402 - sys.path 引导后导入
+import logging  # noqa: E402 - sys.path 引导后导入
+import time  # noqa: E402 - sys.path 引导后导入
+from typing import Dict, List, Optional  # noqa: E402 - sys.path 引导后导入
+
+import httpx  # noqa: E402 - sys.path 引导后导入
+from openai import OpenAI  # noqa: E402 - sys.path 引导后导入
+
+from config import Config  # noqa: E402 - sys.path 引导后导入
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +35,7 @@ class GPTVLClient:
                  api_key: Optional[str] = None,
                  base_url: Optional[str] = None,
                  proxy: Optional[str] = None,
-                 timeout: float = 60.0):
+                 timeout: float = 600.0):  # 统一默认 600s（见 custom_common.DEFAULT_LLM_TIMEOUT）
         """
         GPT 多模态客户端
         :param api_key: OpenAI API Key

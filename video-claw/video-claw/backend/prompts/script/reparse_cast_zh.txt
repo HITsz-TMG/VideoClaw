@@ -1,0 +1,29 @@
+你是剧本人物/场景连续性分析器。只根据变更集正文和现有清单，输出更新后的候选人物与场景。
+
+【变更集正文】
+{changed_episodes}
+
+【现有候选人物】
+{characters}
+
+【现有候选场景】
+{settings}
+
+要求：
+1. 只输出纯 JSON 对象，不要 Markdown 或解释。
+2. characters/settings 都是数组；人物项至少包含 name，可包含 description、h3_description、voice_description、species、asset_kind；场景项包含 description、mood、asset_kind、aliases。
+3. 不要输出 character_id、setting_id、id、selected、versions、status、description_owner、description_source 等运行时字段。
+4. 保留正文中仍存在的人物/场景；新增项写入数组。不要仅因变更集未提及就删除现有项。
+5. 人物只保留真人、虚拟角色、卡通人物、拟人吉祥物；非人物主体只保留 Logo。产品、电脑、终端、界面、建筑、地点、机构、普通动物、群体角色和旁白不进入 characters。场景只保留会跨片段复用的核心地点（通常 2-5 个），同一地点不同角度/房间合并。
+6. 人物描述只写客观静态视觉特征；未明确国籍时默认中国人（中国籍）。场景描述只写空间、光照和核心陈设。
+7. 旁白/画外音不作为人物。
+
+输出格式：
+{{
+  "characters": [
+    {{"name": "人物名", "description": "客观描述", "h3_description": "英文静态外观", "voice_description": "英文稳定音色", "species": "人类", "asset_kind": "human"}}
+  ],
+  "settings": [
+    {{"name": "场景名", "description": "客观描述", "mood": "氛围", "asset_kind": "place", "aliases": []}}
+  ]
+}}

@@ -7,32 +7,30 @@
 - 支持逐项实时预览、重新生成、多版本管理
 """
 
+import asyncio
+import contextvars
+import json
+import logging
 import os
 import re
-import glob
-import json
-import asyncio
-import logging
-from typing import Any, Optional, Dict, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Dict, List, Optional
 
-from .base_agent import AgentInterface
+from core.asset_quality import (
+    asset_status,
+    evaluation_for,
+    evaluation_payload,
+    existing_evaluations,
+)
+from core.image_generation_defaults import (
+    GENERATION_IMAGE_RATIO,
+    GENERATION_IMAGE_RESOLUTION,
+)
 from prompts.loader import load_prompt
 
+from .base_agent import AgentInterface
+
 logger = logging.getLogger(__name__)
-
-
-def ratio_to_size(ratio: str) -> str:
-    """将视频比例转换为图像尺寸"""
-    size_map = {
-        "16:9": "1920*1080",
-        "9:16": "1080*1920",
-        "1:1": "1024*1024",
-        "4:3": "1024*768",
-        "3:4": "768*1024",
-        "21:9": "2560*1080",
-    }
-    return size_map.get(ratio, "1920*1080")
 
 
 class ReferenceGeneratorAgent(AgentInterface):
@@ -41,35 +39,48 @@ class ReferenceGeneratorAgent(AgentInterface):
     def __init__(self):
         super().__init__(name="ReferenceGenerator")
 
+    @staticmethod
+    def check_enabled() -> None:
+        from config import Config
+        from core.script_errors import StageDisabledError
+
+        if not Config.REFERENCE_GENERATION_ENABLED:
+            raise StageDisabledError("reference_generation")
+
+    @staticmethod
+    def _first_shot_content(segment: dict) -> str:
+        shots = segment.get("shots") if isinstance(segment, dict) else None
+        if not isinstance(shots, list) or not shots or not isinstance(shots[0], dict):
+            return ""
+        return str(shots[0].get("content") or "")
+
     # ─── 版本管理 ───
 
-    @staticmethod
-    def _scenes_base(sid: str) -> str:
-        return os.path.join('code/result/image', str(sid), 'Scenes')
+    _IMAGE_EXTS = ("jpg", "jpeg", "png", "webp", "bmp")
+
+    def _scenes_base(self, sid: str) -> str:
+        return self._output_dir(os.path.join('code/result/image', str(sid), 'Scenes'), 'Scenes')
+
+    def _local_versions(self, sid: str, shot_id: str) -> List[str]:
+        scenes_dir = self._scenes_base(sid)
+        if self.execution_root:
+            patterns = [p for ext in self._IMAGE_EXTS for p in (f"{shot_id}.{ext}", f"{shot_id}_v*.{ext}")]
+        else:
+            patterns = [f"{shot_id}*.{ext}" for ext in self._IMAGE_EXTS]
+        return self._local_files(scenes_dir, patterns)
 
     def _list_versions(self, sid: str, shot_id: str) -> List[str]:
-        """列出某个分镜的所有历史版本
+        """某个分镜的全部版本：DB 视图中的历史版本 + 本次执行的新文件
         命名: shot_001_01.jpg, shot_001_01_v2.jpg, ...
         """
-        return self._list_versions_static(sid, shot_id)
-
-    @staticmethod
-    def _list_versions_static(sid: str, shot_id: str) -> List[str]:
-        """列出某个分镜的所有历史版本（静态方法，供外部调用）"""
-        scenes_dir = os.path.join('code/result/image', str(sid), 'Scenes')
-        files = []
-        for ext in ("jpg", "jpeg", "png", "webp", "bmp"):
-            pattern = os.path.join(scenes_dir, f"{shot_id}*.{ext}")
-            files.extend(glob.glob(pattern))
-        files = sorted(set(files), key=os.path.getmtime)
-        return files
+        return self._merge_history("scenes", shot_id, self._local_versions(sid, shot_id))
 
     def _next_version_path(self, sid: str, shot_id: str) -> str:
-        """获取下一个版本路径"""
+        """获取下一个版本路径（只看本地目录）"""
         scenes_dir = self._scenes_base(sid)
         os.makedirs(scenes_dir, exist_ok=True)
 
-        existing = self._list_versions(sid, shot_id)
+        existing = self._local_versions(sid, shot_id)
         if not existing:
             return os.path.join(scenes_dir, f"{shot_id}.jpg")
 
@@ -104,6 +115,22 @@ class ReferenceGeneratorAgent(AgentInterface):
                 am['settings'][sid] = selected
                 
         return am
+
+    @staticmethod
+    def _script_original_text(script_json: Any) -> str:
+        """首帧提示词使用的剧本原文。
+
+        标准生成与保真导入产物都把完整基线存在 `meta.original_text`；
+        早期产物可能只有顶层 `original_text`，仅作兼容读取。
+        """
+        if not isinstance(script_json, dict):
+            return ""
+        meta = script_json.get("meta")
+        if isinstance(meta, dict):
+            text = str(meta.get("original_text") or "").strip()
+            if text:
+                return text
+        return str(script_json.get("original_text") or "").strip()
 
     def _collect_refs(self, segment: dict, asset_map: dict,
                       char_id_map: dict, setting_id_map: dict) -> List[str]:
@@ -141,6 +168,9 @@ class ReferenceGeneratorAgent(AgentInterface):
             logger.warning(f"[{segment.get('segment_id', '')}] 未找到场景参考图: location={loc}, set_id={set_id}, available_settings={list(asset_map['settings'].keys())}")
         
         logger.info(f"[{segment.get('segment_id', '')}] 共收集 {len(refs)} 张参考图")
+        # 上限 10 是模型侧（Qwen 官方模型卡）口径；后端实现上限（如 vllm-omni 只接受 4 张）
+        # 由图像适配层按 capabilities.max_reference_images 收敛并记录，本处不再自行裁剪
+        # （openspec: custom-image-adapter-fidelity D1）。
         return refs[:10]
 
     def _get_descriptions(self, segment: dict, char_id_map: dict, setting_id_map: dict,
@@ -157,7 +187,7 @@ class ReferenceGeneratorAgent(AgentInterface):
             if cid:
                 for c in character_json.get('characters', []):
                     if (c.get('id') or c.get('character_id')) == cid:
-                        desc = c.get('description', '')
+                        desc = c.get('h3_description') or c.get('description', '')
                         if desc:
                             char_descs.append(f"{cn}: {desc}")
                         break
@@ -201,7 +231,7 @@ class ReferenceGeneratorAgent(AgentInterface):
                 selected_path = versions[-1] if versions else ""
 
             # 获取该段下第一个镜头的 content 作为片段描述
-            plot = seg.get('shots', [])[0].get('content', '') if seg.get('shots') else ""
+            plot = ReferenceGeneratorAgent._first_shot_content(seg)
             ep_n = seg.get('episode_number', 1)
             seg_n = seg.get('segment_number', idx)
 
@@ -213,7 +243,7 @@ class ReferenceGeneratorAgent(AgentInterface):
                 "description": plot,
                 "selected": selected_path,
                 "versions": versions,
-                "status": "done" if versions else "pending",
+                "status": asset_status(versions),
             })
         return preview
 
@@ -285,16 +315,27 @@ class ReferenceGeneratorAgent(AgentInterface):
                       video_ratio: str = "16:9", resolution: str = "1080P", vlm_model: str = "qwen3.5-plus",
                       character_description: str = "", setting_description: str = "",
                       llm_model: str = "",
-                      max_versions: int = 3) -> tuple:
+                      max_versions: int = 3,
+                      vlm_eval_enabled: Optional[bool] = None) -> tuple:
         """生成单个片段参考图，返回 (segment_id, path_or_None, eval_result)
 
         最多生成 max_versions 个版本，如果所有版本都没有达到硬性合格标准，
-        使用 VLM 选择最好的一张作为最终参考图。
+        使用 VLM 选择最好的一张作为最终参考图；评分关闭时首次成功生成后直接采纳。
         """
+        # 生产参考图/首帧严格固定 16:9 / 1080P（1920*1080）；调用方传入值仅保留兼容。
+        video_ratio = GENERATION_IMAGE_RATIO
+        resolution = GENERATION_IMAGE_RESOLUTION
+        if vlm_eval_enabled is None:
+            from config import settings
+
+            vlm_eval_enabled = bool(settings.IMAGE_QUALITY_VLM_EVAL_ENABLED)
+        else:
+            vlm_eval_enabled = bool(vlm_eval_enabled)
+        version_limit = max_versions if vlm_eval_enabled else 1
         segment_id = segment.get('segment_id', '')
 
         # 仅提取第一个镜头的描述作为当前 Plot
-        plot = segment.get('shots', [])[0].get('content', '') if segment.get('shots') else ""
+        plot = ReferenceGeneratorAgent._first_shot_content(segment)
         current_visual_prompt = first_frame_prompt
 
         # 取消时直接跳过，不抛异常，以保留已生成的部分结果
@@ -311,8 +352,9 @@ class ReferenceGeneratorAgent(AgentInterface):
         # 收集所有生成的版本
         all_versions = []
         all_eval_results = []
+        last_error = None
 
-        for version in range(max_versions):
+        for version in range(version_limit):
             self._check_cancel()
 
             style_prompt = self._get_style_prompt(style)
@@ -346,11 +388,26 @@ class ReferenceGeneratorAgent(AgentInterface):
                         os.remove(save_path)
                     os.rename(gen, save_path)
 
+                if not vlm_eval_enabled:
+                    eval_result = {"evaluated": False, "eval_status": "disabled", "final_visual_prompt": current_visual_prompt}
+                    if rewrite_result:
+                        eval_result["rewrite_result"] = rewrite_result
+                    return segment_id, save_path, eval_result, rewrite_result
+
                 # VLM 评估
                 eval_result = self._evaluate_with_vlm(save_path, segment, plot, current_visual_prompt,
                                                       character_description=character_description,
                                                       setting_description=setting_description,
                                                       vlm_model=vlm_model)
+
+                # 评估服务不可用：保留本次图片并停止重试，不把评估故障变成多次生图（WF-11）。
+                if eval_result.get("evaluated") is False:
+                    logger.warning(
+                        "[%s] 评估不可用（%s），保留本次图片并停止重试",
+                        segment_id, eval_result.get("eval_status"),
+                    )
+                    eval_result["final_visual_prompt"] = current_visual_prompt
+                    return segment_id, save_path, eval_result, rewrite_result
 
                 score = eval_result.get('score', 0)
                 hard_failures = eval_result.get('hard_failures') or []
@@ -377,16 +434,23 @@ class ReferenceGeneratorAgent(AgentInterface):
                     return segment_id, save_path, eval_result, rewrite_result
 
                 # 报告进度
-                if version < max_versions - 1:
+                if version < version_limit - 1:
                     current_visual_prompt = self._apply_eval_feedback_to_visual_prompt(current_visual_prompt, eval_result, version)
                     logger.info(f"[{segment_id}] 下一轮将使用VLM反馈优化首帧提示词")
                     self._report_progress("参考图", f"重新生成中 ({version + 2}/{max_versions}): {segment_id}", 0)
 
             except Exception as e:
+                last_error = e
                 logger.error(f"Segment {segment_id} image generation failed: {e}")
+                from models.custom_common import classify_model_unavailable
+
+                if classify_model_unavailable(e):
+                    # 模型级错误（鉴权/地址不可达等）：重试无意义，立即终止该片段的生成循环
+                    logger.warning(f"Segment {segment_id}: model unavailable, skip remaining retries")
+                    break
 
         # 所有版本都没有达到硬性标准，使用 VLM 选择最好的
-        if all_versions:
+        if vlm_eval_enabled and all_versions:
             logger.warning(f"[{segment_id}] 所有版本都未达到硬性合格标准，使用VLM选择最佳...")
             best_path, best_eval = self._select_best_with_vlm(
                 all_versions, segment, plot, current_visual_prompt,
@@ -419,7 +483,16 @@ class ReferenceGeneratorAgent(AgentInterface):
         logger.warning(f"[{segment_id}] 没有成功生成任何图片")
         if all_eval_results and isinstance(all_eval_results[-1], dict):
             all_eval_results[-1]["final_visual_prompt"] = current_visual_prompt
-        return segment_id, None, None, None
+        # 失败标记：模型级错误（鉴权/模型不存在/连接失败等）→ error_type=model_unavailable，供前端弹窗与排障
+        failure_marker = None
+        if last_error is not None:
+            from models.custom_common import classify_model_unavailable
+
+            if classify_model_unavailable(last_error):
+                failure_marker = {"error_type": "model_unavailable", "error": str(last_error)[:300]}
+            else:
+                failure_marker = {"error": str(last_error)[:300]}
+        return segment_id, None, failure_marker, None
 
     def _select_best_with_vlm(self, image_paths: List[str], segment: dict, plot: str, visual_prompt: str,
                               character_description: str = "", setting_description: str = "",
@@ -476,6 +549,8 @@ class ReferenceGeneratorAgent(AgentInterface):
 
         # 如果 VLM 选择失败，仍保留第一张候选图，避免“已有参考图”被误标成失败。
         return image_paths[0], {
+            "evaluated": False,
+            "eval_status": "selection_unavailable",
             "score": 0,
             "hard_failures": ["VLM选择最佳图片失败，无法确认硬性标准"],
             "issues": ["VLM选择最佳图片失败"],
@@ -517,11 +592,16 @@ class ReferenceGeneratorAgent(AgentInterface):
                 json_match = re.search(r'\{[^{}]*\}', result_text, re.DOTALL)
                 if json_match:
                     eval_result = json.loads(json_match.group())
+                    # 能解析即为已评估；失败分支显式 evaluated=False
+                    eval_result.setdefault("evaluated", True)
+                    eval_result.setdefault("eval_status", "ok")
                     return eval_result
-            except:
+            except Exception:
                 pass
 
             return {
+                "evaluated": False,
+                "eval_status": "parse_failed",
                 "score": 0,
                 "hard_failures": ["VLM评估解析失败，无法确认硬性标准"],
                 "issues": ["评估解析失败"],
@@ -531,6 +611,8 @@ class ReferenceGeneratorAgent(AgentInterface):
         except Exception as e:
             logger.warning(f"VLM evaluation failed: {e}")
             return {
+                "evaluated": False,
+                "eval_status": "unavailable",
                 "score": 0,
                 "hard_failures": ["VLM评估失败，无法确认硬性标准"],
                 "issues": [str(e)],
@@ -547,6 +629,8 @@ class ReferenceGeneratorAgent(AgentInterface):
         prompts_map: dict = None,
         selected_images: dict = None,
         rewrite_results: dict = None,
+        evaluations: dict = None,
+        existing_evaluation_map: dict = None,
     ) -> dict:
         """构建最终 payload"""
         scenes = []
@@ -555,6 +639,13 @@ class ReferenceGeneratorAgent(AgentInterface):
         if selected_images is None:
             selected_images = {}
         rewrite_results = rewrite_results or {}
+        evaluations = evaluations or {}
+        if existing_evaluation_map is None:
+            existing_evaluation_map = {}
+            if session_data and "artifacts" in session_data:
+                existing_evaluation_map = existing_evaluations(
+                    (session_data["artifacts"] or {}).get("reference_generation") or {}, "scenes"
+                )
 
         # 建立 scene_id 到 selected 路径的映射
         selected_map = {}
@@ -582,13 +673,13 @@ class ReferenceGeneratorAgent(AgentInterface):
                 selected_path = versions[-1] if versions else ""
 
             # 获取该段下第一个镜头的 content 作为片段描述
-            shots_summary = seg.get('shots', [])[0].get('content', '') if seg.get('shots') else ""
+            shots_summary = ReferenceGeneratorAgent._first_shot_content(seg)
             
             # 取提示词
             visual_prompt = prompts_map.get(segment_id) or existing_prompts.get(segment_id) or ""
 
             # 最终 payload 表示阶段已跑完；仍没有图片的片段应标记为 failed，避免覆盖实时失败状态。
-            status = "done" if selected_path or versions else "failed"
+            status = asset_status(versions, selected_path, stage_completed=True)
             item = {
                 "id": segment_id,
                 "name": f"第{seg.get('episode_number', 1)}集-片段{seg.get('segment_number', idx)}",
@@ -602,6 +693,9 @@ class ReferenceGeneratorAgent(AgentInterface):
             rewrite_result = rewrite_results.get(segment_id) or existing_rewrite_results.get(segment_id)
             if rewrite_result:
                 item["rewrite_result"] = rewrite_result
+            evaluation = evaluation_for(evaluations, existing_evaluation_map, segment_id)
+            if evaluation is not None:
+                item["evaluation"] = evaluation
             scenes.append(item)
         return {
             "payload": {
@@ -618,18 +712,42 @@ class ReferenceGeneratorAgent(AgentInterface):
         from models.image_client import ImageClient
         from models.llm_client import LLM
 
+        self.check_enabled()
         # 从编排器注入的 session 快照补齐缺失参数，避免各阶段直接读取 session JSON。
         input_data = self._merge_session_params(input_data)
 
         sid = input_data["session_id"]
-        
+        mode = str(input_data.get("video_generation_mode") or "first_frame").strip().lower()
+        if mode == "reference":
+            # reference 模式：视频与改写 grounding 直接消费角色/场景资产，分镜图不被消费。
+            # 在构造任何客户端、收集分镜之前短路（design D2）：零图像生成、零评估、零文件产出。
+            from core.reference_skip import build_reference_skip
+
+            regen_scenes = (intervention or {}).get("regenerate_scenes") if isinstance(intervention, dict) else None
+            if regen_scenes:
+                logger.info(
+                    "[ReferenceAgent] reference 模式忽略单条重生成请求（本阶段不生成分镜图）: %s",
+                    regen_scenes,
+                )
+            logger.info("[ReferenceAgent] reference 模式跳过参考图生成: session=%s", sid)
+            self._report_progress("参考图", "本模式不生成参考图", 100)
+            return {
+                "payload": {
+                    "session_id": sid,
+                    "scenes": [],
+                    "skip": build_reference_skip(mode),
+                },
+                "stage_completed": True,
+            }
+
         style = input_data.get("style", "anime")
-        video_ratio = input_data.get("video_ratio", "16:9")
-        resolution = input_data.get("resolution", "2K")
+        video_ratio = GENERATION_IMAGE_RATIO
+        resolution = GENERATION_IMAGE_RESOLUTION
         llm_model = self._require_input(input_data, "llm_model")
         t2i = self._require_input(input_data, "image_t2i_model")
         it2i = self._require_input(input_data, "image_it2i_model")
-        vlm_model = self._require_input(input_data, "vlm_model")
+        vlm_eval_enabled = bool(settings.IMAGE_QUALITY_VLM_EVAL_ENABLED)
+        vlm_model = self._require_input(input_data, "vlm_model") if vlm_eval_enabled else (input_data.get("vlm_model") or "")
         # 根据 enable_concurrency 决定并发数
         enable_concurrency = input_data.get("enable_concurrency", True)
         logger.info(f"[ReferenceAgent] enable_concurrency={enable_concurrency}")
@@ -683,7 +801,10 @@ class ReferenceGeneratorAgent(AgentInterface):
         character_json = artifacts.get('character_design', {})
 
         # 判断中英文
-        is_zh = any('\u4e00' <= c <= '\u9fff' for c in script_json.get("title", ""))
+        is_zh = self._session_language(
+            input_data, title=script_json.get("title", ""),
+            body=(script_json.get("meta") or {}).get("original_text", "") if isinstance(script_json.get("meta"), dict) else "",
+        ) == "zh"
 
         # 构建 name → id 映射（用于素材匹配）
         char_id_map = {}
@@ -716,6 +837,7 @@ class ReferenceGeneratorAgent(AgentInterface):
                 selected_images = {}
                 prompt_map = {}  # segment_id → first_frame_prompt
                 rewrite_results_map = {}
+                evaluations_map: Dict[str, Any] = {}
 
                 def regen_run():
                     total = len(regen_scenes)
@@ -737,8 +859,7 @@ class ReferenceGeneratorAgent(AgentInterface):
                             }
                         })
                         seg = fresh_segment_map.get(segment_id, {})
-                        first_shot = seg.get('shots', [])[0] if seg.get('shots') else {}
-                        plot = first_shot.get('content', '')
+                        plot = ReferenceGeneratorAgent._first_shot_content(seg)
                         char_desc, set_desc = self._get_descriptions(seg, char_id_map, setting_id_map, character_json)
 
                         existing_vp = session_visual_prompts.get(segment_id)
@@ -752,7 +873,7 @@ class ReferenceGeneratorAgent(AgentInterface):
                                 ff_prompt_resp = self._cancellable_query(
                                     local_llm,
                                     prompt=ff_prompt_tpl.format(
-                                        original_text=script_json.get("original_text", ""),
+                                        original_text=self._script_original_text(script_json),
                                         plot=plot,
                                         character_description=char_desc,
                                         setting_description=set_desc
@@ -779,6 +900,7 @@ class ReferenceGeneratorAgent(AgentInterface):
                             style, it2i, t2i, video_ratio, resolution, vlm_model,
                             character_description=char_desc, setting_description=set_desc,
                             llm_model=llm_model,
+                            vlm_eval_enabled=vlm_eval_enabled,
                         )
                         final_prompt = ff_prompt
                         if isinstance(eval_result, dict):
@@ -790,13 +912,16 @@ class ReferenceGeneratorAgent(AgentInterface):
                     with ThreadPoolExecutor(max_workers=concurrency) as executor:
                         futs = {}
                         for i, segment_id in enumerate(regen_scenes):
-                            fut = executor.submit(regen_segment_run, segment_id, i)
+                            fut = executor.submit(contextvars.copy_context().run, regen_segment_run, segment_id, i)
                             futs[fut] = segment_id
                         for fut in as_completed(futs):
                             segment_id_done = futs[fut]
+                            eval_result = None
                             try:
                                 _, result_path, eval_result, ff_prompt, rewrite_result = fut.result()
                                 prompt_map[segment_id_done] = ff_prompt
+                                if isinstance(eval_result, dict):
+                                    evaluations_map[segment_id_done] = eval_result
                                 if rewrite_result:
                                     rewrite_results_map[segment_id_done] = rewrite_result
                             except Exception as e:
@@ -815,6 +940,9 @@ class ReferenceGeneratorAgent(AgentInterface):
                                 }
                                 if rewrite_results_map.get(segment_id_done):
                                     asset_complete["rewrite_result"] = rewrite_results_map[segment_id_done]
+                                evaluation_view = evaluation_payload(eval_result)
+                                if evaluation_view is not None:
+                                    asset_complete["evaluation"] = evaluation_view
                                 self._report_progress("参考图", f"完成: {segment_id_done}", pct, data={
                                     "asset_complete": asset_complete
                                 })
@@ -829,8 +957,16 @@ class ReferenceGeneratorAgent(AgentInterface):
                                     "selected": fallback_path,
                                     "versions": versions,
                                 }
+                                if (not fallback_path) and isinstance(eval_result, dict):
+                                    if eval_result.get("error_type"):
+                                        asset_complete["error_type"] = eval_result["error_type"]
+                                    if eval_result.get("error"):
+                                        asset_complete["error"] = eval_result["error"]
                                 if rewrite_results_map.get(segment_id_done):
                                     asset_complete["rewrite_result"] = rewrite_results_map[segment_id_done]
+                                evaluation_view = evaluation_payload(eval_result)
+                                if evaluation_view is not None:
+                                    asset_complete["evaluation"] = evaluation_view
                                 message = f"完成: {segment_id_done}" if fallback_path else f"失败: {segment_id_done}"
                                 self._report_progress("参考图", message, pct, data={
                                     "asset_complete": asset_complete
@@ -844,10 +980,10 @@ class ReferenceGeneratorAgent(AgentInterface):
                                 break
 
                 loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, regen_run)
+                await asyncio.to_thread(regen_run)
 
                 self._report_progress("参考图", "完成", 100)
-                return self._build_payload(sid, fresh_segments, session_data, prompt_map, selected_images, rewrite_results_map)
+                return self._build_payload(sid, fresh_segments, session_data, prompt_map, selected_images, rewrite_results_map, evaluations_map)
 
         # ═══ 正常流程：全量生成 ═══
         self._report_progress("参考图", "加载分镜数据...", 5)
@@ -859,17 +995,24 @@ class ReferenceGeneratorAgent(AgentInterface):
         first_frame_prompts = {}  # 提升作用域，用于最后写回结果文件
         selected_images_map = {}  # 提升作用域，记录本轮新生成且 VLM 挑选出来的图片路径
         rewrite_results_map = {}
+        evaluations_map: Dict[str, Any] = {}
 
         def run():
             nonlocal first_frame_prompts
             nonlocal selected_images_map
             nonlocal rewrite_results_map
-            # 筛选需要生成的（跳过已有图的）
+            # 筛选需要生成的（跳过已有图的；失败条目即使留有历史版本也要重跑）
+            existing_artifact = self._session_artifact(input_data, "reference_generation") or {}
+            failed_ids = {
+                str(scene.get("id"))
+                for scene in (existing_artifact.get("scenes") or [])
+                if isinstance(scene, dict) and scene.get("status") == "failed"
+            }
             pending_segments = []
             for seg in segments:
                 segment_id = seg['segment_id']
                 existing = self._list_versions(sid, segment_id)
-                if existing:
+                if existing and str(segment_id) not in failed_ids:
                     continue
                 pending_segments.append(seg)
 
@@ -902,8 +1045,7 @@ class ReferenceGeneratorAgent(AgentInterface):
                         }
                     })
 
-                    first_shot = seg.get('shots', [])[0] if seg.get('shots') else {}
-                    plot = first_shot.get('content', '')
+                    plot = ReferenceGeneratorAgent._first_shot_content(seg)
                     char_desc, set_desc = self._get_descriptions(seg, char_id_map, setting_id_map, character_json)
 
                     existing_vp = session_visual_prompts.get(segment_id)
@@ -917,7 +1059,7 @@ class ReferenceGeneratorAgent(AgentInterface):
                             ff_prompt_resp = self._cancellable_query(
                                 local_llm,
                                 prompt=ff_prompt_tpl.format(
-                                    original_text=script_json.get("original_text", ""),
+                                    original_text=self._script_original_text(script_json),
                                     plot=plot,
                                     character_description=char_desc,
                                     setting_description=set_desc
@@ -942,6 +1084,7 @@ class ReferenceGeneratorAgent(AgentInterface):
                         style, it2i, t2i, video_ratio, resolution, vlm_model,
                         character_description=char_desc, setting_description=set_desc,
                         llm_model=llm_model,
+                        vlm_eval_enabled=vlm_eval_enabled,
                     )
                     final_prompt = ff_prompt
                     if isinstance(eval_result, dict):
@@ -950,16 +1093,19 @@ class ReferenceGeneratorAgent(AgentInterface):
 
                 for i, seg in enumerate(pending_segments):
                     segment_id = seg['segment_id']
-                    fut = executor.submit(segment_run, seg, i)
+                    fut = executor.submit(contextvars.copy_context().run, segment_run, seg, i)
                     futs[fut] = segment_id
 
                 # 4. 等待所有任务完成
                 cancelled = False
                 for fut in as_completed(futs):
                     segment_id_done = futs[fut]
+                    eval_result = None
                     try:
                         _, result_path, eval_result, ff_prompt, rewrite_result = fut.result()
                         first_frame_prompts[segment_id_done] = ff_prompt
+                        if isinstance(eval_result, dict):
+                            evaluations_map[segment_id_done] = eval_result
                         if rewrite_result:
                             rewrite_results_map[segment_id_done] = rewrite_result
                     except Exception as e:
@@ -980,6 +1126,9 @@ class ReferenceGeneratorAgent(AgentInterface):
                         }
                         if rewrite_results_map.get(segment_id_done):
                             asset_complete["rewrite_result"] = rewrite_results_map[segment_id_done]
+                        evaluation_view = evaluation_payload(eval_result)
+                        if evaluation_view is not None:
+                            asset_complete["evaluation"] = evaluation_view
                         self._report_progress("参考图", f"完成: {segment_id_done}", pct, data={
                             "asset_complete": asset_complete
                         })
@@ -994,8 +1143,16 @@ class ReferenceGeneratorAgent(AgentInterface):
                             "selected": fallback_path,
                             "versions": versions,
                         }
+                        if (not fallback_path) and isinstance(eval_result, dict):
+                            if eval_result.get("error_type"):
+                                asset_complete["error_type"] = eval_result["error_type"]
+                            if eval_result.get("error"):
+                                asset_complete["error"] = eval_result["error"]
                         if rewrite_results_map.get(segment_id_done):
                             asset_complete["rewrite_result"] = rewrite_results_map[segment_id_done]
+                        evaluation_view = evaluation_payload(eval_result)
+                        if evaluation_view is not None:
+                            asset_complete["evaluation"] = evaluation_view
                         message = f"完成: {segment_id_done}" if fallback_path else f"失败: {segment_id_done}"
                         self._report_progress("参考图", message, pct, data={
                             "asset_complete": asset_complete
@@ -1017,13 +1174,13 @@ class ReferenceGeneratorAgent(AgentInterface):
 
         loop = asyncio.get_running_loop()
         try:
-            await loop.run_in_executor(None, run)
+            await asyncio.to_thread(run)
         except Exception as e:
             if "cancel" in str(e).lower():
                 logger.info("ReferenceGeneratorAgent: 用户取消，返回已完成部分结果")
                 self._report_progress("参考图", "已取消（保留已完成图片）", 100)
-                return self._build_payload(sid, segments, session_data, first_frame_prompts, selected_images_map, rewrite_results_map)
+                return self._build_payload(sid, segments, session_data, first_frame_prompts, selected_images_map, rewrite_results_map, evaluations_map)
             raise
 
         self._report_progress("参考图", "完成", 100)
-        return self._build_payload(sid, segments, session_data, first_frame_prompts, selected_images_map, rewrite_results_map)
+        return self._build_payload(sid, segments, session_data, first_frame_prompts, selected_images_map, rewrite_results_map, evaluations_map)

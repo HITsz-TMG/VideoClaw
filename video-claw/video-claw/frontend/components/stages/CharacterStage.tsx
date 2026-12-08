@@ -3,12 +3,19 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import { Users, MapPin, RefreshCw, Save, X, ChevronLeft, ChevronRight, Loader, AlertCircle, ZoomIn, ImagePlus, Edit2, Upload } from 'lucide-react';
 import type { StageViewProps } from './types';
+import { FlaggedItemBanner } from './MissingInputs';
 import { assetUrl, assetVersionLabel } from './utils';
 import { uploadArtifactImage } from '@/lib/workflowApi';
 import StageActions from './StageActions';
 import StageProgress from './StageProgress';
 import ImageLightbox from './ImageLightbox';
 import RewriteResultBadge, { type RewriteResult } from './RewriteResultBadge';
+import AssetEvaluationBadge, { type AssetEvaluation } from './AssetEvaluationBadge';
+import {
+  ImageUploadErrorDialog,
+  ImageUploadSpecHint,
+  validateImageFile,
+} from '@/components/ImageUploadRules';
 
 /* ─── 类型 ─── */
 interface AssetVersion {
@@ -19,6 +26,14 @@ interface AssetVersion {
   versions: string[];     // 所有历史版本路径
   status?: 'pending' | 'done' | 'failed' | 'running';  // 生成状态
   rewrite_result?: RewriteResult;
+  /** Q9 评估状态白名单（旧产物可能缺失） */
+  evaluation?: AssetEvaluation;
+}
+
+/** 本阶段 artifact 的本地结构（后端动态 JSON，按消费字段声明） */
+interface CharacterStageArtifact {
+  characters?: AssetVersion[];
+  settings?: AssetVersion[];
 }
 
 /* ─── 水平滚动图片画廊 ─── */
@@ -71,7 +86,6 @@ function ImageGallery({
       <div
         ref={scrollRef}
         className="flex gap-3 overflow-x-auto scrollbar-hide py-1 px-1"
-        style={{ scrollbarWidth: 'none' }}
       >
         {versions.map((path, i) => {
           const isSelected = path === selected;
@@ -180,6 +194,7 @@ function AssetRow({
             : <MapPin className="w-3.5 h-3.5 text-emerald-500" />
           }
           <span className="text-sm font-semibold text-gray-800 truncate">{asset.name}</span>
+          <AssetEvaluationBadge evaluation={asset.evaluation} />
           {(isPending || isRunning) && (
             <span className="inline-flex items-center gap-1 text-[10px] bg-amber-50 text-amber-600 px-1.5 py-0.5 rounded">
               {isRunning && <Loader className="w-2.5 h-2.5 animate-spin" />}
@@ -241,25 +256,36 @@ function AssetRow({
               {isFailed ? '点击重试' : hasImage ? '重新生成' : '生成'}
             </button>
           )}
-          <label className={`ml-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-            isUploading
-              ? 'text-gray-400 bg-gray-100 cursor-wait'
-              : 'text-gray-600 bg-gray-100 hover:bg-gray-200 cursor-pointer'
-          }`}>
-            {isUploading ? <Loader className="w-3 h-3 animate-spin" /> : <Upload className="w-3 h-3" />}
-            {isUploading ? '上传中...' : '上传照片'}
-            <input
-              type="file"
-              accept="image/*"
-              className="hidden"
-              disabled={isUploading}
-              onChange={e => {
-                const file = e.target.files?.[0];
-                e.currentTarget.value = '';
-                if (file) onUploadImage(file);
-              }}
-            />
-          </label>
+          {/* 上传闸门按条目判定（openspec: running-stage-write-visibility D7），与参考图阶段同一口径：
+              本条正在调图时置灰，已完成/失败/等待中的条目仍可上传。 */}
+          <div className="relative group ml-auto">
+            <label
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                isUploading
+                  ? 'text-gray-400 bg-gray-100 cursor-wait'
+                  : isRunning
+                    ? 'text-gray-400 bg-gray-100 cursor-not-allowed'
+                    : 'text-gray-600 bg-gray-100 hover:bg-gray-200 cursor-pointer'
+              }`}
+              aria-disabled={isRunning || undefined}
+              title={isRunning ? '本条正在生成图片，完成后可上传自有图片' : undefined}
+            >
+              {isUploading ? <Loader className="w-3 h-3 animate-spin" /> : <Upload className="w-3 h-3" />}
+              {isUploading ? '上传中...' : isRunning ? '本条生成中...' : '上传照片'}
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                disabled={isUploading || isRunning}
+                onChange={e => {
+                  const file = e.target.files?.[0];
+                  e.currentTarget.value = '';
+                  if (file) onUploadImage(file);
+                }}
+              />
+            </label>
+            <ImageUploadSpecHint />
+          </div>
         </div>
       </div>
 
@@ -333,9 +359,9 @@ function AssetRow({
 }
 
 /* ─── 主组件 ─── */
-export default function CharacterStage({ state, sessionId, onConfirm, onIntervene, onRegenerate, onUpdateArtifact, onSaveSelections, showConfirm, isRunning, hasPendingItems, hasNextStageStarted }: StageViewProps) {
-  const characters: AssetVersion[] = state.artifact?.characters || [];
-  const settingsData: AssetVersion[] = state.artifact?.settings || [];
+export default function CharacterStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, flaggedItems, onNavigateStage, stagesReady = true }: StageViewProps) {
+  const characters: AssetVersion[] = (state.artifact as CharacterStageArtifact | undefined)?.characters || [];
+  const settingsData: AssetVersion[] = (state.artifact as CharacterStageArtifact | undefined)?.settings || [];
 
   const [editChars, setEditChars] = useState<Record<string, string>>({});
   const [editSets, setEditSets] = useState<Record<string, string>>({});
@@ -346,6 +372,7 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
   const regenerationStartCounts = useRef<Record<string, number>>({});
   const [editingIds, setEditingIds] = useState<Set<string>>(new Set());
   const [uploadingIds, setUploadingIds] = useState<Set<string>>(new Set());
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   const allAssets = React.useMemo(() => [...characters, ...settingsData], [characters, settingsData]);
 
@@ -391,7 +418,7 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
   };
 
   const saveEdit = (id: string) => {
-    const selections: Record<string, any> = {};
+    const selections: Record<string, unknown> = {};
     characters.forEach(c => { selections[c.id] = selectedChars[c.id] || c.selected; });
     settingsData.forEach(s => { selections[s.id] = selectedSets[s.id] || s.selected; });
     selections._editDescs = {
@@ -403,16 +430,26 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
   };
 
   const handleUploadImage = async (type: 'characters' | 'settings', id: string, file: File) => {
+    if (!stagesReady) return;
+    setUploadError(null);
+    try {
+      await validateImageFile(file);
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : '图片不符合上传要求');
+      return;
+    }
     setUploadingIds(prev => new Set(prev).add(id));
     try {
       const result = await uploadArtifactImage(sessionId, 'character_design', type, id, file);
-      const artifact = result.artifact;
+      const artifact = result.artifact as CharacterStageArtifact | undefined;
       if (artifact) {
         onUpdateArtifact?.({
           characters: artifact.characters || [],
           settings: artifact.settings || [],
         });
       }
+      // 写入即同步：把上传后的阶段状态表回写到所有阶段（顶栏图标/按钮不再停在旧值）
+      onArtifactMutated?.(result.status_map);
       if (artifact?.characters) {
         const char = artifact.characters.find((item: AssetVersion) => item.id === id);
         if (char?.selected) setSelectedChars(prev => ({ ...prev, [id]: char.selected }));
@@ -423,6 +460,7 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
       }
     } catch (error) {
       console.error('上传图片失败:', error);
+      setUploadError(error instanceof Error ? error.message : '上传图片失败');
     } finally {
       setUploadingIds(prev => {
         const next = new Set(prev);
@@ -433,13 +471,26 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
   };
 
   const handleRegenerate = (type: 'characters' | 'settings', id: string) => {
+    if (!stagesReady) return;
     const source = type === 'characters' ? characters : settingsData;
     const asset = source.find(item => item.id === id);
     regenerationStartCounts.current[id] = asset?.versions?.length || 0;
     setRegeneratingIds(prev => new Set(prev).add(id));
     if (type === 'characters') {
+      // 清掉本地旧选择：重新生成完成后由后端新 selected 接管当前图，
+      // 否则 selectedChars 的旧路径会一直压住新生成的图片。
+      setSelectedChars(prev => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       onIntervene({ regenerate_characters: [id] });
     } else {
+      setSelectedSets(prev => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       onIntervene({ regenerate_settings: [id] });
     }
   };
@@ -468,8 +519,16 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
     }
   };
 
-  const getCharSelected = (asset: AssetVersion) => selectedChars[asset.id] || asset.selected;
-  const getSetSelected = (asset: AssetVersion) => selectedSets[asset.id] || asset.selected;
+  const getCharSelected = (asset: AssetVersion) => {
+    const local = selectedChars[asset.id];
+    // 阶段级重做会清空 versions；本地旧选择已不在新版本里时回落到后端 selected，
+    // 避免画廊显示了新图但主图仍指向已不存在的旧路径。
+    return local && asset.versions?.includes(local) ? local : asset.selected;
+  };
+  const getSetSelected = (asset: AssetVersion) => {
+    const local = selectedSets[asset.id];
+    return local && asset.versions?.includes(local) ? local : asset.selected;
+  };
 
   return (
     <div className="flex flex-col h-full">
@@ -500,23 +559,30 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
             </div>
             <div className="space-y-3">
               {characters.map(asset => (
-                <AssetRow
+                <div
                   key={asset.id}
-                  asset={{ ...asset, selected: getCharSelected(asset) }}
-                  type="character"
-                  isEditing={editingIds.has(asset.id)}
-                  editDesc={editChars[asset.id] || asset.description}
-                  onDescChange={val => setEditChars(prev => ({ ...prev, [asset.id]: val }))}
-                  onRegenerate={() => handleRegenerate('characters', asset.id)}
-                  onSelectVersion={path => handleSelectCharVersion(asset.id, path)}
-                  onToggleEdit={() => startEdit(asset.id)}
-                  onSaveEdit={() => saveEdit(asset.id)}
-                  onCancelEdit={() => cancelEdit(asset.id)}
-                  onUploadImage={file => handleUploadImage('characters', asset.id, file)}
-                  isStageRunning={state.status === 'running'}
-                  isRegenerating={regeneratingIds.has(asset.id)}
-                  isUploading={uploadingIds.has(asset.id)}
-                />
+                  className={flaggedItems?.[asset.id] ? 'rounded-xl ring-2 ring-red-400 ring-offset-2' : undefined}
+                >
+                  {flaggedItems?.[asset.id] && (
+                    <FlaggedItemBanner flag={flaggedItems[asset.id]} currentStage="character_design" onNavigateStage={onNavigateStage} />
+                  )}
+                  <AssetRow
+                    asset={{ ...asset, selected: getCharSelected(asset) }}
+                    type="character"
+                    isEditing={editingIds.has(asset.id)}
+                    editDesc={editChars[asset.id] || asset.description}
+                    onDescChange={val => setEditChars(prev => ({ ...prev, [asset.id]: val }))}
+                    onRegenerate={() => handleRegenerate('characters', asset.id)}
+                    onSelectVersion={path => handleSelectCharVersion(asset.id, path)}
+                    onToggleEdit={() => startEdit(asset.id)}
+                    onSaveEdit={() => saveEdit(asset.id)}
+                    onCancelEdit={() => cancelEdit(asset.id)}
+                    onUploadImage={file => handleUploadImage('characters', asset.id, file)}
+                    isStageRunning={state.status === 'running'}
+                    isRegenerating={regeneratingIds.has(asset.id)}
+                    isUploading={uploadingIds.has(asset.id)}
+                  />
+                </div>
               ))}
             </div>
           </section>
@@ -531,23 +597,30 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
             </div>
             <div className="space-y-3">
               {settingsData.map(asset => (
-                <AssetRow
+                <div
                   key={asset.id}
-                  asset={{ ...asset, selected: getSetSelected(asset) }}
-                  type="setting"
-                  isEditing={editingIds.has(asset.id)}
-                  editDesc={editSets[asset.id] || asset.description}
-                  onDescChange={val => setEditSets(prev => ({ ...prev, [asset.id]: val }))}
-                  onRegenerate={() => handleRegenerate('settings', asset.id)}
-                  onSelectVersion={path => handleSelectSetVersion(asset.id, path)}
-                  onToggleEdit={() => startEdit(asset.id)}
-                  onSaveEdit={() => saveEdit(asset.id)}
-                  onCancelEdit={() => cancelEdit(asset.id)}
-                  onUploadImage={file => handleUploadImage('settings', asset.id, file)}
-                  isStageRunning={state.status === 'running'}
-                  isRegenerating={regeneratingIds.has(asset.id)}
-                  isUploading={uploadingIds.has(asset.id)}
-                />
+                  className={flaggedItems?.[asset.id] ? 'rounded-xl ring-2 ring-red-400 ring-offset-2' : undefined}
+                >
+                  {flaggedItems?.[asset.id] && (
+                    <FlaggedItemBanner flag={flaggedItems[asset.id]} currentStage="character_design" onNavigateStage={onNavigateStage} />
+                  )}
+                  <AssetRow
+                    asset={{ ...asset, selected: getSetSelected(asset) }}
+                    type="setting"
+                    isEditing={editingIds.has(asset.id)}
+                    editDesc={editSets[asset.id] || asset.description}
+                    onDescChange={val => setEditSets(prev => ({ ...prev, [asset.id]: val }))}
+                    onRegenerate={() => handleRegenerate('settings', asset.id)}
+                    onSelectVersion={path => handleSelectSetVersion(asset.id, path)}
+                    onToggleEdit={() => startEdit(asset.id)}
+                    onSaveEdit={() => saveEdit(asset.id)}
+                    onCancelEdit={() => cancelEdit(asset.id)}
+                    onUploadImage={file => handleUploadImage('settings', asset.id, file)}
+                    isStageRunning={state.status === 'running'}
+                    isRegenerating={regeneratingIds.has(asset.id)}
+                    isUploading={uploadingIds.has(asset.id)}
+                  />
+                </div>
               ))}
             </div>
           </section>
@@ -563,12 +636,24 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
         status={state.status}
         onConfirm={onConfirm}
         showConfirm={showConfirm}
-        onRegenerate={onRegenerate}
+        reconfirm={state.reconfirm}
+        onExecute={onExecute}
+        onRegenerateStage={onRegenerateStage}
         stageId="character_design"
         hasPendingItems={hasPendingItems}
         hasNextStageStarted={hasNextStageStarted}
         isRunning={isRunning}
+        confirmDisabled={!stagesReady}
+        confirmDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
+        executeDisabled={!stagesReady}
+        executeDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
+        regenerateDisabled={!stagesReady}
+        regenerateDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
       />
+
+      {uploadError && (
+        <ImageUploadErrorDialog message={uploadError} onClose={() => setUploadError(null)} />
+      )}
     </div>
   );
 }

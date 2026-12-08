@@ -2,6 +2,7 @@ import type { NextConfig } from "next";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { PHASE_PRODUCTION_BUILD } from "next/constants";
+import { PAGE_SOURCES } from "./lib/pageCacheSources.mjs";
 
 // Address of the backend the Next.js server-side rewrite proxy forwards to.
 // - Local dev: leave unset -> falls back to http://127.0.0.1:8000 (unchanged behaviour)
@@ -109,6 +110,34 @@ export default function nextConfig(phase: string): NextConfig {
   return {
     // Produce a self-contained server under .next/standalone for slimmer production images.
     output: "standalone",
+    // HTML/RSC 不缓存：静态页默认返回 s-maxage=31536000，SLB/CDN 会把旧 HTML
+    // 缓存一年，继续引用旧 chunk。这里覆盖为 no-store，静态资源本身仍走 immutable。
+    // 页面路径兜底不能只依赖 Accept: text/html：代理回源可能改写成 */*。
+    // source 匹配的是去掉 basePath 后的路径，无需手动拼前缀；
+    // 新增页面需加入 lib/pageCacheSources.mjs，tests/pageCacheSources.test.mjs 会校验。
+    async headers() {
+      return [
+        ...PAGE_SOURCES.map(source => ({
+          source,
+          headers: [{ key: "Cache-Control", value: "no-store" }],
+        })),
+        {
+          source: "/:path((?!_next/).*)",
+          has: [{ type: "header", key: "accept", value: "(.*text/html.*)" }],
+          headers: [{ key: "Cache-Control", value: "no-store" }],
+        },
+        {
+          source: "/:path((?!_next/).*)",
+          has: [{ type: "header", key: "rsc", value: "1" }],
+          headers: [{ key: "Cache-Control", value: "no-store" }],
+        },
+        {
+          source: "/:path((?!_next/).*)",
+          has: [{ type: "header", key: "next-router-prefetch", value: "1" }],
+          headers: [{ key: "Cache-Control", value: "no-store" }],
+        },
+      ];
+    },
     // SLB 统一入口前缀（空 = 部署在根路径）；basePath 会自动作用于页面、
     // 客户端路由、静态资源与下面 rewrites 的 source。
     basePath: basePath || undefined,

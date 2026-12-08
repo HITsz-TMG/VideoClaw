@@ -990,3 +990,185 @@ def test_exclusive_sglang_can_qualify_without_metrics_but_shared_cannot(
         assert "metrics" in shared.json()["detail"]["missing"]
     finally:
         _clear_resource_state()
+
+
+def test_resource_summary_reports_node_counts_and_quarantined(client, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    contract = {
+        "task": "fl2va",
+        "resolutions": ["768P"],
+        "short_edge": 768,
+        "ratios": ["16:9"],
+        "duration": {"min": 4, "max": 15},
+        "fps": [24],
+    }
+
+    def _inst(instance_id: str, resource_key: str, *, enabled: bool = True):
+        return {
+            "instance_id": instance_id,
+            "model_id": "pool-model",
+            "resource_key": resource_key,
+            "access_mode": "exclusive",
+            "enabled": enabled,
+            "driver": "sglang_async",
+            "probe": {
+                "kind": "sglang_diffusion",
+                "jobs_url": "http://video-01.internal:30010/v1/videos",
+                "metrics_url": "http://video-01.internal:30010/metrics",
+            },
+        }
+
+    data = {
+        "video_dispatch": {
+            "default_mode": "auto",
+            "default_profiles": {},
+            "queue_timeout_seconds": 3600,
+            "max_queued_jobs": 1000,
+            "max_running_jobs": 8,
+        },
+        "video_profiles": [
+            {
+                "id": "pool-a",
+                "name": "池A",
+                "instances": ["inst-idle", "inst-run", "inst-quar", "inst-drain"],
+                "contracts": {"first_frame": contract},
+            },
+            {
+                "id": "pool-b",
+                "name": "池B",
+                # inst-idle-dup 与 pool-a 共享 gpu-idle，验证全局按 resource_key 去重
+                "instances": ["inst-idle-dup", "inst-unqualified"],
+                "contracts": {"first_frame": contract},
+            },
+        ],
+        "video_instances": [
+            _inst("inst-idle", "gpu-idle"),
+            _inst("inst-idle-dup", "gpu-idle"),
+            _inst("inst-run", "gpu-run"),
+            _inst("inst-quar", "gpu-quar"),
+            _inst("inst-drain", "gpu-drain"),
+            _inst("inst-unqualified", "gpu-unqualified"),
+        ],
+    }
+    path = tmp_path / "video_profiles.yaml"
+    write_pool_config(path, data)
+    monkeypatch.setattr(settings, "VIDEO_PROFILES_FILE", str(path))
+    monkeypatch.setattr(Config, "VIDEO_PROFILES_FILE", str(path))
+    monkeypatch.setattr(settings, "VIDEO_DISPATCH_ENABLED", True)
+    monkeypatch.setattr(Config, "VIDEO_DISPATCH_ENABLED", True)
+    monkeypatch.setattr(
+        Config,
+        "CONFIG",
+        {
+            **Config.CONFIG,
+            "api_providers": {"p": {"protocol": "sglang", "base_url": "http://video-01.internal"}},
+            "custom_models": [{"id": "pool-model", "provider": "p", "types": ["video"]}],
+        },
+    )
+
+    for inst_id, res_key in (
+        ("inst-idle", "gpu-idle"),
+        ("inst-idle-dup", "gpu-idle"),
+        ("inst-run", "gpu-run"),
+        ("inst-quar", "gpu-quar"),
+        ("inst-drain", "gpu-drain"),
+    ):
+        _save_evidence(path, instance_id=inst_id, resource_key=res_key)
+
+    repo = VideoDispatchRepo()
+    owner = make_owner_key(f"summary-{uuid.uuid4().hex[:8]}")
+    jobs = repo.enqueue_batch(
+        owner=owner,
+        batch_id=f"batch-{uuid.uuid4().hex[:8]}",
+        jobs=[
+            {
+                "request_key": "rk-run",
+                "item_id": "seg-1",
+                "source_kind": "workflow",
+                "execution_id": "exec-summary",
+                "dispatch_mode": "auto",
+                "profile_id": "pool-a",
+                "snapshot_json": {"members": ["inst-run"], "request": {"prompt": "p"}},
+            },
+            {
+                "request_key": "rk-quar",
+                "item_id": "seg-2",
+                "source_kind": "workflow",
+                "execution_id": "exec-summary",
+                "dispatch_mode": "auto",
+                "profile_id": "pool-a",
+                "snapshot_json": {"members": ["inst-quar"], "request": {"prompt": "p"}},
+            },
+            {
+                "request_key": "rk-queued",
+                "item_id": "seg-3",
+                "source_kind": "workflow",
+                "execution_id": "exec-summary",
+                "dispatch_mode": "auto",
+                "profile_id": "pool-a",
+                "snapshot_json": {"members": ["inst-idle"], "request": {"prompt": "p"}},
+            },
+        ],
+    ).jobs
+    repo.reserve(
+        job_id=jobs[0]["job_id"], resource_key="gpu-run", instance_id="inst-run", boot_id="boot-s"
+    )
+    repo.reserve(
+        job_id=jobs[1]["job_id"], resource_key="gpu-quar", instance_id="inst-quar", boot_id="boot-s"
+    )
+    repo.quarantine_slot(resource_key="gpu-quar", reason="submit_unknown", only_with_attempt=True)
+
+    fake_service = SimpleNamespace(
+        stopped=False,
+        draining_profiles=set(),
+        draining_instances={"inst-drain"},
+        probe_service=None,
+    )
+    monkeypatch.setattr(
+        "core.video_dispatch_runtime.get_dispatch_runtime",
+        lambda: SimpleNamespace(service=fake_service),
+    )
+
+    try:
+        resp = client.get(
+            "/api/video/resources/summary", headers={"X-User-Login-Name": "owner"}
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        # 全局按 resource_key 去重：gpu-idle(空闲) + gpu-run(运行中) + gpu-quar(隔离中) = 3；
+        # gpu-drain 在排空中、gpu-unqualified 未过资格，均不计入 available。
+        assert body["nodes"] == {
+            "available": 3,
+            "idle": 1,
+            "running": 1,
+            "quarantined": 1,
+        }
+        by_profile = {row["profile_id"]: row for row in body["by_profile"]}
+        assert by_profile["pool-a"] == {
+            "profile_id": "pool-a",
+            "name": "池A",
+            "state": "ready",
+            "available": 3,
+            "idle": 1,
+            "running": 1,
+            "quarantined": 1,
+            "queued_jobs": 1,
+        }
+        assert by_profile["pool-b"] == {
+            "profile_id": "pool-b",
+            "name": "池B",
+            "state": "ready",
+            "available": 1,
+            "idle": 1,
+            "running": 0,
+            "quarantined": 0,
+            "queued_jobs": 0,
+        }
+    finally:
+        with database.get_pool().connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM video_resource_slots")
+                    cur.execute("DELETE FROM video_dispatch_jobs WHERE owner = %s", (owner,))
+                    cur.execute("DELETE FROM schema_meta WHERE key = %s", (ASYNC_CONFIRM_KEY,))

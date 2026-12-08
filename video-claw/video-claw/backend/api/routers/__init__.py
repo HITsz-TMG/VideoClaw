@@ -1,5 +1,6 @@
 """API routers."""
 
+from .analytics import router as analytics_router
 from .configuration import router as configuration_router
 from .files import router as files_router
 from .health import router as health_router
@@ -15,6 +16,7 @@ from .video_resources import router as video_resources_router
 from .workflow import router as workflow_router
 
 __all__ = [
+    "analytics_router",
     "health_router",
     "identity_router",
     "files_router",

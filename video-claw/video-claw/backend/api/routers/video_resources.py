@@ -377,22 +377,103 @@ def _profile_payload(snapshot) -> dict:
     }
 
 
-@router.get("/api/video/profiles")
-async def get_video_profiles(_: CurrentUser = Depends(get_current_user)):
+def _load_active_snapshot():
+    """加载当前资源池快照；在途配置冲突时回退到 last_good_snapshot。"""
     try:
-        return _profile_payload(_snapshot())
+        return _snapshot(), None
     except InFlightConfigConflict as exc:
         previous = last_good_snapshot(_pool_path())
         if previous is None:
             raise HTTPException(status_code=409, detail=exc.payload()) from exc
-        payload = _profile_payload(previous)
-        payload.setdefault("configuration_errors", []).append({"field": "video_instances", "code": exc.error_code, "reason": str(exc)})
+        return previous, exc
+    except VideoPoolConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _profiles_with_snapshot():
+    snapshot, conflict = _load_active_snapshot()
+    payload = _profile_payload(snapshot)
+    if conflict is not None:
+        payload.setdefault("configuration_errors", []).append(
+            {"field": "video_instances", "code": conflict.error_code, "reason": str(conflict)}
+        )
         for profile in payload["profiles"]:
             profile["dispatchable"] = False
             profile.setdefault("blocking_reasons", []).append("configuration_error")
-        return payload
-    except VideoPoolConfigError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return snapshot, payload
+
+
+def _node_summary(snapshot, payload: dict, repo: VideoDispatchRepo) -> tuple[dict, List[dict]]:
+    """按 resource_key 去重统计可用节点总数、空闲数、运行中与隔离中。"""
+    instances = _instance_index(snapshot)
+    blocked_models = _unconfirmed_models(snapshot)
+    active_keys = repo.active_resource_keys()
+    quarantined_keys = repo.quarantined_resource_keys()
+    qualifications = repo.qualifications()
+    draining_profiles = set(payload.get("draining_profiles") or [])
+    draining_instances = set(payload.get("draining_instances") or [])
+    profile_views = {str(item.get("id") or ""): item for item in payload.get("profiles") or []}
+    boot_id = str(getattr(Config, "BOOT_ID", ""))
+    now = time.time()
+
+    def _is_qualified(instance: dict) -> bool:
+        if str(instance.get("model_id") or "") in blocked_models:
+            return False
+        evidence = qualifications.get(str(instance.get("instance_id") or ""))
+        return qualification_is_valid(
+            evidence,
+            config_revision=snapshot.revision,
+            boot_id=boot_id,
+            now=now,
+        )
+
+    def _bucket(keys: set[str]) -> dict:
+        quarantined = keys & quarantined_keys
+        running = (keys & active_keys) - quarantined
+        idle = keys - active_keys - quarantined
+        return {
+            "available": len(keys),
+            "idle": len(idle),
+            "running": len(running),
+            "quarantined": len(quarantined),
+        }
+
+    all_eligible_keys: set[str] = set()
+    by_profile: List[dict] = []
+    for profile in snapshot.data.get("video_profiles") or []:
+        if not isinstance(profile, dict):
+            continue
+        profile_id = str(profile.get("id") or "")
+        view = profile_views.get(profile_id) or {}
+        eligible_keys: set[str] = set()
+        if profile.get("enabled", True) and profile_id not in draining_profiles:
+            for member_id in profile.get("instances") or []:
+                instance = instances.get(str(member_id))
+                if instance is None or not instance.get("enabled"):
+                    continue
+                if str(member_id) in draining_instances:
+                    continue
+                if not _is_qualified(instance):
+                    continue
+                resource_key = str(instance.get("resource_key") or "")
+                if resource_key:
+                    eligible_keys.add(resource_key)
+        all_eligible_keys.update(eligible_keys)
+        by_profile.append({
+            "profile_id": profile_id,
+            "name": profile.get("name") or profile_id,
+            "state": view.get("state") or "not_ready",
+            **_bucket(eligible_keys),
+            "queued_jobs": int(view.get("queued_jobs") or 0),
+        })
+
+    return _bucket(all_eligible_keys), by_profile
+
+
+@router.get("/api/video/profiles")
+async def get_video_profiles(_: CurrentUser = Depends(get_current_user)):
+    _snapshot_obj, payload = _profiles_with_snapshot()
+    return payload
 
 
 @router.get("/api/video/profiles/raw")
@@ -584,9 +665,9 @@ async def release_safe_quarantine(
         return {"released": released, "skipped": skipped}
 
 
-@router.get("/api/video/resources/summary")
-async def get_video_resources(_: CurrentUser = Depends(get_current_user)):
-    payload = await get_video_profiles(_)
+def build_resource_summary() -> dict:
+    """构建视频资源池与节点级运行情况汇总，供 /api/video/resources/summary 与 /api/analytics/resources 共用。"""
+    snapshot, payload = _profiles_with_snapshot()
     repo = VideoDispatchRepo()
     counts = {
         "ready": 0,
@@ -598,11 +679,19 @@ async def get_video_resources(_: CurrentUser = Depends(get_current_user)):
     for profile in payload["profiles"]:
         state = profile["state"] if profile["state"] in counts else "not_ready"
         counts[state] += 1
+    nodes, by_profile = _node_summary(snapshot, payload, repo)
     return {
         "dispatch_enabled": payload["dispatch_enabled"],
         "config_revision": payload["config_revision"],
         "profiles": counts,
+        "nodes": nodes,
+        "by_profile": by_profile,
     }
+
+
+@router.get("/api/video/resources/summary")
+async def get_video_resources(_: CurrentUser = Depends(get_current_user)):
+    return build_resource_summary()
 
 
 @router.put("/api/video/profiles")
